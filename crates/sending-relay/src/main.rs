@@ -1,0 +1,68 @@
+//! Tiny optional relay. It pairs two peers that present the same room tag
+//! and forwards their (already end-to-end encrypted) datagrams. It keeps no
+//! logs of traffic, stores nothing on disk, and cannot decrypt anything.
+
+use clap::Parser;
+use sending_proto::relay::RelayState;
+use std::net::UdpSocket;
+use std::time::{Duration, Instant};
+
+#[derive(Parser)]
+#[command(
+    name = "sending-relay",
+    version,
+    about = "Blind UDP relay for sending (sees only ciphertext)"
+)]
+struct Args {
+    /// Address to listen on.
+    #[arg(long, default_value = "0.0.0.0:7601")]
+    listen: String,
+    /// Print room/member counts every minute (never addresses or contents).
+    #[arg(long)]
+    stats: bool,
+}
+
+fn main() -> std::io::Result<()> {
+    let args = Args::parse();
+    let sock = UdpSocket::bind(&args.listen)?;
+    sock.set_read_timeout(Some(Duration::from_secs(1)))?;
+    eprintln!(
+        "{}-relay listening on {}",
+        sending_proto::APP_NAME,
+        sock.local_addr()?
+    );
+    let mut state = RelayState::new();
+    let mut buf = [0u8; sending_proto::packet::MAX_PACKET + 64];
+    let mut last_expire = Instant::now();
+    let mut last_stats = Instant::now();
+    loop {
+        match sock.recv_from(&mut buf) {
+            Ok((n, from)) => {
+                if n <= sending_proto::packet::MAX_PACKET {
+                    if let Some(to) = state.handle(from, &buf[..n], Instant::now()) {
+                        let _ = sock.send_to(&buf[..n], to);
+                    }
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused
+                ) => {}
+            Err(e) => return Err(e),
+        }
+        if last_expire.elapsed() > Duration::from_secs(5) {
+            state.expire(Instant::now());
+            last_expire = Instant::now();
+        }
+        if args.stats && last_stats.elapsed() > Duration::from_secs(60) {
+            eprintln!("rooms: {}", state.room_count());
+            last_stats = Instant::now();
+        }
+    }
+}

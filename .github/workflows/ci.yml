@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Reproducibility: no host paths or timestamps leak into binaries.
+  SOURCE_DATE_EPOCH: "1700000000"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - name: macOS Apple Silicon
+            os: macos-15
+            target: aarch64-apple-darwin
+          - name: macOS Intel
+            os: macos-15
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux deps (ALSA headers; Opus is vendored and built from source)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev cmake pkg-config
+      - name: macOS deps
+        if: runner.os == 'macOS'
+        run: brew list cmake >/dev/null 2>&1 || brew install cmake
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add ${{ matrix.target }}
+      - name: Format
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: cargo fmt --all --check
+      - name: Clippy
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: cargo test --locked --all
+      - name: Release build
+        run: |
+          RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$PWD=." \
+            cargo build --locked --release --target ${{ matrix.target }}
+      - name: Checksums
+        shell: bash
+        run: |
+          cd target/${{ matrix.target }}/release
+          (sha256sum sending sending-relay 2>/dev/null || shasum -a 256 sending sending-relay) | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sending-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/sending
+            target/${{ matrix.target }}/release/sending-relay
+            target/${{ matrix.target }}/release/SHA256SUMS
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && cargo +stable install --locked cargo-audit && cargo +stable audit

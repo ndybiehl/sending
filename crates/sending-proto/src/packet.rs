@@ -1,0 +1,36 @@
+//! Wire framing. Every UDP datagram starts with one type byte. Our type
+//! bytes all have the top bit set, so they can never collide with STUN
+//! (whose first two bits are always zero) on a shared socket.
+
+/// Noise IK message 1 (caller -> callee).
+pub const HS1: u8 = 0x81;
+/// Noise IK message 2 (callee -> caller).
+pub const HS2: u8 = 0x82;
+/// Encrypted transport packet: `[DATA][nonce: u64 BE][ciphertext+tag]`.
+pub const DATA: u8 = 0x90;
+/// Relay registration: `[JOIN][room: 32 bytes]`. Never forwarded.
+pub const JOIN: u8 = 0xA0;
+/// NAT hole-punch filler: `[PUNCH][16 random bytes]`. Ignored on receipt.
+pub const PUNCH: u8 = 0xB0;
+
+/// Largest datagram we send or accept.
+pub const MAX_PACKET: usize = 1400;
+/// Nonce header length inside a DATA packet.
+pub const NONCE_LEN: usize = 8;
+/// Poly1305 tag length.
+pub const TAG_LEN: usize = 16;
+
+/// Inner (encrypted) message kinds.
+pub mod inner {
+    /// `[AUDIO][seq: u32 BE][opus frame]`
+    pub const AUDIO: u8 = 1;
+    /// `[KEEPALIVE]`
+    pub const KEEPALIVE: u8 = 2;
+    /// `[TEXT][len: u16 BE][utf8][zero padding to a 128-byte bucket]`
+    pub const TEXT: u8 = 3;
+    /// `[BYE]` — polite hang-up.
+    pub const BYE: u8 = 4;
+}
+
+/// Max text message length in bytes (keeps one message in one datagram).
+pub const MAX_TEXT: usize = 1000;
