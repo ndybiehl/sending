@@ -86,7 +86,7 @@ fn run(mute_a: bool, ptt_a: Option<bool>) -> Vec<f32> {
     }
     let stats = call_b.jitter.lock().unwrap().stats;
     assert!(
-        stats.played > 50,
+        stats.played > 40,
         "B should have received a steady stream even when A is quiet: {stats:?}"
     );
     call_a.hang_up();

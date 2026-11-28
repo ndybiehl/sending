@@ -119,6 +119,14 @@ impl JitterBuffer {
             }
             self.decoder.conceal(out);
             self.stats.concealed += 1;
+            if self.packets.is_empty() {
+                // Underrun: nothing newer has arrived, so the packet is most
+                // likely late rather than lost. Conceal but keep waiting for
+                // it instead of skipping past it (adds one frame of delay,
+                // which the "too much queued" rule above trims later).
+                self.level = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                return Frame::Concealed;
+            }
             Frame::Concealed
         };
         self.next = self.next.wrapping_add(1);
@@ -159,7 +167,7 @@ mod tests {
         let kinds: Vec<Frame> = (0..10).map(|_| j.pop(&mut out)).collect();
         assert_eq!(kinds[4], Frame::Fec);
         assert_eq!(kinds.iter().filter(|k| **k == Frame::Normal).count(), 9);
-        // Late duplicate of an already-played frame is dropped.
+        // A duplicate of an already-played frame is dropped.
         j.push(2, f[2].clone());
         assert_eq!(j.stats.late, 1);
     }
@@ -178,5 +186,19 @@ mod tests {
             assert_eq!(j.pop(&mut out), Frame::Concealed);
         }
         assert_eq!(j.pop(&mut out), Frame::Silence);
+    }
+
+    #[test]
+    fn late_packet_after_underrun_is_still_played() {
+        let f = frames(4);
+        let mut j = JitterBuffer::new(1);
+        let mut out = vec![0.0; FRAME];
+        j.push(0, f[0].clone());
+        assert_eq!(j.pop(&mut out), Frame::Normal);
+        // Frame 1 is late: we conceal, but don't give up on it.
+        assert_eq!(j.pop(&mut out), Frame::Concealed);
+        j.push(1, f[1].clone());
+        assert_eq!(j.pop(&mut out), Frame::Normal);
+        assert_eq!(j.stats.late, 0);
     }
 }
