@@ -1,0 +1,79 @@
+name: Manual PDF
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "manual-v*"
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pdf:
+    name: Build user manual PDF
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pandoc and XeLaTeX
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pandoc \
+            texlive-xetex \
+            texlive-fonts-recommended \
+            texlive-latex-extra \
+            fonts-dejavu \
+            lmodern
+      - name: Build PDF
+        run: |
+          # Keep the H1 in docs/MANUAL.md for GitHub; omit it here so it
+          # does not duplicate the PDF title page.
+          python3 -c "
+          from pathlib import Path
+          lines = Path('docs/MANUAL.md').read_text().splitlines()
+          if lines and lines[0].startswith('# '):
+              lines = lines[1:]
+          if lines and lines[0] == '':
+              lines = lines[1:]
+          Path('manual-pdf.md').write_text('\n'.join(lines) + '\n')
+          "
+          pandoc manual-pdf.md \
+            -o Sending-User-Manual.pdf \
+            --pdf-engine=xelatex \
+            --toc \
+            --toc-depth=2 \
+            --highlight-style=tango \
+            -V geometry:margin=1in \
+            -V fontsize=11pt \
+            -V colorlinks=true \
+            -V linkcolor=blue \
+            -V urlcolor=blue \
+            -V monofont="DejaVu Sans Mono" \
+            --metadata title="Sending User Manual" \
+            --metadata author="The Sending project"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sending-User-Manual
+          path: Sending-User-Manual.pdf
+          if-no-files-found: error
+      - name: Publish PDF on tagged releases
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          notes="Public PDF of the Sending user manual (source: docs/MANUAL.md in this repository)."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" Sending-User-Manual.pdf --clobber
+          else
+            gh release create "$tag" Sending-User-Manual.pdf \
+              --title "User Manual ${tag}" \
+              --notes "$notes"
+          fi

@@ -19,6 +19,16 @@ Read the first few digits to each other. If they differ, hang up.
 Status: **milestone 1** — working two-person encrypted calls on a LAN (or any
 reachable address), from the terminal. See [Roadmap](#roadmap).
 
+## User manual
+
+A plain-language [user manual](docs/MANUAL.md) covers install, first-time
+setup, calls, the safety number, networking, the optional relay,
+troubleshooting, and the privacy model.
+
+A PDF built from that file is published with the repository:
+
+<https://github.com/ndybiehl/sending/releases/download/manual-v1/Sending-User-Manual.pdf>
+
 ---
 
 ## Why
