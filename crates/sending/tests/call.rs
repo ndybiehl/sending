@@ -61,13 +61,22 @@ fn run(mute_a: bool, ptt_a: Option<bool>) -> Vec<f32> {
     if let Some(talk) = ptt_a {
         a_ctl.talk.store(talk, Ordering::Relaxed);
     }
-    let call_a = Call::start(Arc::new(a), a_rx, a_ctl, DEFAULT_BITRATE, 3).unwrap();
+    let call_a = Call::start(
+        Arc::new(a),
+        a_rx,
+        a_ctl,
+        DEFAULT_BITRATE,
+        3,
+        std::env::temp_dir(),
+    )
+    .unwrap();
     let call_b = Call::start(
         Arc::new(b),
         b_rx,
         Controls::new(false, true),
         DEFAULT_BITRATE,
         3,
+        std::env::temp_dir(),
     )
     .unwrap();
 
@@ -126,8 +135,24 @@ fn character_cards_cross_both_ways() {
     *a_ctl.card.lock().unwrap() = Some("card-v1|Ayla".into());
     let b_ctl = Controls::new(false, false);
     *b_ctl.card.lock().unwrap() = Some("card-v1|Brom".into());
-    let call_a = Call::start(Arc::new(a), a_rx, a_ctl, DEFAULT_BITRATE, 3).unwrap();
-    let call_b = Call::start(Arc::new(b), b_rx, b_ctl, DEFAULT_BITRATE, 3).unwrap();
+    let call_a = Call::start(
+        Arc::new(a),
+        a_rx,
+        a_ctl,
+        DEFAULT_BITRATE,
+        3,
+        std::env::temp_dir(),
+    )
+    .unwrap();
+    let call_b = Call::start(
+        Arc::new(b),
+        b_rx,
+        b_ctl,
+        DEFAULT_BITRATE,
+        3,
+        std::env::temp_dir(),
+    )
+    .unwrap();
     let card = |call: &Call| {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {

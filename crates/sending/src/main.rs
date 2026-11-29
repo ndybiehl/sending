@@ -108,6 +108,9 @@ struct CallOpts {
     /// Don't send your character card to the person you're talking to.
     #[arg(long)]
     no_card: bool,
+    /// Folder for files you accept during a call (default: your Downloads folder).
+    #[arg(long, value_name = "DIR")]
+    save_dir: Option<std::path::PathBuf>,
 }
 
 impl CallOpts {
@@ -121,6 +124,7 @@ impl CallOpts {
             jitter: self.jitter,
             relay: self.relay.clone(),
             share_card: !self.no_card,
+            save_dir: self.save_dir.clone(),
         }
     }
 }

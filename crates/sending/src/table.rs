@@ -40,6 +40,8 @@ pub struct CallSettings {
     pub relay: Option<String>,
     /// Send your character card to the person you're talking to.
     pub share_card: bool,
+    /// Where accepted files are saved (default: your Downloads folder).
+    pub save_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for CallSettings {
@@ -53,6 +55,7 @@ impl Default for CallSettings {
             jitter: 3,
             relay: None,
             share_card: true,
+            save_dir: None,
         }
     }
 }
@@ -645,7 +648,19 @@ pub fn attune(
 
 struct Missive {
     from_me: bool,
+    /// A note from the app itself (file offers, arrivals), not a chat line.
+    note: bool,
     text: String,
+}
+
+impl Missive {
+    fn note(text: String) -> Self {
+        Missive {
+            from_me: false,
+            note: true,
+            text,
+        }
+    }
 }
 
 fn call_screen(
@@ -674,6 +689,10 @@ fn call_screen(
         controls.clone(),
         settings.bitrate,
         settings.jitter,
+        settings
+            .save_dir
+            .clone()
+            .unwrap_or_else(crate::transfer::default_save_dir),
     )?;
     let spk = audio::open_output(settings.output.as_deref(), call.jitter.clone())?;
     let devices = format!("Mic: {}   Speaker: {}", clean(&mic.name), clean(&spk.name));
@@ -693,6 +712,12 @@ fn call_screen(
     let mut peer: Option<PeerCard> = None;
     let mut log: VecDeque<Missive> = VecDeque::new();
     let mut typing: Option<Field> = None;
+    // A file path being typed (or dragged onto the terminal, which pastes it).
+    let mut picking: Option<Field> = None;
+    log.push_back(Missive::note(format!(
+        "Press f to send a file or photo; drag it onto this window to paste its path. Files you accept go to {}.",
+        call.files.save_dir().display()
+    )));
     let mut tick = 0u64;
     let end = loop {
         tick += 1;
@@ -702,6 +727,7 @@ fn call_screen(
                 CallEvent::Text(t) => {
                     log.push_back(Missive {
                         from_me: false,
+                        note: false,
                         text: clean(&t),
                     });
                 }
@@ -715,6 +741,34 @@ fn call_screen(
                     ended = Some("The Weave went silent. Connection lost.".into())
                 }
                 CallEvent::Error(e) => ended = Some(format!("The spell broke: {e}")),
+                CallEvent::FileOffered { name: f, size, .. } => {
+                    log.push_back(Missive::note(format!(
+                        "{name} offers you {} ({}). Press y to accept, x to decline.",
+                        clean(&f),
+                        human_size(size)
+                    )))
+                }
+                CallEvent::FileReceived { name: f, path } => log.push_back(Missive::note(format!(
+                    "Received {} → {}",
+                    clean(&f),
+                    clean(&path.display().to_string())
+                ))),
+                CallEvent::FileSent { name: f } => {
+                    log.push_back(Missive::note(format!("{name} received {}.", clean(&f))))
+                }
+                CallEvent::FileFailed {
+                    dir,
+                    name: f,
+                    reason,
+                } => log.push_back(Missive::note(format!(
+                    "{} {} stopped: {reason}",
+                    if dir == Direction::Up {
+                        "Sending"
+                    } else {
+                        "Receiving"
+                    },
+                    clean(&f)
+                ))),
             }
             while log.len() > 50 {
                 log.pop_front();
@@ -743,6 +797,7 @@ fn call_screen(
                 controls: &controls,
                 log: &log,
                 typing: typing.as_ref(),
+                picking: picking.as_ref(),
                 devices: &devices,
                 hold_ptt: term.key_release,
                 tick,
@@ -760,6 +815,23 @@ fn call_screen(
             term.invalidate();
             continue;
         }
+        if let Some(f) = picking.as_mut() {
+            if pressed(&input) == Some(KeyCode::Esc) {
+                picking = None;
+            } else if f.feed(&input, |ch| !ch.is_control()) {
+                let raw = f.value.clone();
+                picking = None;
+                if !raw.trim().is_empty() {
+                    let path = crate::transfer::clean_typed_path(&raw);
+                    let shown = clean(&path.display().to_string());
+                    log.push_back(Missive::note(match call.files.send_file(&path) {
+                        Ok(_) => format!("Offered {shown} to {name}; waiting for them to accept."),
+                        Err(e) => format!("Not sent: {}", clean(&e.to_string())),
+                    }));
+                }
+            }
+            continue;
+        }
         if let Some(f) = typing.as_mut() {
             if pressed(&input) == Some(KeyCode::Esc) {
                 typing = None;
@@ -770,14 +842,28 @@ fn call_screen(
                     match call.conn.send_text(&msg) {
                         Ok(()) => log.push_back(Missive {
                             from_me: true,
+                            note: false,
                             text: clean(&msg),
                         }),
                         Err(e) => log.push_back(Missive {
                             from_me: true,
+                            note: false,
                             text: format!("(not sent: {e})"),
                         }),
                     }
                 }
+            }
+            continue;
+        }
+        // Dropping a file on the window outside the path field: offer it right away.
+        if let Input::Paste(p) = &input {
+            let path = crate::transfer::clean_typed_path(&clean(p));
+            if path.is_file() {
+                let shown = clean(&path.display().to_string());
+                log.push_back(Missive::note(match call.files.send_file(&path) {
+                    Ok(_) => format!("Offered {shown} to {name}; waiting for them to accept."),
+                    Err(e) => format!("Not sent: {}", clean(&e.to_string())),
+                }));
             }
             continue;
         }
@@ -795,6 +881,21 @@ fn call_screen(
             (KeyCode::Char('v'), _) => Controls::toggle(&controls.ptt_mode),
             (KeyCode::Char('n'), _) => Controls::toggle(&controls.denoise),
             (KeyCode::Char('t'), _) => typing = Some(Field::new(sending_proto::packet::MAX_TEXT)),
+            (KeyCode::Char('f'), _) => picking = Some(Field::new(4096)),
+            (KeyCode::Char('y'), _) => {
+                if let Some(o) = call.files.pending_offers().first() {
+                    log.push_back(Missive::note(match call.files.accept(o.id) {
+                        Ok(()) => format!("Receiving {}...", clean(&o.name)),
+                        Err(e) => format!("Can't accept: {}", clean(&e.to_string())),
+                    }));
+                }
+            }
+            (KeyCode::Char('x'), _) => {
+                if let Some(o) = call.files.pending_offers().first() {
+                    let _ = call.files.cancel(o.id);
+                    log.push_back(Missive::note(format!("Declined {}.", clean(&o.name))));
+                }
+            }
             (KeyCode::Char('q'), _) | (KeyCode::Esc, _) => break Some("You end the spell.".into()),
             _ => {}
         }
@@ -827,6 +928,7 @@ struct CallView<'a> {
     controls: &'a Controls,
     log: &'a VecDeque<Missive>,
     typing: Option<&'a Field>,
+    picking: Option<&'a Field>,
     devices: &'a str,
     hold_ptt: bool,
     tick: u64,
@@ -1005,9 +1107,47 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
         Style::fg(DIM),
     );
 
+    // Files in flight, one bar each, just above the footer.
+    let files = v.call.files.progress();
+    let moving: Vec<_> = files
+        .iter()
+        .filter(|p| !(p.dir == Direction::Down && p.phase == Phase::Offered))
+        .take(3)
+        .collect();
+    let bottom = c.h.saturating_sub(3 + moving.len() as u16);
+    for (i, p) in moving.iter().enumerate() {
+        let y = bottom + i as u16;
+        let (arrow, col) = if p.dir == Direction::Up {
+            ("↑", GOLD)
+        } else {
+            ("↓", SKY)
+        };
+        let label: String = clean(&p.name).chars().take(28).collect();
+        let mut x = c.text(x0, y, &format!("{arrow} {label:<28} "), Style::fg(col));
+        let frac = p.done_bytes as f32 / p.size.max(1) as f32;
+        let bw = w.saturating_sub(28 + 2 + 1 + 24).max(10);
+        c.bar(
+            x,
+            y,
+            bw,
+            if p.size == 0 { 1.0 } else { frac },
+            Style::fg(col),
+        );
+        x += bw + 1;
+        let status = match p.phase {
+            Phase::Offered => "awaiting their yes".to_string(),
+            Phase::Verifying => "checking seal...".to_string(),
+            Phase::Moving => format!(
+                "{:>3}% {}/s",
+                (frac * 100.0) as u32,
+                human_size(p.rate as u64)
+            ),
+        };
+        c.text(x, y, &status, Style::fg(DIM));
+    }
+
     // Missives.
     let ly = my + 3;
-    let bottom = c.h.saturating_sub(3);
     if bottom > ly + 2 {
         c.frame(
             x0,
@@ -1020,6 +1160,12 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
         let rows = (bottom - ly).saturating_sub(2) as usize;
         let mut lines: Vec<(String, Style)> = Vec::new();
         for m in v.log {
+            if m.note {
+                for l in Canvas::wrap(&format!("✦ {}", m.text), (w - 4) as usize) {
+                    lines.push((l, Style::fg(ARCANE)));
+                }
+                continue;
+            }
             let (who, st) = if m.from_me {
                 ("you", Style::fg(GOLD))
             } else {
@@ -1039,7 +1185,37 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
     }
 
     let fy = c.h.saturating_sub(2);
-    if let Some(f) = v.typing {
+    let offer = files
+        .iter()
+        .find(|p| p.dir == Direction::Down && p.phase == Phase::Offered);
+    if let Some(f) = v.picking {
+        c.text(x0, fy, "File to send: ", Style::fg(GOLD));
+        f.draw(c, x0 + 14, fy, w.saturating_sub(14), v.tick);
+        c.text(
+            x0,
+            fy + 1,
+            "Type a path or drag a file onto this window · Enter send · Esc cancel",
+            Style::fg(DIM),
+        );
+    } else if let (Some(o), None) = (offer, v.typing) {
+        c.text(
+            x0,
+            fy,
+            &format!(
+                "{} offers {} ({}) · y accept · x decline",
+                v.name,
+                clean(&o.name),
+                human_size(o.size)
+            ),
+            Style::bold(EMBER),
+        );
+        c.text(
+            x0,
+            fy + 1,
+            "Encrypted end to end, like your voice. Only accept files you expect.",
+            Style::fg(DIM),
+        );
+    } else if let Some(f) = v.typing {
         c.text(x0, fy, "Write a missive: ", Style::fg(GOLD));
         f.draw(c, x0 + 17, fy, w.saturating_sub(17), v.tick);
         c.text(x0, fy + 1, "Enter send · Esc cancel", Style::fg(DIM));
@@ -1053,7 +1229,7 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
             x0,
             fy,
             &format!(
-                "m silence · v voice/concentration · {talk} · n noise ward · t missive · q end"
+                "m silence · v voice/concentration · {talk} · n noise ward · t missive · f send file · q end"
             ),
             Style::fg(DIM),
         );
@@ -1061,6 +1237,7 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
     }
 }
 
+use crate::transfer::{human_size, Direction, Phase};
 use crossterm::style::Color;
 
 fn reward_screen(

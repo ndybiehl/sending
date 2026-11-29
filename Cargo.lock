@@ -1362,6 +1362,7 @@ name = "sending"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake2",
  "clap 4.6.10",
  "cpal",
  "crossterm",
@@ -1370,6 +1371,7 @@ dependencies = [
  "nnnoiseless",
  "opus",
  "sending-proto",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

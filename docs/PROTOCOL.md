@@ -38,12 +38,51 @@ authenticates. The receiver keeps a 1024-packet sliding replay window.
 | `3` TEXT | `len: u16 BE`, UTF-8, zero padding to a multiple of 128 bytes |
 | `4` BYE | — (sent 3× on hang-up) |
 | `5` CARD | `len: u16 BE`, UTF-8 character card, zero padding to exactly 256 bytes |
+| `6` FILE_OFFER | `id: u32`, `size: u64`, `blake2s: [u8; 32]`, `name_len: u16`, UTF-8 name (≤ 255 bytes), zero padding to a multiple of 128 bytes |
+| `7` FILE_ACCEPT | `id: u32` |
+| `8` FILE_CANCEL | `id: u32`, `reason: u8` (0 declined, 1 cancelled, 2 failed); sent 3× |
+| `9` FILE_CHUNK | `id: u32`, `index: u32`, exactly 1024 bytes (last chunk zero-padded) |
+| `10` FILE_ACK | `id: u32`, `base: u32`, `bitmap: [u8; 32]` |
+| `11` FILE_DONE | `id: u32`, `ok: u8` (1 if the whole-file hash matched) |
+
+All integers are big-endian.
 
 Audio flows continuously for the whole call (silence frames when muted or not
 talking), so packet timing and size don't reveal speech.
 
 Receivers ignore inner kinds they don't know, so new kinds (like CARD) don't
 need a protocol version bump: older builds drop them silently.
+
+### File transfer
+
+Files ride the call's existing Noise transport, so they get the same
+end-to-end encryption, authentication and replay protection as audio. `id`
+is chosen by the sender and is unique per direction for the call.
+
+1. The sender hashes the file (BLAKE2s-256) and sends FILE_OFFER, repeating it
+   every second until it hears back (up to 2 minutes).
+2. The receiver shows the offer to the user. Nothing else happens until they
+   accept (FILE_ACCEPT) or decline (FILE_CANCEL). A repeated offer is answered
+   with the earlier decision.
+3. The sender sends chunks inside a congestion window (starts at 16 chunks,
+   slow start then additive increase, halved on a retransmit timeout, capped at
+   256 chunks, and never past `base + 256` so every in-flight chunk fits the
+   ack bitmap). The retransmit
+   timeout is 3× the smoothed round-trip time, between 150 ms and 3 s.
+4. The receiver writes chunks at their offsets in a hidden mode-600 part file
+   and sends FILE_ACK after every 8 chunks or 20 ms: `base` = every chunk below
+   it has arrived; bit `i` of `bitmap` (LSB first within each byte) = chunk
+   `base + 1 + i` has arrived.
+5. When every chunk is in, the receiver checks the hash, renames the part file
+   to a sanitised, non-clobbering name, and sends FILE_DONE. While waiting for
+   DONE the sender re-sends the last chunk once a second; a chunk or offer for
+   a finished id is answered with the same DONE.
+6. Either side may send FILE_CANCEL at any time. A transfer that hears nothing
+   for 20 s is cancelled. Part files are deleted on cancel, failure, or hang-up.
+
+Files are limited to 16 GiB; larger offers are declined before anything is
+allocated. The receiver treats the name as untrusted: only the last path component is
+kept, control characters and leading dots are stripped, and `:` becomes `_`.
 
 ### Character card
 

@@ -80,11 +80,12 @@ to the key you saved, and nobody is in the middle.
 
 Keys during a call: `m` silence (mute) · `v` voice activation / push-to-talk ·
 `space` speak (held where the terminal reports key releases, otherwise tap on/off)
-· `n` noise ward · `t` write a missive · `q` end the spell.
+· `n` noise ward · `t` write a missive · `f` send a file or photo (or drag one
+onto the window) · `y`/`x` accept/decline a file · `q` end the spell.
 
 Options: `--ptt`, `--input <device>`, `--output <device>` (see `sending devices`),
 `--no-denoise`, `--bitrate`, `--jitter`, `--relay host:port`, `--no-card`,
-`--home <dir>`.
+`--save-dir <dir>`, `--home <dir>`.
 
 macOS will ask once for microphone access for your terminal app.
 
@@ -238,9 +239,11 @@ libopus. Fully hermetic builds (e.g. Nix) are on the roadmap.
 - [x] **The game:** character creation (ancestry, class, 4d6-drop-lowest rolled
       once), the tavern, encrypted character cards, opening d20, XP and levels,
       full-screen terminal UI.
-- [ ] **M2:** a small native window (one screen: contact, call, mute, PTT key),
-      global push-to-talk hotkey, echo cancellation (WebRTC AEC3) so speakers
-      work without headphones, better resampling.
+- [x] **Files:** send and receive files and photos during a call, end-to-end
+      encrypted, acknowledged and retransmitted, hash-checked before saving.
+- [ ] **M2:** mouse support and richer graphics in the terminal, global
+      push-to-talk hotkey, echo cancellation (WebRTC AEC3) so speakers work
+      without headphones, better resampling.
 - [ ] **M3:** passphrase-encrypted identity file, automatic hole punching via
       the relay as a rendezvous, signed release binaries, Nix build.
 

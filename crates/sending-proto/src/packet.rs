@@ -34,6 +34,13 @@ pub mod inner {
     /// sender's character card, sent a few times right after connecting.
     /// Older builds ignore unknown kinds, so this needs no version bump.
     pub const CARD: u8 = 5;
+    /// File transfer messages; see `crate::file` for their layout.
+    pub const FILE_OFFER: u8 = 6;
+    pub const FILE_ACCEPT: u8 = 7;
+    pub const FILE_CANCEL: u8 = 8;
+    pub const FILE_CHUNK: u8 = 9;
+    pub const FILE_ACK: u8 = 10;
+    pub const FILE_DONE: u8 = 11;
 }
 
 /// Max text message length in bytes (keeps one message in one datagram).

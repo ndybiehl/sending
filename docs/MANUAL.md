@@ -251,6 +251,7 @@ The call screen shows:
 - **Levels**: your voice level, theirs, and the "weave loss" (packet loss)
   percentage.
 - **Missives**: text messages for this call only.
+- **Files in flight**: a progress bar for each file being sent or received.
 
 Keys:
 
@@ -261,11 +262,35 @@ Keys:
 | `space` | Speak. Held while space is down if your terminal reports key releases; otherwise tap to toggle |
 | `n` | Raise or lower the noise ward (noise suppression) |
 | `t` | Write a missive (Enter sends, Esc cancels) |
+| `f` | Send a file or photo (type its path, or drag the file onto the window; Enter sends, Esc cancels) |
+| `y` | Accept the file your friend is offering |
+| `x` | Decline the file your friend is offering |
 | `q` or Esc | End the spell (hang up) |
 | Ctrl-C | End the spell |
 
 Missives are only for the current call. Sending does not store chat
 history.
+
+### Sending files and photos
+
+During a call, press `f` and type the path of a file, or drag the file from
+Finder (or your file manager) onto the terminal window. You can also drop a
+file onto the window at any time without pressing `f` first. Your friend
+sees the file's name and size and presses `y` to accept or `x` to decline.
+Nothing is sent until they accept.
+
+Files travel inside the same encrypted connection as your voice, peer to
+peer (or through your courier, which sees only ciphertext). Every piece is
+authenticated, and the whole file is checked against a BLAKE2s hash before
+it is saved. Lost packets are re-sent, and the sending speed backs off when
+the network is busy so your voice keeps flowing.
+
+Files can be up to 16 GiB. Accepted files go to your Downloads folder, or the folder you pass with
+`--save-dir`. While a file is arriving it is a hidden `.part` file readable
+only by you; it gets its real name only after the hash check passes, and it
+never overwrites an existing file (you get `photo (1).jpg` instead). If the
+call ends or the transfer fails, the partial file is deleted. Sending keeps
+no record of what was sent.
 
 Use headphones until echo cancellation ships. On macOS, the terminal app
 you run Sending from will ask once for microphone access.
@@ -284,6 +309,7 @@ These work on both `cast` and `attune` from the command line:
 | `--jitter <n>` | Jitter buffer in 20 ms frames (default 3). Higher is smoother on a bad network, with more delay |
 | `--relay host:port` | Use a courier (blind relay) when a direct connection is impossible. It sees ciphertext only |
 | `--no-card` | Don't show your character card to the other person |
+| `--save-dir <dir>` | Folder for files you accept (default: your Downloads folder) |
 
 ## Experience and levels
 
@@ -565,6 +591,10 @@ into UDP packets.
     packet is sent at the same moments in every call, even with
     `--no-card` (an empty card), so the traffic doesn't reveal whether you
     share your character.
+13. **Files are padded too.** Every file chunk is the same size on the
+    wire (the last one is padded), and file names are padded to 128-byte
+    steps. An observer can still see that a transfer happened and roughly
+    how big it was; see "What Sending does not hide".
 
 ### The game layer
 
@@ -645,6 +675,9 @@ into UDP packets.
 - That a call happened, between which IP addresses, and for how long.
 - Your IP address in a direct call (your friend sees it). A relay sees both
   IPs and can tell when the same pair talks again.
+- That you sent a file, and roughly how large it was (to the nearest
+  kilobyte), because a transfer adds packets to the call. The name and
+  contents stay encrypted.
 - Your character card, to the person you call. Your level roughly reflects
   how much time you have spent on calls; use `--no-card` if that bothers
   you.
@@ -663,17 +696,16 @@ the threat model in the [README](../README.md).
 ## Known limits
 
 - There is no iPhone or iOS app. Sending runs on macOS and Linux only.
-- There is no native window yet; the app runs full-screen in a terminal.
+- The app runs full-screen in a terminal; there is no separate window.
 - There is no echo cancellation. Use headphones.
-- Missives are not saved after the call.
 - The identity file is not passphrase-protected.
 - Prebuilt, signed release binaries are not published yet.
 - Automatic hole punching via the relay is not built yet; you set
   `--punch` or `--relay` yourself.
 - Windows is not supported.
 
-Planned next: a small native window, echo cancellation, a global
-push-to-talk key, saved chat history, and later a passphrase on the
+Planned next: mouse support and richer graphics in the terminal, echo
+cancellation, a global push-to-talk key, and later a passphrase on the
 identity file, automatic hole punching, and signed release binaries.
 
 ## License

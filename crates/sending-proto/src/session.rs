@@ -10,6 +10,7 @@
 //!   and the callee only treats the call as connected after the first
 //!   authenticated transport packet, which a replayer cannot produce.
 
+use crate::file::FileMsg;
 use crate::identity::{Identity, PublicId, KEY_LEN};
 use crate::packet::{self, inner, MAX_PACKET, NONCE_LEN, TAG_LEN};
 use crate::replay::ReplayWindow;
@@ -74,6 +75,7 @@ pub enum Event {
     Card(String),
     Keepalive,
     Bye,
+    File(FileMsg),
 }
 
 fn now_secs() -> u64 {
@@ -439,6 +441,11 @@ impl Connection {
         self.send_inner(&p)
     }
 
+    /// Send a file-transfer message (offer, chunk, ack, ...).
+    pub fn send_file(&self, msg: &FileMsg) -> Result<(), SessionError> {
+        self.send_inner(&msg.encode())
+    }
+
     pub fn send_keepalive(&self) -> Result<(), SessionError> {
         self.send_inner(&[inner::KEEPALIVE])
     }
@@ -534,6 +541,7 @@ fn parse_inner(pt: &[u8]) -> Option<Event> {
             Some(Event::Card(String::from_utf8_lossy(s).into_owned()))
         }
         inner::BYE => Some(Event::Bye),
+        inner::FILE_OFFER..=inner::FILE_DONE => FileMsg::parse(pt).map(Event::File),
         _ => None,
     }
 }

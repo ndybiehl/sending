@@ -5,7 +5,9 @@
 use crate::codec::{Encoder, FRAME};
 use crate::dsp::{rms, Denoiser, VoiceGate};
 use crate::jitter::JitterBuffer;
+use crate::transfer::{Direction, Transfers};
 use sending_proto::session::{Connection, Event};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -66,12 +68,31 @@ pub enum CallEvent {
     PeerHungUp,
     TimedOut,
     Error(String),
+    /// The peer wants to send a file; accept or decline it via `Call::files`.
+    FileOffered {
+        id: u32,
+        name: String,
+        size: u64,
+    },
+    FileReceived {
+        name: String,
+        path: PathBuf,
+    },
+    FileSent {
+        name: String,
+    },
+    FileFailed {
+        dir: Direction,
+        name: String,
+        reason: String,
+    },
 }
 
 pub struct Call {
     pub conn: Arc<Connection>,
     pub controls: Arc<Controls>,
     pub jitter: Arc<Mutex<JitterBuffer>>,
+    pub files: Arc<Transfers>,
     pub events: Receiver<CallEvent>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -79,16 +100,31 @@ pub struct Call {
 impl Call {
     /// Start transmitting `capture` frames (48 kHz mono, FRAME samples each) and
     /// receiving into `jitter`. Pull audio for the speaker from `jitter`.
+    /// Files the peer sends (once accepted) are saved into `save_dir`.
     pub fn start(
         conn: Arc<Connection>,
         capture: Receiver<Vec<f32>>,
         controls: Arc<Controls>,
         bitrate: i32,
         jitter_frames: usize,
+        save_dir: PathBuf,
     ) -> anyhow::Result<Call> {
         let jitter = Arc::new(Mutex::new(JitterBuffer::new(jitter_frames)));
         let (ev_tx, events) = mpsc::channel();
+        let files = Transfers::new(conn.clone(), save_dir, ev_tx.clone());
         let mut threads = Vec::new();
+
+        // --- file transfer timers (sending chunks, retransmits, acks) ---
+        {
+            let files = files.clone();
+            let ctl = controls.clone();
+            threads.push(thread::Builder::new().name("files".into()).spawn(move || {
+                while !ctl.stop.load(Ordering::Relaxed) {
+                    files.tick();
+                    thread::sleep(Duration::from_millis(2));
+                }
+            })?);
+        }
 
         // --- send path ---
         {
@@ -167,6 +203,7 @@ impl Call {
             let conn = conn.clone();
             let ctl = controls.clone();
             let jitter = jitter.clone();
+            let files = files.clone();
             threads.push(thread::Builder::new().name("rx".into()).spawn(move || {
                 while !ctl.stop.load(Ordering::Relaxed) {
                     match conn.recv() {
@@ -183,6 +220,7 @@ impl Call {
                             let _ = ev_tx.send(CallEvent::PeerHungUp);
                             ctl.stop.store(true, Ordering::Relaxed);
                         }
+                        Ok(Some(Event::File(m))) => files.on_message(m),
                         Ok(Some(Event::Keepalive)) => {}
                         Ok(None) => {
                             if conn.idle() > DEAD_AFTER {
@@ -203,6 +241,7 @@ impl Call {
             conn,
             controls,
             jitter,
+            files,
             events,
             threads,
         })
@@ -215,5 +254,6 @@ impl Call {
         for t in self.threads {
             let _ = t.join();
         }
+        self.files.shutdown();
     }
 }

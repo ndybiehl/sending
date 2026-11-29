@@ -4,6 +4,7 @@
 //! This crate has no audio code and no dependencies on audio libraries, so it
 //! can be audited (and fuzzed) on its own. The relay binary only depends on it.
 
+pub mod file;
 pub mod identity;
 pub mod packet;
 pub mod relay;

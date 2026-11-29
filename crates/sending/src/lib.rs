@@ -10,6 +10,7 @@ pub mod dsp;
 pub mod hero;
 pub mod jitter;
 pub mod table;
+pub mod transfer;
 pub mod tui;
 
 pub use sending_proto::APP_NAME;
