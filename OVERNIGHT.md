@@ -8,7 +8,7 @@ microphone, or the Keychain. Builds and tests ran only in this worktree.
 
 ## Morning summary (kept up to date)
 
-27 commits on `claude/overnight-2026-11-29`, tests 70 → 106, clippy clean (current
+33 commits on `claude/overnight-2026-11-29`, tests 70 → 109, clippy clean (current
 toolchain), `cargo fmt` clean. Not merged anywhere; nothing installed.
 
 **Security fixes (pass 1)**
@@ -39,8 +39,16 @@ toolchain), `cargo fmt` clean. Not merged anywhere; nothing installed.
   now trimmed in speech pauses, and the buffer adapts to measured jitter.
 - Push-to-talk cut the last syllable, and stayed live if you switched windows while
   holding the key: fixed.
+- Large received files no longer stall that person's audio or freeze the screen while
+  their hash is checked.
 - Plus: friend's wrong clock is now explained on the attune screen, long non-ASCII
-  messages no longer fail, idle calls no longer wake the CPU 500×/s, UI glitches fixed.
+  messages no longer fail, idle calls no longer wake the CPU 500×/s, CJK names render,
+  UI glitches fixed.
+
+**New**
+- `sending doctor` (aka `scry`): who can reach you, and why.
+- `sending-relay --strict` (opt-in) and `scripts/build-macos-local.sh` (stable signing).
+- `SENDING_FAKE_AUDIO=1`: run real calls without audio devices (testing).
 
 **For you to do**
 1. Update the relay on the Pi (`SENDING_RELAY=1 ... install.sh` once this is merged). When
@@ -276,3 +284,28 @@ the router: `--no-router`, `--addr`, local relay):
 
 The ROSTER message now carries the recipient's own number after the entries (`[0xFF][id]`),
 which older guests ignore.
+
+### 05:00 — Round two, continued
+
+- **Relay cookies + `sending-relay --strict`** (was open question 1): SEEN answers to
+  cookie JOINs carry a 16-byte address-bound cookie (keyed BLAKE2s, random per run, valid
+  2–4 min); clients echo it everywhere they JOIN and re-join at once when it changes; a
+  strict relay only enrols addresses that echo a valid cookie, so forged sources can never
+  become forwarding targets. Opt-in: without `--strict` nothing changes, and old clients
+  can't use a strict relay. Unit test (forged address can't enrol, cookies expire) and
+  integration tests (relayed join-code call and punch-through via a strict relay; both fail
+  if clients don't echo). Also verified in the real app: group call with both guests via a
+  strict local relay, all legs punched through, forwarded voice heard.
+- **`sending doctor`** (alias `scry`): identity, party, port, home/Tailscale addresses,
+  router (public IP / CGNAT, skippable with `--no-router`), relay (answers? latency, address
+  it sees, up to date?), then plain advice. `relay::probe` is tested against current, strict,
+  old and missing relays. Run tonight only with `--no-router` against local relays.
+- **Hashing moved off the audio and screen threads**: a received file's final hash check
+  ran on the leg's receive thread with the transfer lock held (audio stalled, screen froze
+  for seconds on big files), and offering a file hashed it on the screen thread. Both now
+  run on their own short-lived threads ("sealing it..." / "checking seal..."). Test: offering
+  a large file returns at once.
+- Long messages with non-ASCII text are split into packet-sized pieces instead of failing.
+- A join attempt that finds no one mentions a used/expired code and `sending doctor`.
+- **Wide characters** (CJK, emoji) in names are drawn in two cells instead of being
+  garbled by the next character; centring/truncation by display width.
