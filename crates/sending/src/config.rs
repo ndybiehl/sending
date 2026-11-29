@@ -39,8 +39,19 @@ pub struct Contact {
     pub invite: Invite,
 }
 
-/// Write a file only you can read (mode 600 on Unix).
+/// Write a file only you can read (mode 600 on Unix), atomically: the new
+/// contents go to a temporary file that is flushed to disk and then renamed
+/// over the old one, so a crash or full disk never leaves a half-written
+/// identity, party list or join-code file behind.
 pub fn write_private(path: &Path, contents: &str) -> Result<()> {
+    let name = path
+        .file_name()
+        .with_context(|| format!("{} is not a file path", path.display()))?;
+    let tmp = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -48,11 +59,33 @@ pub fn write_private(path: &Path, contents: &str) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut f = opts
-        .open(path)
-        .with_context(|| format!("writing {}", path.display()))?;
-    f.write_all(contents.as_bytes())?;
-    Ok(())
+    let write = || -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        // `mode` only applies when the file is created; a leftover temporary
+        // file could have looser permissions.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)
+    };
+    write().map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        anyhow::Error::new(e).context(format!("writing {}", path.display()))
+    })
+}
+
+/// Can `name` be a party member's name? One word of letters, digits, `-`,
+/// `_`, `.` or `'` (no spaces or `#`, which would break `contacts.txt`).
+pub fn valid_contact_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-_.'".contains(c))
 }
 
 impl Home {
@@ -99,7 +132,7 @@ impl Home {
     ) -> Result<(Identity, bool)> {
         let p = self.identity_path();
         if p.exists() {
-            let s = fs::read_to_string(&p)?;
+            let s = zeroize::Zeroizing::new(fs::read_to_string(&p)?);
             if crate::keyfile::is_sealed(&s) {
                 let mut prompt = "Passphrase for your Sending identity: ";
                 for _ in 0..3 {
@@ -118,7 +151,10 @@ impl Home {
             return Ok((id, false));
         }
         let id = Identity::generate();
-        write_private(&p, &format!("{}\n", id.to_file_string()))?;
+        write_private(
+            &p,
+            &zeroize::Zeroizing::new(format!("{}\n", id.to_file_string())),
+        )?;
         Ok((id, true))
     }
 
@@ -131,15 +167,11 @@ impl Home {
     /// Rewrite `identity.key`, sealed with `pass`, or plain if `None`. The
     /// new file replaces the old one atomically, so a crash can't lose it.
     pub fn set_passphrase(&self, id: &Identity, pass: Option<&str>) -> Result<()> {
-        let body = match pass {
+        let body = zeroize::Zeroizing::new(match pass {
             Some(p) => crate::keyfile::seal(id, p)?,
             None => format!("{}\n", id.to_file_string()),
-        };
-        let p = self.identity_path();
-        let tmp = self.dir.join("identity.key.new");
-        write_private(&tmp, &body)?;
-        fs::rename(&tmp, &p).with_context(|| format!("replacing {}", p.display()))?;
-        Ok(())
+        });
+        write_private(&self.identity_path(), &body)
     }
 
     pub fn contacts(&self) -> Result<Vec<Contact>> {
@@ -167,8 +199,8 @@ impl Home {
     }
 
     pub fn save_contact(&self, c: Contact) -> Result<()> {
-        if c.name.is_empty() || c.name.contains(char::is_whitespace) {
-            bail!("contact names can't contain spaces");
+        if !valid_contact_name(&c.name) {
+            bail!("a name is one word of letters, digits, - _ . or ' (at most 32)");
         }
         let mut all = self.contacts()?;
         all.retain(|x| x.name != c.name);
@@ -393,6 +425,70 @@ mod tests {
         assert_eq!(h.unique_contact_name("bob").unwrap(), "bob-2");
         assert_eq!(h.unique_contact_name("Sir Scott!").unwrap(), "SirScott");
         assert_eq!(h.unique_contact_name("!!!").unwrap(), "friend");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn private_files_are_tightened_and_written_whole() {
+        let dir = std::env::temp_dir().join(format!(
+            "{}-test-private-{}",
+            crate::APP_NAME,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let h = Home::new(Some(dir.clone())).unwrap();
+        let contacts = dir.join("contacts.txt");
+        // An older version (or a careless copy) left it world-readable.
+        fs::write(&contacts, "# name  invite\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&contacts, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let inv = Invite {
+            id: Identity::generate().public,
+            addr: Some("10.0.0.5:7600".into()),
+            token: None,
+        };
+        h.save_contact(Contact {
+            name: "alice".into(),
+            invite: inv.clone(),
+        })
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&contacts).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "contacts.txt must end up private");
+        }
+        // No temporary files are left behind.
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        // Names that would break the file (or hide as a comment) are refused.
+        for bad in [
+            "",
+            "two words",
+            "#hidden",
+            "new\nline",
+            "esc\u{1b}[2J",
+            &"x".repeat(33),
+        ] {
+            assert!(
+                h.save_contact(Contact {
+                    name: bad.to_string(),
+                    invite: inv.clone(),
+                })
+                .is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(valid_contact_name("José-2"));
+        assert!(valid_contact_name("o'brien"));
+        assert_eq!(h.contacts().unwrap().len(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

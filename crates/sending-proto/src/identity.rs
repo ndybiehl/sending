@@ -12,6 +12,9 @@ pub type JoinToken = [u8; JOIN_TOKEN_LEN];
 pub const JOIN_TOKEN_LEN: usize = 16;
 const CHECKSUM_LEN: usize = 2;
 
+/// Longest address list an invite may carry (several addresses plus a relay).
+pub const MAX_ADDR_LEN: usize = 512;
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum IdError {
     #[error("not a valid ID (bad characters or length)")]
@@ -20,6 +23,35 @@ pub enum IdError {
     Checksum,
     #[error("invite is malformed")]
     Invite,
+    #[error("that ID is not a usable key")]
+    WeakKey,
+}
+
+/// True for X25519 public keys whose Diffie-Hellman result does not depend
+/// on the other side's secret: the points of small order on the curve or its
+/// twist (including 0, 1 and their non-canonical encodings). Handshakes with
+/// such a key would derive keys anyone can compute, so they are refused
+/// everywhere a key comes from outside.
+pub fn is_weak_key(key: &[u8; KEY_LEN]) -> bool {
+    // A clamped scalar is a multiple of 8, which sends every point of order
+    // 1, 2, 4 or 8 to the identity, encoded as u = 0. Every other point has a
+    // large prime factor in its order and stays away from it.
+    curve25519_dalek::MontgomeryPoint(*key)
+        .mul_clamped([0x5a; KEY_LEN])
+        .to_bytes()
+        == [0u8; KEY_LEN]
+}
+
+/// Can `s` be an invite's address list? Host names, IPv4 and IPv6 literals
+/// (with ports, brackets and zone ids), commas between entries and
+/// `relay=host:port`. Everything else (spaces, newlines, quotes, `#`, escape
+/// codes) is refused, so a crafted invite can't add lines to the contacts
+/// file or put control sequences on the screen.
+pub fn valid_addr_list(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_ADDR_LEN
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".:-[]%,=_".contains(&b))
 }
 
 /// A peer's public key.
@@ -59,6 +91,9 @@ impl PublicId {
         key.copy_from_slice(&raw[..KEY_LEN]);
         if raw[KEY_LEN..] != Self::checksum(&key) {
             return Err(IdError::Checksum);
+        }
+        if is_weak_key(&key) {
+            return Err(IdError::WeakKey);
         }
         Ok(PublicId(key))
     }
@@ -225,7 +260,7 @@ impl Invite {
             None => (body, None),
         };
         let (id, addr) = match body.split_once('@') {
-            Some((id, addr)) if !addr.is_empty() => (id, Some(addr.to_string())),
+            Some((id, addr)) if valid_addr_list(addr) => (id, Some(addr.to_string())),
             Some(_) => return Err(IdError::Invite),
             None => (body, None),
         };
@@ -356,6 +391,72 @@ mod tests {
         assert_eq!(with_relay.socket_addrs().len(), 1);
         assert_eq!(with_relay.relay().as_deref(), Some("relay.example:7601"));
         assert_eq!(Invite::parse(&many.encode()).unwrap(), many);
+    }
+
+    #[test]
+    fn invites_with_smuggled_text_are_refused() {
+        let id = Identity::generate().public;
+        let evil = Identity::generate().public;
+        // A newline in the address would add a second line (another key!) to
+        // contacts.txt when the invite is saved.
+        for addr in [
+            format!("1.2.3.4\nalice {}:{evil}@5.6.7.8", crate::APP_NAME),
+            "1.2.3.4\r:7600".to_string(),
+            "1.2.3.4 7600".to_string(),
+            "1.2.3.4\u{1b}[2J".to_string(),
+            "host'name".to_string(),
+            "a".repeat(MAX_ADDR_LEN + 1),
+        ] {
+            let s = format!("{}:{id}@{addr}", crate::APP_NAME);
+            assert_eq!(Invite::parse(&s), Err(IdError::Invite), "{addr:?}");
+            assert!(!valid_addr_list(&addr));
+        }
+        // Everything the app itself writes still parses.
+        for addr in [
+            "192.168.1.20:7600",
+            "[2001:db8::1]:7600",
+            "[fe80::1%en0]:7600",
+            "my-host.example_net:7600,100.64.1.2:7600,relay=relay.example:7601",
+        ] {
+            let s = format!("{}:{id}@{addr}", crate::APP_NAME);
+            assert_eq!(Invite::parse(&s).unwrap().addr.as_deref(), Some(addr));
+        }
+    }
+
+    #[test]
+    fn weak_keys_are_refused() {
+        let mut weak: Vec<[u8; KEY_LEN]> = vec![[0; KEY_LEN], {
+            let mut k = [0; KEY_LEN];
+            k[0] = 1;
+            k
+        }];
+        // The two points of order 8, and p - 1, p, p + 1 (non-canonical
+        // encodings of small-order points), as listed by libsodium.
+        weak.push([
+            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+            0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+            0x5f, 0x49, 0xb8, 0x00,
+        ]);
+        weak.push([
+            0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83,
+            0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd,
+            0xd0, 0x9f, 0x11, 0x57,
+        ]);
+        for low in [0xec, 0xed, 0xee] {
+            let mut k = [0xff; KEY_LEN];
+            k[0] = low;
+            k[31] = 0x7f;
+            weak.push(k);
+        }
+        for k in weak {
+            assert!(is_weak_key(&k), "{k:02x?}");
+            let text = PublicId(k).encode();
+            assert_eq!(PublicId::parse(&text), Err(IdError::WeakKey));
+        }
+        for _ in 0..200 {
+            let id = Identity::generate().public;
+            assert!(!is_weak_key(&id.0));
+        }
     }
 
     #[test]

@@ -1004,6 +1004,11 @@ pub fn attune(
             Some(Ok(conn)) => conn,
         };
         let mut new_contact = None;
+        // A join code works once, whoever presents it: even a friend who is
+        // already in your party spends it, so nobody else can use it later.
+        if let Some(t) = &conn.joined_with {
+            home.use_join_token(t)?;
+        }
         let known = home
             .contacts()?
             .into_iter()
@@ -1012,10 +1017,6 @@ pub fn attune(
         let name = match known {
             Some(n) => n,
             None => {
-                // Let in by a join code: it is now spent.
-                if let Some(t) = &conn.joined_with {
-                    home.use_join_token(t)?;
-                }
                 new_contact = Some(Invite {
                     id: conn.remote,
                     addr: None,
@@ -1318,6 +1319,10 @@ fn call_screen(
                     });
                 }
                 CallEvent::Joined { id, remote, code } => {
+                    // Spent whoever used it (see `attune`).
+                    if let Some(t) = code {
+                        let _ = home.use_join_token(&t);
+                    }
                     let known = home
                         .contacts()
                         .unwrap_or_default()
@@ -1330,9 +1335,6 @@ fn call_screen(
                             log.push_back(Missive::note(format!("{n} joined the call.")));
                         }
                         None => {
-                            if let Some(t) = code {
-                                let _ = home.use_join_token(&t);
-                            }
                             pending_saves.push((id, remote));
                             log.push_back(Missive::note(
                                 "Someone joined with one of your join codes.".into(),

@@ -281,7 +281,12 @@ fn main() -> Result<()> {
             port,
         } => {
             let addr = match (addr, stun_server) {
-                (Some(a), _) => Some(a),
+                (Some(a), _) => {
+                    if !sending_proto::identity::valid_addr_list(&a) {
+                        bail!("`{a}` isn't an address list; write host:port, several separated by commas (e.g. 192.168.1.20:7600,my.host:7600)");
+                    }
+                    Some(a)
+                }
                 (None, Some(s)) => {
                     let sock = UdpSocket::bind(("0.0.0.0", port))?;
                     let server = table::resolve(&s, 3478)?;

@@ -568,3 +568,217 @@ fn join_code_works_through_the_relay_alongside_party_rooms() {
     assert_eq!(used, Some(code));
     assert!(relayed);
 }
+
+/// Capture one HS1 from `who` calling `callee` that never reaches the callee
+/// (the attacker stands where the callee should be).
+fn capture_hs1(who: Identity, callee: sending_proto::identity::PublicId) -> Vec<u8> {
+    let attacker = UdpSocket::bind("127.0.0.1:0").unwrap();
+    attacker
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let att_addr = attacker.local_addr().unwrap();
+    let cap = thread::spawn(move || {
+        let _ = Connection::connect(
+            sock(),
+            &who,
+            callee,
+            Route::Direct(att_addr),
+            Duration::from_millis(300),
+        );
+    });
+    let mut buf = [0u8; 2048];
+    let (n, _) = attacker.recv_from(&mut buf).unwrap();
+    assert_eq!(buf[0], packet::HS1);
+    cap.join().unwrap();
+    buf[..n].to_vec()
+}
+
+/// A UDP proxy between one client and `server`. `hook` sees every datagram
+/// from the client before it is forwarded and may delay or drop it
+/// (return false); `back` does the same for datagrams from the server.
+fn spawn_proxy(
+    server: SocketAddr,
+    secs: u64,
+    mut hook: impl FnMut(&[u8]) -> bool + Send + 'static,
+    mut back: impl FnMut(&[u8]) -> bool + Send + 'static,
+) -> SocketAddr {
+    let proxy = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let paddr = proxy.local_addr().unwrap();
+    thread::spawn(move || {
+        let mut client: Option<SocketAddr> = None;
+        let mut buf = [0u8; 2048];
+        proxy
+            .set_read_timeout(Some(Duration::from_secs(secs)))
+            .unwrap();
+        while let Ok((n, from)) = proxy.recv_from(&mut buf) {
+            if from == server {
+                if let Some(c) = client {
+                    if back(&buf[..n]) {
+                        let _ = proxy.send_to(&buf[..n], c);
+                    }
+                }
+            } else {
+                client = Some(from);
+                if hook(&buf[..n]) {
+                    let _ = proxy.send_to(&buf[..n], server);
+                }
+            }
+        }
+    });
+    paddr
+}
+
+#[test]
+fn replayed_handshake_cannot_push_out_the_real_caller() {
+    let alice = Identity::generate();
+    let alice2 = Identity::from_private(*alice.private_bytes());
+    let bob = Identity::generate();
+    let (a_pub, b_pub) = (alice.public, bob.public);
+    // An HS1 of Alice's that Bob never saw (captured on the way).
+    let old_hs1 = capture_hs1(alice2, b_pub);
+    let bs = sock();
+    let baddr = bs.local_addr().unwrap();
+    let callee = thread::spawn(move || {
+        Connection::accept(bs, &bob, &[a_pub], None, &[], Some(Duration::from_secs(5)))
+    });
+    // Right after Bob answers the real call, and before Alice's confirming
+    // packet arrives, the attacker replays the old HS1 at Bob.
+    let attacker = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut replayed = false;
+    let paddr = spawn_proxy(
+        baddr,
+        6,
+        move |pkt| {
+            if pkt[0] == packet::DATA && !replayed {
+                replayed = true;
+                attacker.send_to(&old_hs1, baddr).unwrap();
+                thread::sleep(Duration::from_millis(150));
+            }
+            true
+        },
+        |_| true,
+    );
+    let c = Connection::connect(
+        sock(),
+        &alice,
+        b_pub,
+        Route::Direct(paddr),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    c.send_text("still me").unwrap();
+    let got = callee
+        .join()
+        .unwrap()
+        .expect("the real caller gets through");
+    assert_eq!(got.remote, a_pub);
+    assert_eq!(
+        next_event(&got, |e| matches!(e, Event::Text(_))),
+        Event::Text("still me".into())
+    );
+}
+
+#[test]
+fn handshake_replayed_after_the_call_gets_no_answer() {
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+    let bob2 = Identity::from_private(*bob.private_bytes());
+    let (a_pub, b_pub) = (alice.public, bob.public);
+    let bs = sock();
+    let baddr = bs.local_addr().unwrap();
+    let callee = thread::spawn(move || {
+        Connection::accept(bs, &bob, &[a_pub], None, &[], Some(Duration::from_secs(5))).unwrap()
+    });
+    // Record Alice's HS1 on its way to Bob.
+    let seen: Arc<std::sync::Mutex<Option<Vec<u8>>>> = Arc::default();
+    let rec = seen.clone();
+    let paddr = spawn_proxy(
+        baddr,
+        6,
+        move |pkt| {
+            if pkt[0] == packet::HS1 {
+                rec.lock().unwrap().get_or_insert_with(|| pkt.to_vec());
+            }
+            true
+        },
+        |_| true,
+    );
+    let _a = Connection::connect(
+        sock(),
+        &alice,
+        b_pub,
+        Route::Direct(paddr),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let _b = callee.join();
+    let hs1 = seen.lock().unwrap().clone().unwrap();
+    // Bob listens again (new socket, new listener); the replay gets silence.
+    let bs2 = sock();
+    let baddr2 = bs2.local_addr().unwrap();
+    let callee2 = thread::spawn(move || {
+        Connection::accept(
+            bs2,
+            &bob2,
+            &[a_pub],
+            None,
+            &[],
+            Some(Duration::from_millis(1500)),
+        )
+    });
+    let attacker = UdpSocket::bind("127.0.0.1:0").unwrap();
+    attacker
+        .set_read_timeout(Some(Duration::from_millis(800)))
+        .unwrap();
+    attacker.send_to(&hs1, baddr2).unwrap();
+    let mut buf = [0u8; 2048];
+    assert!(
+        attacker.recv_from(&mut buf).is_err(),
+        "a replayed handshake must not be answered"
+    );
+    assert!(matches!(
+        callee2.join().unwrap(),
+        Err(SessionError::Timeout)
+    ));
+}
+
+#[test]
+fn lost_answers_are_recovered_by_retransmission() {
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+    let (a_pub, b_pub) = (alice.public, bob.public);
+    let bs = sock();
+    let baddr = bs.local_addr().unwrap();
+    let callee = thread::spawn(move || {
+        Connection::accept(bs, &bob, &[a_pub], None, &[], Some(Duration::from_secs(6))).unwrap()
+    });
+    // The first two HS2s are lost; Alice's retransmitted (identical) HS1 must
+    // still be answered.
+    let mut dropped = 0;
+    let paddr = spawn_proxy(
+        baddr,
+        8,
+        |_| true,
+        move |pkt| {
+            if pkt[0] == packet::HS2 && dropped < 2 {
+                dropped += 1;
+                return false;
+            }
+            true
+        },
+    );
+    let c = Connection::connect(
+        sock(),
+        &alice,
+        b_pub,
+        Route::Direct(paddr),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    c.send_text("third time").unwrap();
+    let b = callee.join().unwrap();
+    assert_eq!(
+        next_event(&b, |e| matches!(e, Event::Text(_))),
+        Event::Text("third time".into())
+    );
+}

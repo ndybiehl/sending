@@ -11,9 +11,10 @@
 //!   authenticated transport packet, which a replayer cannot produce.
 
 use crate::file::FileMsg;
-use crate::identity::{Identity, JoinToken, PublicId, JOIN_TOKEN_LEN, KEY_LEN};
+use crate::identity::{is_weak_key, Identity, JoinToken, PublicId, JOIN_TOKEN_LEN, KEY_LEN};
 use crate::packet::{self, inner, MAX_PACKET, NONCE_LEN, TAG_LEN};
 use crate::replay::ReplayWindow;
+use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,6 +28,58 @@ pub const MAX_CLOCK_SKEW_SECS: u64 = 15 * 60;
 const HS_RETRY: Duration = Duration::from_millis(400);
 /// Socket poll granularity.
 const POLL: Duration = Duration::from_millis(50);
+/// How long an answered handshake waits for the caller's first authenticated
+/// packet. Long enough to cover a caller that keeps retransmitting the same
+/// HS1 because every HS2 got lost (callers give up after 20 s).
+const PENDING_TTL: Duration = Duration::from_secs(20);
+/// Most answered-but-unconfirmed handshakes kept at once (oldest dropped
+/// first), so stray or replayed handshakes can't crowd out a real caller.
+const MAX_PENDING: usize = 8;
+/// An HS1 is accepted while its timestamp is within the clock skew of ours,
+/// i.e. for up to twice the skew; remember answered ones that long.
+const SEEN_HS1_TTL: Duration = Duration::from_secs(2 * MAX_CLOCK_SKEW_SECS + 60);
+/// Bound on the replay cache (only handshakes that passed every check, i.e.
+/// from real friends, are stored, so this is never reached in practice).
+const SEEN_HS1_MAX: usize = 4096;
+/// Bytes of an HS1 before its encrypted payload: type, ephemeral key, and
+/// the encrypted static key with its tag.
+const HS1_MIN: usize = 1 + KEY_LEN + KEY_LEN + TAG_LEN + 8 + TAG_LEN;
+
+/// Ephemeral keys of the HS1s this process has answered, with when. A
+/// captured HS1 replayed later is recognised by its (plaintext) ephemeral key
+/// and ignored before any Diffie-Hellman work, so it can neither cost us CPU
+/// nor produce a reply. Process-wide so it survives a listener restarting
+/// between calls.
+static SEEN_HS1: std::sync::LazyLock<Mutex<std::collections::HashMap<[u8; KEY_LEN], Instant>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+fn hs1_seen_before(ephemeral: &[u8; KEY_LEN]) -> bool {
+    SEEN_HS1
+        .lock()
+        .unwrap()
+        .get(ephemeral)
+        .is_some_and(|t| t.elapsed() < SEEN_HS1_TTL)
+}
+
+fn remember_hs1(ephemeral: [u8; KEY_LEN]) {
+    let mut seen = SEEN_HS1.lock().unwrap();
+    let now = Instant::now();
+    if seen.len() >= SEEN_HS1_MAX {
+        seen.retain(|_, t| now.duration_since(*t) < SEEN_HS1_TTL);
+    }
+    if seen.len() >= SEEN_HS1_MAX {
+        if let Some(oldest) = seen.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k) {
+            seen.remove(&oldest);
+        }
+    }
+    seen.insert(ephemeral, now);
+}
+
+/// The sender's ephemeral public key, sent in the clear at the start of HS1
+/// and HS2.
+fn ephemeral_of(pkt: &[u8]) -> Option<[u8; KEY_LEN]> {
+    pkt.get(1..1 + KEY_LEN)?.try_into().ok()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -307,6 +360,11 @@ impl Connection {
             if pkt.len() < 2 || pkt[0] != packet::HS2 {
                 continue;
             }
+            // A small-order ephemeral would take the ephemeral DHs out of the
+            // key schedule (no forward secrecy); only a broken peer sends one.
+            if ephemeral_of(pkt).is_none_or(|e| is_weak_key(&e)) {
+                continue;
+            }
             let mut payload = [0u8; 64];
             if hs.read_message(&pkt[1..], &mut payload).is_err() {
                 continue; // forged or corrupted; keep waiting
@@ -444,9 +502,11 @@ impl Connection {
         let deadline = timeout.map(|t| Instant::now() + t);
         let mut buf = vec![0u8; MAX_PACKET + 64];
         let mut next_tick = Instant::now();
-        // A handshake we answered but that has not yet been confirmed by an
-        // authenticated transport packet.
-        let mut pending: Option<(Connection, Instant)> = None;
+        // Handshakes we answered that have not yet been confirmed by an
+        // authenticated transport packet, oldest first. Several at once, so a
+        // stray HS1 (say, a replay we had never seen) can't push out the
+        // caller who is really there.
+        let mut pending: VecDeque<(Connection, Instant)> = VecDeque::new();
         loop {
             let now = Instant::now();
             if deadline.is_some_and(|d| now >= d) || cancel.load(Ordering::Relaxed) {
@@ -466,12 +526,8 @@ impl Connection {
                 }
                 next_tick = now + Duration::from_millis(500);
             }
-            if pending
-                .as_ref()
-                .is_some_and(|(_, t)| now.duration_since(*t) > Duration::from_secs(5))
-            {
-                pending = None; // never confirmed (e.g. a replayed HS1)
-            }
+            // Never confirmed: a caller that gave up, or a replayed HS1.
+            pending.retain(|(_, t)| now.duration_since(*t) < PENDING_TTL);
             let (len, from) = match inbox {
                 Some(q) => match q.recv_timeout(POLL) {
                     Ok((d, f)) => {
@@ -519,10 +575,19 @@ impl Connection {
             };
             match pkt.first() {
                 Some(&packet::HS1) => {
-                    if let Some((c, _)) = &pending {
-                        if c.handle_duplicate_hs1(pkt, from, &route_for(via)) {
-                            continue;
-                        }
+                    // A retransmission of one we answered: same reply again.
+                    if pending
+                        .iter()
+                        .any(|(c, _)| c.handle_duplicate_hs1(pkt, from, &route_for(via)))
+                    {
+                        continue;
+                    }
+                    // Cheap checks before any Diffie-Hellman work.
+                    let Some(ephemeral) = ephemeral_of(pkt).filter(|_| pkt.len() >= HS1_MIN) else {
+                        continue;
+                    };
+                    if is_weak_key(&ephemeral) || hs1_seen_before(&ephemeral) {
+                        continue; // degenerate, or a replay of one we answered
                     }
                     let mut hs = builder(&params, &prologue, me)?.build_responder()?;
                     let mut payload = [0u8; 64];
@@ -534,6 +599,9 @@ impl Connection {
                     };
                     let mut key = [0u8; KEY_LEN];
                     key.copy_from_slice(rs);
+                    if is_weak_key(&key) {
+                        continue;
+                    }
                     let caller = PublicId(key);
                     let joined_with = if pn == 8 + JOIN_TOKEN_LEN {
                         let mut t = [0u8; JOIN_TOKEN_LEN];
@@ -551,6 +619,7 @@ impl Connection {
                     if now_secs().abs_diff(ts) > MAX_CLOCK_SKEW_SECS {
                         continue;
                     }
+                    remember_hs1(ephemeral);
                     let mut out = vec![0u8; MAX_PACKET];
                     out[0] = packet::HS2;
                     let n = hs.write_message(&[], &mut out[1..])?;
@@ -568,19 +637,20 @@ impl Connection {
                         caller,
                     );
                     c.joined_with = joined_with;
-                    pending = Some((c, now));
+                    if pending.len() >= MAX_PENDING {
+                        pending.pop_front();
+                    }
+                    pending.push_back((c, now));
                 }
                 Some(&packet::DATA) => {
-                    if let Some((c, _)) = &pending {
-                        // Authenticated DATA proves the caller, whichever path
-                        // it took (a caller trying several paths may get
-                        // through on more than one); that path becomes the route.
-                        if c.open(pkt).is_some() {
-                            let (mut c, _) = pending.take().unwrap();
-                            c.route = route_for(via);
-                            *c.peer_addr.lock().unwrap() = from;
-                            return Ok(c);
-                        }
+                    // Authenticated DATA proves the caller, whichever path it
+                    // took (a caller trying several paths may get through on
+                    // more than one); that path becomes the route.
+                    if let Some(i) = pending.iter().position(|(c, _)| c.open(pkt).is_some()) {
+                        let (mut c, _) = pending.remove(i).unwrap();
+                        c.route = route_for(via);
+                        *c.peer_addr.lock().unwrap() = from;
+                        return Ok(c);
                     }
                 }
                 _ => {}
