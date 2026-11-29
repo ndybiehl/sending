@@ -79,13 +79,21 @@ forward its handshakes (only COOKIE replies need a current relay).
 * A current **caller** also sends, once a second, a version-1 HS1 (the
   `v1` prologue, no MACs, 105 or 121 bytes) whose timestamp's lowest byte is
   `0xA5`. Only an older callee answers it; a 49-byte version-1 HS2 that
-  decrypts tells the caller the friend must update (it never confirms that
-  session).
-* A current **callee** never answers a version-1 HS1. At most once a second it
-  reads one (two Diffie-Hellman operations) and, if it comes from someone
-  allowed to call and isn't marked `0xA5`, tells its user which friend tried
-  with an older version.
-* Older builds can't be told anything: they just time out.
+  decrypts tells the caller the friend must update.
+* A current **callee** reads a version-1 HS1 at most once a second (two
+  Diffie-Hellman operations). If it comes from someone allowed to call (or
+  with a valid join code, which is not spent), has a timestamp within 15
+  minutes and isn't marked `0xA5`, it tells its user which friend tried with an
+  older version.
+* So that the **older** side's user is told too, using only what older builds
+  already do: the current side completes the version-1 handshake (the callee
+  answers such an HS1, at most once per person every 30 s; the caller confirms
+  the probe's answer, except when it carried a join code, which confirming
+  would spend), sends one TEXT, *"Your Sending is out of date: the person on the
+  other end runs a newer version, which can't talk to this one. Update it…"*,
+  and a BYE 8 seconds later. The older build shows the message on its call
+  screen, then "… ended the spell", and doesn't reconnect. Nothing it sends
+  over that session is used; it is never a real call.
 
 An invite may list several addresses separated by commas
 (`<app>:<id>@a,b,c[#code]`). The caller sends HS1 to all of them each retry

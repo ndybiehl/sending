@@ -1205,15 +1205,55 @@ fn a_flooded_listener_wants_cookies_and_friends_still_get_in() {
     );
 }
 
-/// A listener running protocol version 1, as in older releases.
-fn spawn_old_listener(me: Identity, allow: sending_proto::identity::PublicId) -> SocketAddr {
+/// What a version-1 peer received over its session: "text:<message>",
+/// "bye", "keepalive", ... in order.
+type Heard = Arc<std::sync::Mutex<Vec<String>>>;
+
+/// Decrypt version-1 DATA with `t` and note what it was.
+fn hear(t: &snow::StatelessTransportState, pkt: &[u8], heard: &Heard) {
+    if pkt.len() < 9 + 16 || pkt[0] != packet::DATA {
+        return;
+    }
+    let nonce = u64::from_be_bytes(pkt[1..9].try_into().unwrap());
+    let mut out = vec![0u8; pkt.len()];
+    let Ok(n) = t.read_message(nonce, &pkt[9..], &mut out) else {
+        return;
+    };
+    let what = match out[..n].first() {
+        Some(3) => {
+            let len = u16::from_be_bytes([out[1], out[2]]) as usize;
+            format!("text:{}", String::from_utf8_lossy(&out[3..3 + len]))
+        }
+        Some(4) => "bye".into(),
+        Some(2) => "keepalive".into(),
+        Some(k) => format!("kind {k}"),
+        None => return,
+    };
+    heard.lock().unwrap().push(what);
+}
+
+/// A listener running protocol version 1, as in older releases. It answers
+/// `allow`'s handshakes and notes what then arrives over the session.
+fn spawn_old_listener(
+    me: Identity,
+    allow: sending_proto::identity::PublicId,
+) -> (SocketAddr, Heard) {
     let s = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = s.local_addr().unwrap();
+    let heard: Heard = Arc::default();
+    let h2 = heard.clone();
     thread::spawn(move || {
-        s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
         let params: snow::params::NoiseParams = sending_proto::NOISE_PARAMS.parse().unwrap();
+        let mut sessions: Vec<snow::StatelessTransportState> = Vec::new();
         let mut buf = [0u8; 2048];
         while let Ok((n, from)) = s.recv_from(&mut buf) {
+            if buf[0] == packet::DATA {
+                for t in &sessions {
+                    hear(t, &buf[..n], &h2);
+                }
+                continue;
+            }
             if buf[0] != packet::HS1 {
                 continue;
             }
@@ -1237,9 +1277,10 @@ fn spawn_old_listener(me: Identity, allow: sending_proto::identity::PublicId) ->
             let m = hs.write_message(&[], &mut out[1..]).unwrap();
             out.truncate(1 + m);
             let _ = s.send_to(&out, from);
+            sessions.push(hs.into_stateless_transport_mode().unwrap());
         }
     });
-    addr
+    (addr, heard)
 }
 
 #[test]
@@ -1247,7 +1288,7 @@ fn a_caller_is_told_when_the_friend_runs_an_older_version() {
     let alice = Identity::generate();
     let bob = Identity::generate();
     let (a_pub, b_pub) = (alice.public, bob.public);
-    let old = spawn_old_listener(bob, a_pub);
+    let (old, heard) = spawn_old_listener(bob, a_pub);
     let start = Instant::now();
     let r = Connection::connect(
         sock(),
@@ -1258,6 +1299,93 @@ fn a_caller_is_told_when_the_friend_runs_an_older_version() {
     );
     assert!(matches!(r, Err(SessionError::PeerTooOld)), "{:?}", r.err());
     assert!(start.elapsed() < Duration::from_secs(3), "said so promptly");
+    // The older side is told too: a message on its call screen, then a
+    // hang-up a few seconds later (so it doesn't try to reconnect).
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline && !heard.lock().unwrap().iter().any(|h| h == "bye") {
+        thread::sleep(Duration::from_millis(100));
+    }
+    let heard = heard.lock().unwrap().clone();
+    let note = heard
+        .iter()
+        .position(|h| h.starts_with("text:") && h.contains("out of date"))
+        .expect("the old side gets the update note");
+    let bye = heard
+        .iter()
+        .position(|h| h == "bye")
+        .expect("and a hang-up");
+    assert!(note < bye, "{heard:?}");
+}
+
+#[test]
+fn an_old_caller_is_told_to_update() {
+    // An older release calls a current listener: it can't really connect,
+    // but its call screen gets a message saying to update, then a hang-up.
+    let bob = Identity::generate();
+    let alice = Identity::generate();
+    let (a_pub, b_pub) = (alice.public, bob.public);
+    let bs = sock();
+    let baddr = bs.local_addr().unwrap();
+    let listener = thread::spawn(move || {
+        Connection::accept(bs, &bob, &[a_pub], None, &[], Some(Duration::from_secs(3)))
+    });
+    let params: snow::params::NoiseParams = sending_proto::NOISE_PARAMS.parse().unwrap();
+    let prologue = sending_proto::prologue_for(1);
+    let mut hs = snow::Builder::new(params)
+        .prologue(&prologue)
+        .unwrap()
+        .local_private_key(alice.private_bytes())
+        .unwrap()
+        .remote_public_key(&b_pub.0)
+        .unwrap()
+        .build_initiator()
+        .unwrap();
+    let mut hs1 = vec![0u8; 256];
+    hs1[0] = packet::HS1;
+    let ts = unix_now() & !0xFF; // an old client: no probe marker
+    let n = hs.write_message(&ts.to_be_bytes(), &mut hs1[1..]).unwrap();
+    hs1.truncate(1 + n);
+    let me = UdpSocket::bind("127.0.0.1:0").unwrap();
+    me.set_read_timeout(Some(Duration::from_millis(400)))
+        .unwrap();
+    let mut buf = [0u8; 2048];
+    // Retransmit like an old client until the (version-1) answer comes.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let transport = loop {
+        assert!(Instant::now() < deadline, "no answer for the old client");
+        me.send_to(&hs1, baddr).unwrap();
+        if let Ok((n, _)) = me.recv_from(&mut buf) {
+            if n == 49 && buf[0] == packet::HS2 {
+                let mut p = [0u8; 64];
+                hs.read_message(&buf[1..n], &mut p).unwrap();
+                break hs.into_stateless_transport_mode().unwrap();
+            }
+        }
+    };
+    // Confirm, as an old client does, with an encrypted keepalive.
+    let mut data = vec![packet::DATA];
+    data.extend_from_slice(&0u64.to_be_bytes());
+    let mut ct = vec![0u8; 64];
+    let m = transport.write_message(0, &[2], &mut ct).unwrap();
+    data.extend_from_slice(&ct[..m]);
+    me.send_to(&data, baddr).unwrap();
+    let heard: Heard = Arc::default();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline && !heard.lock().unwrap().iter().any(|h| h == "bye") {
+        if let Ok((n, _)) = me.recv_from(&mut buf) {
+            hear(&transport, &buf[..n], &heard);
+        }
+    }
+    let heard = heard.lock().unwrap().clone();
+    assert!(
+        heard
+            .iter()
+            .any(|h| h.starts_with("text:") && h.contains("out of date")),
+        "{heard:?}"
+    );
+    assert_eq!(heard.last().map(String::as_str), Some("bye"), "{heard:?}");
+    // And it never became a real call on the listener's side.
+    assert!(listener.join().unwrap().is_err());
 }
 
 #[test]
@@ -1289,11 +1417,17 @@ fn a_listener_notices_a_friend_calling_with_an_older_version() {
         .unwrap();
     thread::sleep(Duration::from_millis(1200));
     assert_ne!(recent_old_version_caller(), Some(c_pub));
-    // Alice really runs an old version.
+    // A version probe is never answered.
+    let mut buf = [0u8; 256];
+    assert!(s.recv_from(&mut buf).is_err(), "a probe gets no answer");
+    // Alice really runs an old version: noticed, and answered as her
+    // version would be (so her screen can be told to update).
     let ts = unix_now() & !0xFF; // any timestamp without the marker
     s.send_to(&craft_hs1(&alice, &b_pub, 1, ts), baddr).unwrap();
-    let mut buf = [0u8; 256];
-    assert!(s.recv_from(&mut buf).is_err(), "never answered");
-    assert!(listener.join().unwrap().is_err());
+    let (n, _) = s
+        .recv_from(&mut buf)
+        .expect("an old client gets a version-1 answer");
+    assert_eq!((n, buf[0]), (49, packet::HS2));
+    assert!(listener.join().unwrap().is_err(), "but never a real call");
     assert_eq!(recent_old_version_caller(), Some(a_pub));
 }

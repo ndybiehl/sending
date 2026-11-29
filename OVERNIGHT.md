@@ -390,3 +390,29 @@ with a version bump and clear messages; keep `--strict` opt-in.
   person joining as a group member, relayed calls through both the old and the new relay.
 - Scratch identities and the old-release build lived only in the session scratchpad; nothing
   outside this worktree was changed, installed or signed.
+
+### 10:10 — Randy's decisions re-checked; old clients now get the message too
+
+Re-read the decisions (brief and OVERNIGHT.md, both unchanged since 08:54): HS1 hardening is
+done, `--strict` stays opt-in, branch-only. One part of decision 1 was only half met: *old*
+clients still timed out silently; only users of the new build got a message. Fixed using only
+behaviour old builds already have:
+
+- A current listener answers an old friend's version-1 handshake (at most once per person per
+  30 s, only for people allowed to call or holding a valid join code, which is not spent, and
+  only with a fresh timestamp), and a current caller confirms an old listener's answer to its
+  probe (not when the call used a join code, since confirming would spend it).
+- Over that one version-1 session the current side sends a single message, "Your Sending is
+  out of date: the person on the other end runs a newer version, which can't talk to this
+  one. Update it (run the install line again)…", waits 8 s so it can be read, then hangs up,
+  so the old build shows the message on its call screen and then "… ended the spell" (no
+  reconnect loop). Nothing received over it is used; it never becomes a real call.
+- The new caller's message adds "Their screen shows a note saying so."
+- Tests (emulated v1 peers on both sides; both fail if the note isn't sent): the old listener
+  receives the note then a BYE; an old caller receives the note then a BYE and the listener
+  never reports a call. The earlier "old callers are never answered" assertion was updated to
+  the new behaviour (probes are still never answered). 121 tests pass.
+- Not run end to end against the real old binary: on the old side this opens a call screen,
+  and with it the microphone, which tonight's rules forbid. Worth one manual try with a
+  friend who hasn't updated yet.
+- Docs: PROTOCOL.md Versions section, README version note, manual's Updating section.

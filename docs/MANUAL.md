@@ -152,8 +152,9 @@ install command, just run it again.)
 **Everyone needs the same protocol version.** The current version (2) protects
 its handshakes in a way older releases don't understand: a current Sending and
 an older one can't call each other. When that happens, the current one says so
-("their Sending is an older version... ask them to update"); the older one just
-never connects. Update your relay too (see below).
+("their Sending is an older version... ask them to update"), and the older one
+briefly opens its call screen with a message from the other side saying it is
+out of date, then ends the call by itself. Update your relay too (see below).
 
 ## Your first session
 

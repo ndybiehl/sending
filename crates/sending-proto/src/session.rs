@@ -126,25 +126,26 @@ fn notice_old_caller(
     me: &Identity,
     allow: &dyn Fn(&PublicId) -> bool,
     tokens: &[JoinDigest],
-) {
+) -> Option<(PublicId, snow::HandshakeState)> {
     let params: snow::params::NoiseParams = crate::NOISE_PARAMS.parse().expect("params");
     let prologue = crate::prologue_for(1);
-    let Ok(Ok(mut hs)) = builder(&params, &prologue, me).map(|b| b.build_responder()) else {
-        return;
-    };
+    let mut hs = builder(&params, &prologue, me)
+        .ok()?
+        .build_responder()
+        .ok()?;
     count_handshake_work();
     let mut payload = [0u8; 64];
-    let Ok(pn) = hs.read_message(&pkt[1..], &mut payload) else {
-        return;
-    };
-    let Some(rs) = hs
+    let pn = hs.read_message(&pkt[1..], &mut payload).ok()?;
+    let rs = hs
         .get_remote_static()
-        .and_then(|k| <[u8; KEY_LEN]>::try_from(k).ok())
-    else {
-        return;
-    };
+        .and_then(|k| <[u8; KEY_LEN]>::try_from(k).ok())?;
     if pn < 8 || payload[7] == PROBE_MARK || is_weak_key(&rs) {
-        return; // malformed, or a current caller's version probe
+        return None; // malformed, or a current caller's version probe
+    }
+    // A recorded old handshake replayed later is neither news nor worth an answer.
+    let ts = u64::from_be_bytes(payload[..8].try_into().ok()?);
+    if now_secs().abs_diff(ts) > MAX_CLOCK_SKEW_SECS {
+        return None;
     }
     let caller = PublicId(rs);
     let invited = pn == 8 + JOIN_TOKEN_LEN && {
@@ -153,9 +154,33 @@ fn notice_old_caller(
         let d = join_digest(&t);
         tokens.iter().any(|k| ct_eq(k, &d))
     };
-    if invited || allow(&caller) {
-        *OLD_PEER_NOTICE.lock().unwrap() = Some((caller, Instant::now()));
+    if !(invited || allow(&caller)) {
+        return None;
     }
+    *OLD_PEER_NOTICE.lock().unwrap() = Some((caller, Instant::now()));
+    Some((caller, hs))
+}
+
+/// What an older Sending is told, as a message on its call screen, by a
+/// current one it can't really talk to.
+pub const UPDATE_NOTE: &str = "Your Sending is out of date: the person on the other end runs \
+a newer version, which can't talk to this one. Update it (run the install line again), then \
+try again. This call will end by itself.";
+
+/// How long such a call stays up so the message can be read.
+const COURTESY_LINGER: Duration = Duration::from_secs(8);
+
+/// Tell an older Sending, over a version-1 session it just confirmed, that
+/// it must update: the message, a short wait so it can be read, then a
+/// hang-up (so it doesn't try to reconnect). Only ever sends.
+fn tell_to_update(conn: Connection) {
+    let _ = std::thread::Builder::new()
+        .name("old-peer".into())
+        .spawn(move || {
+            let _ = conn.send_text(UPDATE_NOTE);
+            std::thread::sleep(COURTESY_LINGER);
+            let _ = conn.send_bye();
+        });
 }
 
 /// A listener's flood defence: counts handshakes that need DH work and,
@@ -749,10 +774,32 @@ impl Connection {
                 // holds their key): tell the user why this can't work.
                 Some(&packet::HS2) if pkt.len() == handshake::HS2_V1_LEN => {
                     let mut payload = [0u8; 64];
-                    if probe_hs.read_message(&pkt[1..], &mut payload).is_ok() {
-                        return Err(SessionError::PeerTooOld);
+                    if probe_hs.read_message(&pkt[1..], &mut payload).is_err() {
+                        continue;
                     }
-                    continue;
+                    // Their screen can say "update" too: confirm the old
+                    // session and send the note. Not when joining with a
+                    // code, though: confirming would spend it.
+                    if token.is_none() {
+                        if let Ok(transport) = probe_hs.into_stateless_transport_mode() {
+                            let route = match (via_relay.is_some(), route) {
+                                (true, Some(r)) => r,
+                                _ => Route::Direct(from),
+                            };
+                            let c = Connection::new(
+                                socket.clone(),
+                                from,
+                                route,
+                                transport,
+                                None,
+                                me.public,
+                                remote,
+                            );
+                            let _ = c.send_inner(&[inner::KEEPALIVE]);
+                            tell_to_update(c);
+                        }
+                    }
+                    return Err(SessionError::PeerTooOld);
                 }
                 Some(&packet::HS2) if handshake::hs2_mac1_ok(pkt, &me.public) => {}
                 _ => continue,
@@ -950,6 +997,10 @@ impl Connection {
         let mut pending: VecDeque<(Connection, Instant)> = VecDeque::new();
         let mut busy = Busy::new();
         let mut last_v1: Option<Instant> = None;
+        // Version-1 sessions answered only to tell an older Sending to update.
+        let mut courtesy: VecDeque<(Connection, Instant)> = VecDeque::new();
+        let mut courtesy_told: std::collections::HashMap<PublicId, Instant> =
+            std::collections::HashMap::new();
         loop {
             let now = Instant::now();
             if deadline.is_some_and(|d| now >= d) || cancel.load(Ordering::Relaxed) {
@@ -982,6 +1033,10 @@ impl Connection {
             }
             // Never confirmed: a caller that gave up, or a replayed HS1.
             pending.retain(|(_, t)| now.duration_since(*t) < PENDING_TTL);
+            courtesy.retain(|(_, t)| now.duration_since(*t) < PENDING_TTL);
+            if courtesy_told.len() > 1024 {
+                courtesy_told.clear();
+            }
             let (len, from) = match inbox {
                 Some(q) => match q.recv_timeout(POLL) {
                     Ok((d, f)) => {
@@ -1044,7 +1099,39 @@ impl Connection {
                                 .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
                         {
                             last_v1 = Some(now);
-                            notice_old_caller(pkt, me, allow, tokens);
+                            if let Some((caller, mut hs)) =
+                                notice_old_caller(pkt, me, allow, tokens)
+                            {
+                                // Answer as their version would, once in a
+                                // while, so their screen can say "update".
+                                let fresh = courtesy_told.get(&caller).is_none_or(|t| {
+                                    now.duration_since(*t) >= Duration::from_secs(30)
+                                });
+                                let mut out = vec![0u8; MAX_PACKET];
+                                out[0] = packet::HS2;
+                                if let (true, Ok(n)) = (fresh, hs.write_message(&[], &mut out[1..]))
+                                {
+                                    out.truncate(1 + n);
+                                    let r = route_for(via);
+                                    let _ = socket.send_to(&r.frame(&out), from);
+                                    if let Ok(transport) = hs.into_stateless_transport_mode() {
+                                        courtesy_told.insert(caller, now);
+                                        if courtesy.len() >= 4 {
+                                            courtesy.pop_front();
+                                        }
+                                        let c = Connection::new(
+                                            socket.clone(),
+                                            from,
+                                            r,
+                                            transport,
+                                            None,
+                                            me.public,
+                                            caller,
+                                        );
+                                        courtesy.push_back((c, now));
+                                    }
+                                }
+                            }
                         }
                         continue;
                     }
@@ -1155,6 +1242,14 @@ impl Connection {
                         c.route = route_for(via);
                         *c.peer_addr.lock().unwrap() = from;
                         return Ok(c);
+                    }
+                    // An older Sending confirmed the session we answered only
+                    // to tell it to update: do that (never a real call).
+                    if let Some(i) = courtesy.iter().position(|(c, _)| c.open(pkt).is_some()) {
+                        let (mut c, _) = courtesy.remove(i).unwrap();
+                        c.route = route_for(via);
+                        *c.peer_addr.lock().unwrap() = from;
+                        tell_to_update(c);
                     }
                 }
                 _ => {}

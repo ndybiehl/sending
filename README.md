@@ -36,7 +36,8 @@ reachable address), in a full-screen terminal app. See [Roadmap](#roadmap).
 **Protocol version 2.** This version protects its handshakes in a way older
 releases don't understand, so everyone you call needs to update (run the
 install line again). A current Sending tells you when the other side is too
-old; an old one just never connects.
+old, and sends the older one a message saying so (shown on its call screen
+before the call ends by itself).
 
 ## User manual
 

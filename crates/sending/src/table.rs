@@ -836,10 +836,17 @@ pub fn cast(
     let mut conn = match res {
         None => return Ok("You let the spell fade.".into()),
         Some(Err(sending_proto::session::SessionError::PeerTooOld)) => {
+            // Their screen got a note saying so too, unless this was a join
+            // code (confirming would have spent it).
+            let told = if token.is_none() {
+                " Their screen shows a note saying so."
+            } else {
+                ""
+            };
             return Ok(format!(
                 "{name} answered, but their Sending is an older version that can't talk to \
                  yours (this one protects its handshakes in a new way). Ask them to update: \
-                 the install line updates it."
+                 the install line updates it.{told}"
             ));
         }
         Some(Err(e)) => {
