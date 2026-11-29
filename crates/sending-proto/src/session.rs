@@ -54,6 +54,22 @@ const HS1_MIN: usize = 1 + KEY_LEN + KEY_LEN + TAG_LEN + 8 + TAG_LEN;
 static SEEN_HS1: std::sync::LazyLock<Mutex<std::collections::HashMap<[u8; KEY_LEN], Instant>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
+/// The last friend (or join-code holder) turned away because their clock
+/// is too far from ours: who, by how many seconds (theirs minus ours), when.
+static CLOCK_NOTICE: Mutex<Option<(PublicId, i64, Instant)>> = Mutex::new(None);
+
+/// A friend tried to call in the last minute but was refused because their
+/// clock is off by more than [`MAX_CLOCK_SKEW_SECS`]: who, and by how many
+/// seconds (their clock minus ours). Only authenticated callers who would
+/// otherwise have been let in are reported.
+pub fn recent_clock_refusal() -> Option<(PublicId, i64)> {
+    CLOCK_NOTICE
+        .lock()
+        .unwrap()
+        .filter(|(_, _, at)| at.elapsed() < Duration::from_secs(60))
+        .map(|(who, skew, _)| (who, skew))
+}
+
 fn hs1_seen_before(ephemeral: &[u8; KEY_LEN]) -> bool {
     SEEN_HS1
         .lock()
@@ -686,6 +702,11 @@ impl Connection {
                     }
                     let ts = u64::from_be_bytes(payload[..8].try_into().unwrap());
                     if now_secs().abs_diff(ts) > MAX_CLOCK_SKEW_SECS {
+                        // Still silence for them, but tell our own user: a
+                        // friend whose clock is off can't call, and nothing
+                        // else would ever say why.
+                        *CLOCK_NOTICE.lock().unwrap() =
+                            Some((caller, ts as i64 - now_secs() as i64, Instant::now()));
                         continue;
                     }
                     remember_hs1(ephemeral);

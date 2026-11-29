@@ -939,3 +939,60 @@ fn hub_queue_is_bounded_and_ignores_filler() {
     assert!(queued > 0 && queued <= 256, "queued {queued}");
     hub.stop();
 }
+
+#[test]
+fn a_friend_with_a_wrong_clock_gets_silence_but_we_learn_why() {
+    use sending_proto::session::recent_clock_refusal;
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+    let (a_pub, b_pub) = (alice.public, bob.public);
+    let bs = sock();
+    let baddr = bs.local_addr().unwrap();
+    let callee = thread::spawn(move || {
+        Connection::accept(
+            bs,
+            &bob,
+            &[a_pub],
+            None,
+            &[],
+            Some(Duration::from_millis(1500)),
+        )
+    });
+    // Alice's clock is an hour behind: her HS1 carries that time.
+    let params: snow::params::NoiseParams = sending_proto::NOISE_PARAMS.parse().unwrap();
+    let prologue = sending_proto::prologue();
+    let mut hs = snow::Builder::new(params)
+        .prologue(&prologue)
+        .unwrap()
+        .local_private_key(alice.private_bytes())
+        .unwrap()
+        .remote_public_key(&b_pub.0)
+        .unwrap()
+        .build_initiator()
+        .unwrap();
+    let then = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 3600;
+    let mut msg = vec![0u8; 256];
+    msg[0] = packet::HS1;
+    let n = hs
+        .write_message(&then.to_be_bytes(), &mut msg[1..])
+        .unwrap();
+    msg.truncate(1 + n);
+    let caller = UdpSocket::bind("127.0.0.1:0").unwrap();
+    caller
+        .set_read_timeout(Some(Duration::from_millis(700)))
+        .unwrap();
+    caller.send_to(&msg, baddr).unwrap();
+    let mut buf = [0u8; 512];
+    assert!(
+        caller.recv_from(&mut buf).is_err(),
+        "no answer for a stale clock"
+    );
+    assert!(matches!(callee.join().unwrap(), Err(SessionError::Timeout)));
+    let (who, skew) = recent_clock_refusal().expect("the listener should know why");
+    assert_eq!(who, a_pub);
+    assert!((-3605..=-3595).contains(&skew), "{skew}");
+}

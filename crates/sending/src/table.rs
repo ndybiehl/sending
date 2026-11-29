@@ -954,7 +954,23 @@ pub fn attune(
         .open_router_port
         .then(|| portmap::open_in_background(local.port()));
     let router_status = router.as_ref().map(|r| r.status.clone());
+    let party_names: Vec<(PublicId, String)> =
+        allowed.iter().map(|(n, i)| (*i, n.clone())).collect();
     let extra = move || -> Option<String> {
+        // Someone tried but their clock is off: say so, nothing else would.
+        if let Some((who, skew)) = sending_proto::session::recent_clock_refusal() {
+            let name = party_names
+                .iter()
+                .find(|(i, _)| *i == who)
+                .map(|(_, n)| n.clone())
+                .unwrap_or_else(|| "Someone with a join code".into());
+            let mins = skew.unsigned_abs().div_ceil(60);
+            return Some(format!(
+                "{name} tried to cast, but their clock is {mins} minutes {} yours. \
+                 Ask them to fix their computer's clock (or fix yours), then try again.",
+                if skew > 0 { "ahead of" } else { "behind" }
+            ));
+        }
         let st = router_status.as_ref()?.lock().unwrap().clone();
         Some(match st {
             portmap::Status::Trying => "Router: asking it to open the port...".into(),
