@@ -809,6 +809,15 @@ impl Transfers {
         }
     }
 
+    /// Is data moving (or about to)? Then `tick` needs calling every few
+    /// milliseconds; otherwise a few times a second is plenty (offers are
+    /// re-sent once a second).
+    pub fn busy(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.outgoing.values().any(|o| o.phase != Phase::Offered)
+            || st.incoming.values().any(|i| i.part.is_some())
+    }
+
     /// End of call: drop half-received files.
     pub fn shutdown(&self) {
         let mut st = self.state.lock().unwrap();

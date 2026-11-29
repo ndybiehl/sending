@@ -332,10 +332,14 @@ impl Call {
             let s = shared.clone();
             let h = thread::Builder::new().name("files".into()).spawn(move || {
                 while !s.controls.stop.load(Ordering::Relaxed) {
+                    let mut busy = false;
                     for l in s.legs() {
                         l.files.tick();
+                        busy |= l.files.busy();
                     }
-                    thread::sleep(Duration::from_millis(2));
+                    // Fast only while a transfer is moving, so an idle call
+                    // doesn't wake the CPU 500 times a second.
+                    thread::sleep(Duration::from_millis(if busy { 2 } else { 50 }));
                 }
             })?;
             shared.threads.lock().unwrap().push(h);
