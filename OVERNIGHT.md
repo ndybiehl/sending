@@ -8,7 +8,7 @@ microphone, or the Keychain. Builds and tests ran only in this worktree.
 
 ## Morning summary (kept up to date)
 
-33 commits on `claude/overnight-2026-11-29`, tests 70 → 109, clippy clean (current
+47 commits on `claude/overnight-2026-11-29`, tests 70 → 120, clippy clean (current
 toolchain), `cargo fmt` clean. Not merged anywhere; nothing installed.
 
 **Security fixes (pass 1)**
@@ -379,3 +379,14 @@ with a version bump and clear messages; keep `--strict` opt-in.
   model), manual (updating, troubleshooting, security precautions).
 - Wait screens now size themselves to their text (the notice pushed the rune ring onto the
   button row).
+
+### 10:00 — Wrap-up
+
+- Version 0.2.0; `sending --version` says `sending 0.2.0 (protocol 2)` (a test keeps it in
+  step with `PROTOCOL_VERSION`), and `sending doctor` starts with the same line, so friends can
+  compare. `Cargo.lock` updated; `--locked` builds, clippy and all 120 tests pass.
+- The v2 handshake parsers are in the fuzz tests too.
+- Final end-to-end run on this build: join-code onboarding (code spent afterwards), a third
+  person joining as a group member, relayed calls through both the old and the new relay.
+- Scratch identities and the old-release build lived only in the session scratchpad; nothing
+  outside this worktree was changed, installed or signed.
