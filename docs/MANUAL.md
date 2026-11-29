@@ -116,10 +116,11 @@ cargo install --locked --path crates/sending
 
 ### After the build
 
-`cargo install` puts `sending` in `~/.cargo/bin`. If typing `sending`
-says "command not found", add that folder to your `PATH` (rustup does this
-for you; with Homebrew's Rust, add `export PATH="$HOME/.cargo/bin:$PATH"`
-to `~/.zprofile`).
+The install line puts `sending` in `~/.local/bin` (and adds it to your
+`PATH` in your shell's startup file; open a new terminal window). `cargo
+install` instead puts it in `~/.cargo/bin`. If typing `sending` says
+"command not found", add the right folder to your `PATH`, for example
+`export PATH="$HOME/.local/bin:$PATH"` in `~/.zprofile`.
 
 The optional relay is built separately:
 
@@ -401,7 +402,9 @@ Files can be up to 16 GiB. Accepted files go to your Downloads folder, or the fo
 only by you; it gets its real name only after the hash check passes, and it
 never overwrites an existing file (you get `photo (1).jpg` instead). If the
 call ends or the transfer fails, the partial file is deleted. Sending keeps
-no record of what was sent.
+no record of what was sent. On macOS a received file is marked as
+downloaded from the internet, like a browser download, so macOS checks an
+app or script before it first opens.
 
 Speakers are fine: echo cancellation is on (press `e` to toggle it). On macOS, the terminal app
 you run Sending from will ask once for microphone access.
@@ -416,8 +419,8 @@ These work on both `cast` and `attune` from the command line:
 | `--input <name>` | Input device, substring match (see `sending devices`) |
 | `--output <name>` | Output device, substring match |
 | `--no-denoise` | Start with the noise ward down |
-| `--bitrate <bits/s>` | Opus constant bitrate (default 32000) |
-| `--jitter <n>` | Jitter buffer in 20 ms frames (default 3). Higher is smoother on a bad network, with more delay |
+| `--bitrate <bits/s>` | Opus constant bitrate, 8000 to 128000 (default 32000) |
+| `--jitter <n>` | Smallest jitter buffer, in 20 ms frames (1 to 12, default 3). It grows by itself when packets arrive unevenly and shrinks back when they don't; extra delay left by a network hiccup is trimmed away in the pauses |
 | `--relay host:port` | Use a courier (blind relay) when a direct connection is impossible. It sees ciphertext only |
 | `--no-card` | Don't show your character card to the other person |
 | `--unmuted` | Start the call with your microphone live instead of off |
@@ -524,6 +527,12 @@ addresses and when the same pair talks. It tells each person only their
 *own* public address; the two of you then trade addresses inside the
 encrypted call, so the relay never hands anyone else's IP to a stranger.
 
+**Keep the relay up to date** along with Sending. Newer relays prove their
+answers (they echo a random tag from each request), so someone who forges
+packets from the relay's address can't trick you into telling your friend
+*their* address, which would reveal your friend's IP to them. An older relay
+still works; punching through then trusts its answers as before.
+
 **Set it up on the Pi** (Raspberry Pi OS or any Linux; this builds only the
 relay, without audio libraries, and installs a locked-down systemd service
 that runs as a throwaway unprivileged user):
@@ -608,6 +617,11 @@ Keys the call screen already uses (m s v e n t f q y x) can't be chosen.
 Press `v` during a call for voice activation instead, or start that way
 with `--vox`.
 
+When you let go, the mic stays open for about a tenth of a second, so the
+end of your last word isn't cut off (mute, `m`, still cuts at once). If you
+switch to another window while holding the key, Sending lets go for you
+(in terminals that report focus changes), instead of leaving your mic live.
+
 ### Protecting your key with a passphrase
 
 ```sh
@@ -651,7 +665,8 @@ character yet. They need an interactive terminal.
 ## Troubleshooting
 
 **"command not found" after installing.**
-Add `~/.cargo/bin` to your `PATH` (see [After the build](#after-the-build)).
+Open a new terminal window, or add `~/.local/bin` (or `~/.cargo/bin` if you
+used `cargo install`) to your `PATH` (see [After the build](#after-the-build)).
 
 **The screen looks cramped or cut off.**
 Make the terminal window bigger (100 × 30 or more), or use a smaller font.
@@ -674,8 +689,20 @@ away to create a new character.
 Is the other person attuned? Does the sigil have an address they can
 actually reach (a public IP or hostname for an internet call, not a
 `192.168` address from another city)? Is **UDP** port 7600 forwarded and
-allowed through the firewall? Behind a hard NAT, try a
-[courier](#courier-blind-relay).
+allowed through the firewall? Behind a hard NAT, use
+[your own relay](#your-own-relay-for-example-on-a-raspberry-pi).
+
+**The attune screen says a friend's clock is off.**
+They tried to cast, but their computer's clock is more than 15 minutes
+from yours, so Sending can't tell their call from a recording of an old
+one and stays silent to them. Fix the clock that's wrong (turn on automatic
+time; a Raspberry Pi without internet time is a common culprit) and cast
+again.
+
+**"UDP port 7600 is already in use".**
+Another Sending is attuned (in another window or tab). Use that one, close
+it, or attune on another port with `--port` (your friend's invite must name
+that port).
 
 **"your party is empty".**
 Recruit your friend first: press `r` in the tavern, or
@@ -731,8 +758,9 @@ into UDP packets.
    handshake message, readable only by you) is let in once even though they
    aren't in your party yet, and is then added to it. Codes expire after 7
    days, are deleted the moment they're used, and are compared in constant
-   time. Callers with a wrong or missing code get the same silence as any
-   stranger. Codes are stored in `join-codes.txt`, readable only by you.
+   time. A code is used up by whoever presents it, even someone already in
+   your party. Callers with a wrong or missing code get the same silence as
+   any stranger. Codes are stored in `join-codes.txt`, readable only by you.
 4. **Bound to this app and version.** Every handshake mixes in the app name
    and protocol version, so messages from another program (or another
    version of this one) can never be confused with a Sending call.
@@ -746,10 +774,12 @@ into UDP packets.
    key isn't in your party. Strangers and port scanners get no reply at
    all, not even an error.
 7. **Replay protection.** A recorded handshake can't be replayed: it carries
-   a timestamp that must be within 15 minutes, and the call only counts as
-   connected after an encrypted packet proves the caller holds the keys.
-   Every packet carries a 64-bit counter, and a 1,024-packet sliding window
-   drops repeats.
+   a timestamp that must be within 15 minutes, a handshake Sending already
+   answered is ignored outright (no reply, no work), and the call only
+   counts as connected after an encrypted packet proves the caller holds
+   the keys. Several half-finished handshakes are kept apart, so a stray one
+   can't push out the friend who is really calling. Every packet carries a
+   64-bit counter, and a 1,024-packet sliding window drops repeats.
 8. **Tamper protection.** A packet that fails authentication is dropped
    silently. Sending only follows a change of the other person's network
    address (for example, Wi-Fi to Ethernet) after an authenticated packet
@@ -787,11 +817,15 @@ into UDP packets.
     friend's card must match the expected format exactly, with known
     ancestries and classes and every number in range; anything else is
     ignored. Names are reduced to letters, digits, spaces, and `' - .`.
-    Chat messages and audio device names are stripped of control characters
-    (including escape codes and zero-width characters) before they are
-    drawn, so nobody can send text that moves your cursor, retitles your
-    window, or forges part of your screen. (The older plain-text call
-    screen printed received messages as-is; this closes that hole.)
+    Chat messages, file names and audio device names are stripped of control
+    characters (including escape codes, zero-width and text-direction
+    characters) before they are drawn, so nobody can send text that moves
+    your cursor, retitles your window, forges part of your screen, or makes
+    `photo<RLO>gpj.app` look like `photoppa.jpg`. In a group call nobody can
+    pass as someone else: a name the host gave from its own party list
+    can't be changed by a card, and repeated names get a number, like
+    "Alice (3)". (The older plain-text call screen printed received messages
+    as-is; this closes that hole.)
 15. **The dice are fair and can't affect the call.** Rolls use your
     operating system's secure random number generator with rejection
     sampling, so every face is equally likely. The d20 is rolled after the
@@ -889,13 +923,13 @@ the threat model in the [README](../README.md).
 - There is no iPhone or iOS app. Sending runs on macOS and Linux only.
 - The app runs full-screen in a terminal; there is no separate window.
 - Prebuilt, signed release binaries are not published yet.
-- Automatic hole punching via the relay is not built yet; you set
-  `--punch` or `--relay` yourself.
+- Hole punching through your relay works through most home routers, but not
+  when both sides are behind "symmetric" NATs (many mobile and carrier
+  networks); the call then simply stays on the relay.
 - Windows is not supported.
 
 Planned next: richer graphics in the terminal, a global push-to-talk key,
-automatic hole punching through your own relay, and signed release
-binaries.
+and signed release binaries.
 
 ## License
 

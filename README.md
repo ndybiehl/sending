@@ -110,15 +110,18 @@ macOS will ask once for microphone access for your terminal app.
 
 ### Across the internet
 
-* **Simplest:** one side forwards a UDP port (default 7600) on their router
-  and puts their public address in the invite.
-* **Hole punching (experimental):** each side learns its public address with
-  `sending invite --stun` (this contacts a STUN server, which therefore sees your
-  IP; it is opt-in). Swap those, then run `sending listen --punch <their addr>` and
-  `sending call <invite with your friend's public addr>` at about the same time.
-  Works through most home NATs, not through symmetric/carrier-grade NAT.
-* **Relay (fallback):** run `sending-relay` on any box you control and use
-  `--relay host:7601` on both sides. The relay only forwards ciphertext.
+* **Automatic:** while attuned, Sending asks your router (NAT-PMP or UPnP)
+  to open the port, and invites carry your public address when it can. Same
+  Wi-Fi and Tailscale addresses are always included.
+* **Your own relay:** run `sending-relay` on a box you control (one install
+  line on a Raspberry Pi) and `sending relay host:7601` on each computer.
+  Calls that can't connect directly go through it and then **punch through
+  to a direct path by themselves** (most home routers; not two symmetric or
+  carrier-grade NATs, which simply stay on the relay). The relay only forwards
+  ciphertext; keep it updated along with Sending.
+* **By hand:** forward a UDP port (default 7600) and put your public address in
+  the invite (`--addr`), or swap STUN-discovered addresses (`sending invite --stun`,
+  which tells that STUN server your IP) and use `sending listen --punch <addr>`.
 
 ## Threat model
 
@@ -130,7 +133,7 @@ macOS will ask once for microphone access for your terminal app.
 | Recording now, breaking keys later | Fresh ephemeral X25519 keys per call (forward secrecy). Stealing your identity key later does not decrypt past calls. |
 | Impersonation / man in the middle | The caller must already know the callee's public key (from the invite); the handshake fails for anyone else. The safety number lets you check the invite wasn't swapped. |
 | Strangers calling you, port scanners | The listener answers only allow-listed keys. To anyone else (including someone who doesn't know your key) the port is silent. |
-| Tampering, replay, injection | Authenticated encryption per packet, a 64-bit explicit nonce, and a sliding replay window. Replayed handshakes are never confirmed (a timestamp plus a required authenticated packet). |
+| Tampering, replay, injection | Authenticated encryption per packet, a 64-bit explicit nonce, and a sliding replay window. Replayed handshakes are never confirmed (a timestamp plus a required authenticated packet), one the listener already answered gets no reply at all, and a stray one can't push out the real caller. |
 | Inferring *what* you say from packet sizes | Opus runs at **constant bitrate**, so all voice packets are the same size. (Variable-bitrate encrypted VoIP has been shown to leak phrases.) |
 | Inferring *when* you talk | Silent frames keep flowing while you're muted or not talking, so traffic looks the same either way. |
 | A friend's screen text attacking your terminal | Character cards are strictly validated and every received string is stripped of control and escape characters before it is drawn. |
@@ -204,7 +207,9 @@ Code layout:
 * **Run the tests:** `cargo test --all`. They make real UDP calls on
   localhost: a tone must cross the call; strangers, wrong keys, replayed
   handshakes, replayed or tampered packets must all fail; calls through the
-  relay must work.
+  relay must work and punch through to direct (also on dual-stack sockets);
+  forged relay answers must not be passed on; every parser is fed random and
+  mutated bytes and must not panic.
 * **Watch the wire:** `sudo tcpdump -n -X udp port 7600` during a call. You
   will see the one-byte packet type, the counter, and uniform-size ciphertext.
 * **Check what it talks to:** with no `--stun`/`--relay`, the only peer address
