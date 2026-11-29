@@ -905,17 +905,68 @@ fn finish(dir: &Path, inc: Incoming) -> Result<(String, PathBuf), (String, Strin
         return fail("the file arrived damaged (hash mismatch)".into(), &part);
     }
     drop(f);
-    let dest = unique_path(dir, &name);
-    if let Err(e) = fs::rename(&part, &dest) {
-        return fail(format!("could not save: {e}"), &part);
-    }
+    let dest = match place(&part, dir, &name) {
+        Ok(d) => d,
+        Err(e) => return fail(format!("could not save: {e}"), &part),
+    };
+    quarantine(&dest);
     Ok((name, dest))
+}
+
+/// Move the finished part file to `name` in `dir` (or `name (1)`, ...)
+/// without ever replacing an existing file: a hard link fails if the name is
+/// taken, even if something created it a moment ago. Filesystems without
+/// hard links (FAT, some network drives) fall back to check-then-rename.
+fn place(part: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
+    for _ in 0..1000 {
+        let dest = unique_path(dir, name);
+        match fs::hard_link(part, &dest) {
+            Ok(()) => {
+                let _ = fs::remove_file(part);
+                return Ok(dest);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                fs::rename(part, &dest)?;
+                return Ok(dest);
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free file name",
+    ))
+}
+
+/// Mark a received file as downloaded from the internet (as browsers and
+/// AirDrop do), so macOS Gatekeeper checks an app or script before it first
+/// runs. Best effort; a no-op elsewhere.
+fn quarantine(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = std::process::Command::new("/usr/bin/xattr")
+            .arg("-w")
+            .arg("com.apple.quarantine")
+            .arg(format!("0081;{secs:08x};{};", crate::APP_NAME))
+            .arg(path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
 }
 
 /// `photo.jpg`, then `photo (1).jpg`, `photo (2).jpg`, ... Never overwrites.
 fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    // `symlink_metadata`, not `exists`: a dangling symlink still takes the name.
+    let taken = |p: &Path| fs::symlink_metadata(p).is_ok();
     let p = dir.join(name);
-    if !p.exists() {
+    if !taken(&p) {
         return p;
     }
     let (stem, ext) = match name.rfind('.') {
@@ -924,7 +975,7 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
     };
     for n in 1.. {
         let p = dir.join(format!("{stem} ({n}){ext}"));
-        if !p.exists() {
+        if !taken(&p) {
             return p;
         }
     }
@@ -1044,6 +1095,22 @@ mod tests {
         assert_eq!(unique_path(&dir, "a.jpg"), dir.join("a (1).jpg"));
         fs::write(dir.join("noext"), b"x").unwrap();
         assert_eq!(unique_path(&dir, "noext"), dir.join("noext (1)"));
+        // A dangling symlink counts as taken (and is never followed).
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("nowhere"), dir.join("link.txt")).unwrap();
+            assert_eq!(unique_path(&dir, "link.txt"), dir.join("link (1).txt"));
+            let part = dir.join(".part");
+            fs::write(&part, b"data").unwrap();
+            let got = place(&part, &dir, "link.txt").unwrap();
+            assert_eq!(got, dir.join("link (1).txt"));
+            assert_eq!(fs::read(&got).unwrap(), b"data");
+            assert!(!part.exists());
+            assert!(fs::symlink_metadata(dir.join("link.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }

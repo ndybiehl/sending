@@ -132,6 +132,9 @@ pub struct Leg {
     pub conn: Arc<Connection>,
     pub files: Arc<Transfers>,
     pub name: Mutex<String>,
+    /// The host named this guest from its own party list; their character
+    /// card can't rename them after that.
+    pinned: AtomicBool,
     frames: AtomicU64,
     gone: AtomicBool,
 }
@@ -167,7 +170,16 @@ impl Shared {
         for l in self.legs() {
             r.push((l.id, l.name.lock().unwrap().clone()));
         }
+        unique_names(&mut r);
         r
+    }
+    /// Host: the name everyone sees for speaker `id` (as in the roster).
+    fn shown_name(&self, id: u8) -> String {
+        self.host_roster()
+            .into_iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, n)| n)
+            .unwrap_or_else(|| format!("guest {id}"))
     }
     fn name_of(&self, speaker: u8) -> String {
         self.roster
@@ -204,6 +216,7 @@ fn add_leg(
         conn: conn.clone(),
         files: Transfers::for_leg(id, conn, shared.save_dir.clone(), ev_tx),
         name: Mutex::new(format!("guest {id}")),
+        pinned: AtomicBool::new(false),
         frames: AtomicU64::new(0),
         gone: AtomicBool::new(false),
     });
@@ -389,6 +402,7 @@ impl Call {
     pub fn set_leg_name(&self, id: u8, name: &str) {
         if let Some(l) = self.shared.legs().into_iter().find(|l| l.id == id) {
             *l.name.lock().unwrap() = name.to_string();
+            l.pinned.store(true, Ordering::Relaxed);
             self.shared.roster_dirty.store(true, Ordering::Relaxed);
         }
     }
@@ -607,6 +621,23 @@ fn tx_loop(
     }
 }
 
+/// Make every name on the line distinct, so nobody can pass as someone else
+/// (a guest whose character is called "Alice", or the host's name): the
+/// first keeps it, later ones get their speaker number, like "Alice (3)".
+fn unique_names(roster: &mut [(u8, String)]) {
+    for i in 1..roster.len() {
+        let (id, name) = roster[i].clone();
+        let taken = |n: &str| {
+            roster[..i]
+                .iter()
+                .any(|(_, m)| m.trim().eq_ignore_ascii_case(n.trim()))
+        };
+        if taken(&name) {
+            roster[i].1 = format!("{name} ({id})");
+        }
+    }
+}
+
 /// Take a leg out of the call (its receive thread then exits quietly).
 /// Returns false if it was already gone.
 fn retire_leg(shared: &Shared, leg: &Leg) -> bool {
@@ -667,7 +698,7 @@ fn leg_rx(shared: Arc<Shared>, leg: Arc<Leg>, inbound: Option<Receiver<Event>>) 
                     for other in shared.legs().iter().filter(|o| o.id != leg.id) {
                         let _ = other.conn.send_group_text(leg.id, &t);
                     }
-                    let from = leg.name.lock().unwrap().clone();
+                    let from = shared.shown_name(leg.id);
                     shared.emit(CallEvent::GroupText { from, text: t });
                 } else {
                     shared.emit(CallEvent::Text(t));
@@ -681,9 +712,13 @@ fn leg_rx(shared: Arc<Shared>, leg: Arc<Leg>, inbound: Option<Receiver<Event>>) 
                 *shared.roster.lock().unwrap() = r;
             }
             Some(Event::Card(c)) => {
+                // A guest's card names them only until the host names them
+                // from its own party list (a card can claim any name).
                 if let Some(p) = crate::hero::PeerCard::parse(&c) {
-                    *leg.name.lock().unwrap() = p.name.clone();
-                    shared.roster_dirty.store(true, Ordering::Relaxed);
+                    if !leg.pinned.load(Ordering::Relaxed) {
+                        *leg.name.lock().unwrap() = p.name.clone();
+                        shared.roster_dirty.store(true, Ordering::Relaxed);
+                    }
                 }
                 if first {
                     shared.emit(CallEvent::Card(c));
@@ -725,4 +760,27 @@ fn leg_rx(shared: Arc<Shared>, leg: Arc<Leg>, inbound: Option<Receiver<Event>>) 
         CallEvent::PeerHungUp
     });
     ctl.stop.store(true, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nobody_can_pass_as_someone_else_on_the_roster() {
+        let mut r = vec![
+            (0, "Brom".to_string()),
+            (1, "Alice".to_string()),
+            (2, "alice ".to_string()),
+            (3, "Brom".to_string()),
+            (4, "Thalia".to_string()),
+        ];
+        unique_names(&mut r);
+        let names: Vec<&str> = r.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Brom", "Alice", "alice  (2)", "Brom (3)", "Thalia"],
+            "{names:?}"
+        );
+    }
 }

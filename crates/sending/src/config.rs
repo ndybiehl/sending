@@ -90,15 +90,23 @@ pub fn valid_contact_name(name: &str) -> bool {
 
 impl Home {
     pub fn new(dir: Option<PathBuf>) -> Result<Self> {
-        let dir = match dir {
-            Some(d) => d,
-            None => dirs::config_dir()
-                .context("no config directory on this system")?
-                .join(crate::APP_NAME),
+        let (dir, ours) = match dir {
+            Some(d) => (d, false),
+            None => (
+                dirs::config_dir()
+                    .context("no config directory on this system")?
+                    .join(crate::APP_NAME),
+                true,
+            ),
         };
+        let existed = dir.is_dir();
         fs::create_dir_all(&dir)?;
+        // Owner-only: our own config folder always, a `--home` folder only if
+        // we just made it. (`--home ~` or `--home /tmp` must not change the
+        // permissions of a folder that was already there; the key files in
+        // it are mode 600 anyway.)
         #[cfg(unix)]
-        {
+        if ours || !existed {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         }
@@ -237,7 +245,12 @@ impl Home {
     pub fn set_default_relay(&self, relay: Option<&str>) -> Result<()> {
         match relay {
             Some(r) => {
-                if r.contains(char::is_whitespace) || r.contains(',') || r.contains('#') {
+                // It goes into invites as `relay=<r>`, so it must pass the
+                // same check friends apply to an invite.
+                if r.contains(',')
+                    || r.contains('=')
+                    || !sending_proto::identity::valid_addr_list(r)
+                {
                     bail!("a relay is written host:port, e.g. relay.example.com:7601");
                 }
                 write_private(&self.relay_path(), &format!("{r}\n"))

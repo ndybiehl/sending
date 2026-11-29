@@ -273,13 +273,19 @@ impl Igd {
                 }
                 next_send = Instant::now() + Duration::from_millis(800);
             }
-            let Ok((n, _)) = s.recv_from(&mut buf) else {
+            let Ok((n, from)) = s.recv_from(&mut buf) else {
                 continue;
             };
             let text = String::from_utf8_lossy(&buf[..n]);
             let Some(loc) = header(&text, "location") else {
                 continue;
             };
+            // Only follow a description URL on the device that answered, and
+            // only on the local network: an answer can't send us off to make
+            // requests to some other host.
+            if !location_ok(loc.trim(), from) {
+                continue;
+            }
             if let Ok(igd) = Igd::from_location(loc.trim()) {
                 return Ok(igd);
             }
@@ -417,6 +423,17 @@ fn http(
     Ok((body, local_ip))
 }
 
+/// Is `loc` (a UPnP description URL from an SSDP answer that came from
+/// `from`) on that same device, at a private or link-local IPv4 address?
+fn location_ok(loc: &str, from: SocketAddr) -> bool {
+    match (split_url(loc), from) {
+        (Some((SocketAddr::V4(at), _)), SocketAddr::V4(f)) => {
+            at.ip() == f.ip() && (at.ip().is_private() || at.ip().is_link_local())
+        }
+        _ => false,
+    }
+}
+
 fn split_url(url: &str) -> Option<(SocketAddr, String)> {
     let rest = url.strip_prefix("http://")?;
     let (hostport, path) = match rest.find('/') {
@@ -478,6 +495,18 @@ mod tests {
             header("HTTP/1.1 200 OK\r\nLOCATION: http://a/b\r\n", "location"),
             Some("http://a/b")
         );
+    }
+
+    #[test]
+    fn upnp_descriptions_must_come_from_the_router_that_answered() {
+        let router: SocketAddr = "192.168.1.1:1900".parse().unwrap();
+        assert!(location_ok("http://192.168.1.1:5000/rootDesc.xml", router));
+        // Pointing somewhere else (another LAN host, the internet) is refused.
+        assert!(!location_ok("http://192.168.1.50:80/x.xml", router));
+        assert!(!location_ok("http://203.0.113.9/x.xml", router));
+        let public: SocketAddr = "203.0.113.9:1900".parse().unwrap();
+        assert!(!location_ok("http://203.0.113.9/x.xml", public));
+        assert!(!location_ok("https://192.168.1.1/x.xml", router));
     }
 
     #[test]
