@@ -34,12 +34,29 @@ pub const EMBER: Color = Color::AnsiValue(209);
 pub const TIER_COLORS: [Color; 4] = [EMERALD, SKY, ARCANE, Color::AnsiValue(214)];
 
 /// Remove control characters (ESC, BEL, CR, ...) so text from a peer cannot
-/// move the cursor, retitle the window, or forge parts of the screen.
+/// move the cursor, retitle the window, or forge parts of the screen, and
+/// invisible formatting characters (zero-width, bidi overrides like U+202E)
+/// that could make a name or message read differently from what it is.
 pub fn clean(s: &str) -> String {
     s.chars()
         .map(|c| if c == '\t' { ' ' } else { c })
-        .filter(|c| !c.is_control() && !('\u{200b}'..='\u{200f}').contains(c))
+        .filter(|&c| !c.is_control() && !is_invisible_format(c))
         .collect()
+}
+
+/// Zero-width and text-direction characters: invisible, but they can hide or
+/// reorder the text around them ("photo\u{202E}gpj.exe" shows as
+/// "photoexe.jpg").
+pub fn is_invisible_format(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff0}'..='\u{fffb}'
+        | '\u{e0000}'..='\u{e0fff}')
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -471,7 +488,9 @@ pub fn read_secret(prompt: &str) -> io::Result<zeroize::Zeroizing<String>> {
     eprint!("{prompt}");
     io::stderr().flush()?;
     terminal::enable_raw_mode()?;
-    let mut s = zeroize::Zeroizing::new(String::new());
+    // Room up front, so typing doesn't reallocate and leave copies of the
+    // passphrase behind in freed memory.
+    let mut s = zeroize::Zeroizing::new(String::with_capacity(1024));
     let result = loop {
         match event::read() {
             Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => match k.code {
@@ -483,10 +502,15 @@ pub fn read_secret(prompt: &str) -> io::Result<zeroize::Zeroizing<String>> {
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                     break Err(io::Error::other("cancelled"))
                 }
-                KeyCode::Char(c) => s.push(c),
+                KeyCode::Char(c) if s.len() + 4 <= s.capacity() => s.push(c),
                 _ => {}
             },
-            Ok(Event::Paste(p)) => s.push_str(&p),
+            Ok(Event::Paste(p)) => {
+                let p = zeroize::Zeroizing::new(p);
+                if s.len() + p.len() <= s.capacity() {
+                    s.push_str(&p);
+                }
+            }
             Ok(_) => {}
             Err(e) => break Err(e),
         }
@@ -651,6 +675,10 @@ mod tests {
         assert_eq!(clean("hi\x1b[2J\x07there\r\n"), "hi[2Jthere");
         assert_eq!(clean("a\tb"), "a b");
         assert_eq!(clean("zero\u{200b}width"), "zerowidth");
+        // Bidi overrides would make "photo<RLO>gpj.exe" read "photoexe.jpg".
+        assert_eq!(clean("photo\u{202e}gpj.exe"), "photogpj.exe");
+        assert_eq!(clean("a\u{2066}b\u{2069}c\u{feff}d"), "abcd");
+        assert_eq!(clean("José ✦ 名前"), "José ✦ 名前");
     }
 
     #[test]

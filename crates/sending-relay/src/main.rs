@@ -35,6 +35,7 @@ fn main() -> std::io::Result<()> {
     let mut buf = [0u8; sending_proto::packet::MAX_PACKET + 64];
     let mut last_expire = Instant::now();
     let mut last_stats = Instant::now();
+    let mut last_err: Option<Instant> = None;
     loop {
         match sock.recv_from(&mut buf) {
             Ok((n, from)) => {
@@ -60,7 +61,15 @@ fn main() -> std::io::Result<()> {
                     e.kind(),
                     std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused
                 ) => {}
-            Err(e) => return Err(e),
+            // Anything else (the network went away, a full buffer) must not take
+            // the relay down for everyone: say so now and then, wait, carry on.
+            Err(e) => {
+                if last_err.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                    eprintln!("socket error (continuing): {e}");
+                    last_err = Some(Instant::now());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
         if last_expire.elapsed() > Duration::from_secs(5) {
             state.expire(Instant::now());

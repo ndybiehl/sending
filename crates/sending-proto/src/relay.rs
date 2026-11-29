@@ -44,10 +44,24 @@ pub fn join_room(host: &PublicId, token: &JoinToken) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// Length of the random tag a client may append to JOIN. The relay echoes it
+/// in its SEEN answer, which shows the answer really came from the relay: an
+/// off-path forger can't know the tag, so it can't make you announce its
+/// address to your friend as yours. Relays that predate the tag ignore a
+/// tagged JOIN, so clients send the plain one too.
+pub const SEEN_TAG_LEN: usize = 8;
+
 pub fn join_packet(room: &[u8; 32]) -> Vec<u8> {
     let mut p = Vec::with_capacity(33);
     p.push(packet::JOIN);
     p.extend_from_slice(room);
+    p
+}
+
+/// `[JOIN][room][tag]`: a JOIN whose SEEN answer will carry `tag`.
+pub fn join_packet_tagged(room: &[u8; 32], tag: &[u8; SEEN_TAG_LEN]) -> Vec<u8> {
+    let mut p = join_packet(room);
+    p.extend_from_slice(tag);
     p
 }
 
@@ -76,11 +90,25 @@ pub fn seen_packet(addr: SocketAddr) -> Vec<u8> {
     p
 }
 
+/// `[SEEN][addr][tag]`: the answer to a tagged JOIN.
+pub fn seen_packet_tagged(addr: SocketAddr, tag: &[u8; SEEN_TAG_LEN]) -> Vec<u8> {
+    let mut p = seen_packet(addr);
+    p.extend_from_slice(tag);
+    p
+}
+
 pub fn parse_seen(pkt: &[u8]) -> Option<SocketAddr> {
+    parse_seen_tagged(pkt).map(|(a, _)| a)
+}
+
+/// SEEN's address and, if the JOIN it answers was tagged, the tag.
+pub fn parse_seen_tagged(pkt: &[u8]) -> Option<(SocketAddr, Option<[u8; SEEN_TAG_LEN]>)> {
     if pkt.first() != Some(&packet::SEEN) {
         return None;
     }
-    decode_addr(&pkt[1..]).map(|(a, _)| a)
+    let (addr, used) = decode_addr(&pkt[1..])?;
+    let tag = pkt.get(1 + used..).and_then(|t| t.try_into().ok());
+    Some((addr, tag))
 }
 
 /// Compact address encoding: family byte (4 or 6), IP, port (big-endian).
@@ -163,15 +191,18 @@ impl RelayState {
     /// Handle one datagram.
     pub fn handle(&mut self, from: SocketAddr, pkt: &[u8], now: Instant) -> Action {
         match pkt.first() {
-            Some(&packet::JOIN) if pkt.len() == 33 => {
-                let Ok(room) = pkt[1..].try_into() else {
+            Some(&packet::JOIN) if pkt.len() == 33 || pkt.len() == 33 + SEEN_TAG_LEN => {
+                let Ok(room) = pkt[1..33].try_into() else {
                     return Action::Nothing;
                 };
                 self.join(from, room, now);
                 // Tell them their public address, so they can offer it to their
                 // friend inside the encrypted call. (No one else's address is
                 // ever revealed, and the reply is smaller than the request.)
-                Action::Reply(seen_packet(from))
+                Action::Reply(match pkt[33..].try_into() {
+                    Ok(tag) => seen_packet_tagged(from, tag),
+                    Err(_) => seen_packet(from),
+                })
             }
             Some(&packet::FWD) => {
                 let Some((room, inner)) = unwrap(pkt) else {
@@ -405,6 +436,34 @@ mod tests {
             r.handle(pa, &big, t + Duration::from_secs(1)),
             Action::Forward(pb)
         );
+    }
+
+    #[test]
+    fn tagged_joins_get_tagged_answers_and_old_ones_still_work() {
+        let a = Identity::generate().public;
+        let b = Identity::generate().public;
+        let room = room_id(&a, &b);
+        let pa: SocketAddr = "198.51.100.7:4000".parse().unwrap();
+        let mut r = RelayState::new();
+        let t = Instant::now();
+        let tag = [7u8; SEEN_TAG_LEN];
+        let Action::Reply(seen) = r.handle(pa, &join_packet_tagged(&room, &tag), t) else {
+            panic!("a tagged JOIN must be answered");
+        };
+        assert_eq!(parse_seen_tagged(&seen), Some((pa, Some(tag))));
+        assert_eq!(parse_seen(&seen), Some(pa), "older clients still read it");
+        // The answer is still smaller than the request (no amplification).
+        assert!(seen.len() < join_packet_tagged(&room, &tag).len());
+        let Action::Reply(plain) = r.handle(pa, &join_packet(&room), t) else {
+            panic!("a plain JOIN must be answered");
+        };
+        assert_eq!(parse_seen_tagged(&plain), Some((pa, None)));
+        // Both forms register the same membership.
+        assert_eq!(r.room_count(), 1);
+        // Any other JOIN length is ignored.
+        let mut odd = join_packet(&room);
+        odd.push(1);
+        assert_eq!(r.handle(pa, &odd, t), Action::Nothing);
     }
 
     #[test]

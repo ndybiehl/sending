@@ -202,13 +202,13 @@ impl Stream {
         if self.packets.len() > self.target + 8 {
             if let Some((&first, _)) = self.packets.iter().next() {
                 self.packets.remove(&first);
-                self.next = first + 1;
+                self.next = first.wrapping_add(1);
                 self.stats.skipped += 1;
             }
         }
         // Skip a gap we'd never fill (stream jumped ahead).
         if let Some((&first, _)) = self.packets.iter().next() {
-            if first > self.next + MAX_HELD as u32 {
+            if first > self.next.saturating_add(MAX_HELD as u32) {
                 self.next = first;
             }
         }
@@ -219,7 +219,7 @@ impl Stream {
             self.missing_run = 0;
             self.stats.played += 1;
             Frame::Normal
-        } else if let Some(p) = self.packets.get(&(self.next + 1)) {
+        } else if let Some(p) = self.packets.get(&self.next.wrapping_add(1)) {
             let ok = self.decoder.decode_fec(&p.clone(), out);
             if !ok {
                 self.decoder.conceal(out);
@@ -328,6 +328,27 @@ mod tests {
         assert!(levels.iter().all(|(_, l)| *l > 0.1));
         j.remove(2);
         assert_eq!(j.levels().len(), 1);
+    }
+
+    #[test]
+    fn hostile_sequence_numbers_do_not_panic() {
+        // Numbers near the top of the range used to overflow (a panic in
+        // debug builds) when a stream started or jumped there.
+        let f = frames(3);
+        let mut j = JitterBuffer::new(1);
+        let mut out = vec![0.0; FRAME];
+        for (k, seq) in [u32::MAX - 1, u32::MAX, 0, 5, u32::MAX - 60]
+            .into_iter()
+            .enumerate()
+        {
+            j.push(seq, f[k % 3].clone());
+            for _ in 0..3 {
+                j.pop(&mut out);
+            }
+        }
+        for _ in 0..80 {
+            j.pop(&mut out);
+        }
     }
 
     #[test]

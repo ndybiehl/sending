@@ -429,6 +429,11 @@ fn caller_tries_every_address_and_keeps_the_one_that_answers() {
 }
 
 fn spawn_relay(secs: u64) -> SocketAddr {
+    spawn_relay_kind(secs, false)
+}
+
+/// `old`: behave like a relay from before tagged JOINs (ignore them).
+fn spawn_relay_kind(secs: u64, old: bool) -> SocketAddr {
     let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
     let raddr = relay.local_addr().unwrap();
     thread::spawn(move || {
@@ -442,6 +447,9 @@ fn spawn_relay(secs: u64) -> SocketAddr {
             let Ok((n, from)) = relay.recv_from(&mut buf) else {
                 continue;
             };
+            if old && buf[0] == packet::JOIN && n != 33 {
+                continue;
+            }
             match st.handle(from, &buf[..n], Instant::now()) {
                 Action::Forward(to) => {
                     let _ = relay.send_to(&buf[..n], to);
@@ -780,5 +788,124 @@ fn lost_answers_are_recovered_by_retransmission() {
     assert_eq!(
         next_event(&b, |e| matches!(e, Event::Text(_))),
         Event::Text("third time".into())
+    );
+}
+
+/// A relayed call between two fresh identities on the given sockets; both
+/// sides tick and receive (calling `each` on every round) until both have
+/// punched through or `secs` pass. Returns (caller punched, callee punched).
+fn punch_run(
+    raddr: SocketAddr,
+    socks: (Arc<UdpSocket>, Arc<UdpSocket>),
+    secs: u64,
+    each: impl Fn(&Connection) + Send + Sync + 'static,
+) -> (bool, bool) {
+    use sending_proto::session::RelayRooms;
+    use std::sync::atomic::AtomicBool;
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+    let (a_pub, b_pub) = (alice.public, bob.public);
+    let room = room_id(&a_pub, &b_pub);
+    let relay_for = |s: &UdpSocket| match s.local_addr().unwrap() {
+        SocketAddr::V6(_) => match raddr {
+            SocketAddr::V4(v4) => SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port()),
+            v6 => v6,
+        },
+        _ => raddr,
+    };
+    let (sa, sb) = socks;
+    let (ra, rb) = (relay_for(&sa), relay_for(&sb));
+    let each = Arc::new(each);
+    let each2 = each.clone();
+    let callee = thread::spawn(move || {
+        let never = AtomicBool::new(false);
+        let c = Connection::accept_multi(
+            sb,
+            &bob,
+            &[a_pub],
+            &[],
+            Some(RelayRooms {
+                relay: rb,
+                rooms: vec![room],
+            }),
+            &[],
+            Some(Duration::from_secs(5)),
+            &never,
+        )
+        .unwrap();
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            each2(&c);
+            c.tick();
+            let _ = c.recv();
+            let _ = c.send_keepalive();
+        }
+        c.is_punched()
+    });
+    thread::sleep(Duration::from_millis(100));
+    let c = Connection::connect_paths(
+        sa,
+        &alice,
+        b_pub,
+        vec![],
+        Some(Route::Relay { relay: ra, room }),
+        Duration::from_secs(5),
+        None,
+    )
+    .unwrap();
+    assert!(c.is_relayed());
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        each(&c);
+        c.tick();
+        let _ = c.recv();
+        let _ = c.send_keepalive();
+    }
+    (c.is_punched(), callee.join().unwrap())
+}
+
+fn dual_stack_sock() -> Arc<UdpSocket> {
+    Arc::new(UdpSocket::bind("[::]:0").unwrap())
+}
+
+#[test]
+fn punching_works_on_dual_stack_sockets() {
+    // The app binds `[::]` (dual-stack). The relay reports IPv4 addresses,
+    // which such a socket can only send to in v4-mapped form.
+    let raddr = spawn_relay(12);
+    let (a, b) = punch_run(raddr, (dual_stack_sock(), dual_stack_sock()), 5, |_| ());
+    assert!(a && b, "caller punched: {a}, callee punched: {b}");
+}
+
+#[test]
+fn punching_still_works_with_an_old_relay() {
+    // An older relay ignores tagged JOINs and answers without the tag; after
+    // a short grace period its (unproven) answer is used as before.
+    let raddr = spawn_relay_kind(14, true);
+    let (a, b) = punch_run(raddr, (sock(), sock()), 7, |_| ());
+    assert!(a && b, "caller punched: {a}, callee punched: {b}");
+}
+
+#[test]
+fn forged_relay_answer_is_not_announced() {
+    // Someone who can forge datagrams from the relay's address keeps telling
+    // the caller "your public address is <mine>". The relay tags its real
+    // answers, so the caller never passes the forged one to its friend, and
+    // the friend never sends anything to the forger.
+    use sending_proto::relay::seen_packet;
+    let raddr = spawn_relay(12);
+    let forger = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let faddr = forger.local_addr().unwrap();
+    let (a, b) = punch_run(raddr, (sock(), sock()), 5, move |c| {
+        if c.is_relayed() || c.is_punched() {
+            c.process(&seen_packet(faddr), raddr);
+        }
+    });
+    assert!(a && b, "the real path still punches: {a} {b}");
+    forger.set_nonblocking(true).unwrap();
+    let mut buf = [0u8; 2048];
+    assert!(
+        forger.recv_from(&mut buf).is_err(),
+        "the friend probed the forger's address"
     );
 }

@@ -41,6 +41,12 @@ const CWND_START: f64 = 16.0;
 const CWND_MAX: f64 = ACK_SPAN as f64;
 /// Most chunks sent in one tick (the transfer thread ticks every ~2 ms).
 const BURST: usize = 16;
+/// Most offers waiting for an answer at once; more are declined, so a peer
+/// can't pile up offers (and screen notes) without limit.
+const MAX_PENDING_OFFERS: usize = 32;
+/// Most finished/refused transfer ids remembered for re-answering late
+/// packets; the oldest are forgotten first.
+const MAX_REMEMBERED: usize = 4096;
 
 /// Which way a transfer goes, from this side's point of view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -341,7 +347,7 @@ impl Transfers {
                 CancelReason::Declined
             };
             discard(inc);
-            st.refused_in.insert(id);
+            remember(&mut st.refused_in, id);
             r
         } else if st.outgoing.remove(&id).is_some() {
             CancelReason::Cancelled
@@ -423,7 +429,7 @@ impl Transfers {
                 let name = if let Some(o) = st.outgoing.remove(&id) {
                     Some((o.name, Direction::Up))
                 } else if let Some(inc) = st.incoming.remove(&id) {
-                    st.refused_in.insert(id);
+                    remember(&mut st.refused_in, id);
                     let n = inc.name.clone();
                     discard(inc);
                     Some((n, Direction::Down))
@@ -485,9 +491,11 @@ impl Transfers {
             }
             return;
         }
-        // Refuse sizes we would not track, before allocating anything for them.
-        if size > MAX_FILE {
-            st.refused_in.insert(id);
+        // Refuse sizes we would not track, before allocating anything for
+        // them, and offers beyond what anyone could sensibly answer.
+        let waiting = st.incoming.values().filter(|i| i.part.is_none()).count();
+        if size > MAX_FILE || waiting >= MAX_PENDING_OFFERS {
+            remember(&mut st.refused_in, id);
             drop(st);
             self.send_cancel(id, CancelReason::Declined);
             return;
@@ -543,7 +551,7 @@ impl Transfers {
             let n = chunk_len(inc.size, index);
             if let Err(e) = file.write_all_at(&data[..n], index as u64 * CHUNK as u64) {
                 let inc = st.incoming.remove(&id).unwrap();
-                st.refused_in.insert(id);
+                remember(&mut st.refused_in, id);
                 let name = inc.name.clone();
                 discard(inc);
                 drop(st);
@@ -574,7 +582,7 @@ impl Transfers {
         if complete {
             let inc = st.incoming.remove(&id).unwrap();
             let result = finish(&self.save_dir, inc);
-            st.finished_in.insert(id, result.is_ok());
+            remember_done(&mut st.finished_in, id, result.is_ok());
             drop(st);
             if let Some(a) = ack {
                 let _ = self.conn.send_file(&a);
@@ -633,7 +641,10 @@ impl Transfers {
         }
         for i in 0..ACK_SPAN {
             if bitmap[(i / 8) as usize] & (1 << (i % 8)) != 0 {
-                mark(o, base + 1 + i);
+                // A bogus base near u32::MAX must not wrap around.
+                if let Some(c) = base.checked_add(1 + i) {
+                    mark(o, c);
+                }
             }
         }
         while o.base < o.total && o.acked[o.base as usize] {
@@ -781,7 +792,7 @@ impl Transfers {
                     if let Some(inc) = st.incoming.remove(id) {
                         discard(inc);
                     }
-                    st.refused_in.insert(*id);
+                    remember(&mut st.refused_in, *id);
                 }
             }
         }
@@ -806,6 +817,25 @@ impl Transfers {
         }
         st.outgoing.clear();
     }
+}
+
+/// Remember a refused id, forgetting an arbitrary old one past the bound.
+fn remember(set: &mut HashSet<u32>, id: u32) {
+    if set.len() >= MAX_REMEMBERED {
+        if let Some(&old) = set.iter().next() {
+            set.remove(&old);
+        }
+    }
+    set.insert(id);
+}
+
+fn remember_done(map: &mut HashMap<u32, bool>, id: u32, ok: bool) {
+    if map.len() >= MAX_REMEMBERED {
+        if let Some(&old) = map.keys().next() {
+            map.remove(&old);
+        }
+    }
+    map.insert(id, ok);
 }
 
 fn read_chunk(o: &Outgoing, c: u32, id: u32) -> Option<FileMsg> {
@@ -907,7 +937,7 @@ pub fn safe_name(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
     let cleaned: String = base
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|&c| !c.is_control() && !crate::tui::is_invisible_format(c))
         .map(|c| if c == ':' { '_' } else { c })
         .collect();
     let trimmed = cleaned.trim().trim_start_matches('.').trim();
@@ -987,6 +1017,7 @@ mod tests {
         assert_eq!(safe_name(""), "file");
         assert_eq!(safe_name("a\u{1b}[31mb.txt"), "a[31mb.txt");
         assert_eq!(safe_name("photo 1.jpg"), "photo 1.jpg");
+        assert_eq!(safe_name("invoice\u{202e}fdp.app"), "invoicefdp.app");
         assert!(safe_name(&"x".repeat(1000)).len() <= MAX_NAME);
     }
 

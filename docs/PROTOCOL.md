@@ -8,8 +8,8 @@ have the top bit set so they never collide with STUN (top two bits zero).
 | `0x81` | HS1 | Noise IK message 1 (caller → callee). Encrypted payload: 8-byte big-endian Unix time, optionally followed by a 16-byte join code. |
 | `0x82` | HS2 | Noise IK message 2 (callee → caller). Empty payload. |
 | `0x90` | DATA | `nonce: u64 BE` then ChaCha20-Poly1305 ciphertext of an inner message. |
-| `0xA0` | JOIN | `room: [u8; 32]` — relay registration, never forwarded. |
-| `0xA1` | SEEN | Relay → client reply to JOIN: the client's own public address (`4|6`, IP, port BE). |
+| `0xA0` | JOIN | `room: [u8; 32]`, optionally followed by an 8-byte random `tag` — relay registration, never forwarded. |
+| `0xA1` | SEEN | Relay → client reply to JOIN: the client's own public address (`4|6`, IP, port BE), followed by the JOIN's `tag` if it had one. |
 | `0xA2` | FWD | `room: [u8; 32]` then an HS1, HS2 or DATA packet, for the other member of that room. |
 | `0xB0` | PUNCH | 16 random bytes — NAT hole-punch filler, ignored. |
 
@@ -23,8 +23,16 @@ have the top bit set so they never collide with STUN (top two bits zero).
    silently** unless that key is on its allow-list (or the payload carries one
    of the callee's unused join codes, compared in constant time) and the
    timestamp is within 15 minutes of its clock. Payloads of any length other
-   than 8 or 24 bytes are dropped. Otherwise it replies with HS2 (and re-sends the same
+   than 8 or 24 bytes are dropped, as are small-order (degenerate) ephemeral or
+   static keys. Otherwise it replies with HS2 (and re-sends the same
    HS2 if the same HS1 arrives again).
+   * The callee remembers the ephemeral key of every HS1 it answered for 31
+     minutes (the whole window in which its timestamp is acceptable) and
+     ignores a *different* arrival of the same HS1 before doing any
+     Diffie-Hellman work: a replayed handshake gets no reply at all.
+   * Up to 8 answered handshakes wait for confirmation at once (20 s each,
+     oldest dropped first), so a stray HS1 can't displace the caller who is
+     really there.
 3. The caller immediately sends an authenticated DATA keepalive. The callee only
    considers the call connected once a DATA packet authenticates, so a replayed
    HS1 never results in a connected call (and a join code is only spent then).
@@ -153,7 +161,12 @@ compute it).
 
 Peers send JOIN every few seconds; the relay answers with SEEN (the sender's
 own address, never anyone else's) and pairs the (at most) two addresses in each
-room. One address may be in up to 64 rooms (a listener waits in one per friend
+room. A JOIN may end with an 8-byte random tag, which the relay copies to the
+end of its SEEN, so the client can tell the relay's real answer from a forged
+one (anyone able to spoof the relay's address could otherwise make a client
+announce *their* address to its friend, who would then reveal its own IP to them
+by probing it). Relays from before the tag ignore a tagged JOIN, so clients send
+each JOIN both plain and tagged; old clients never tag and get plain SEENs. One address may be in up to 64 rooms (a listener waits in one per friend
 and per unused join code, on one socket), so packets are tagged: clients send
 `FWD room packet`, and the relay forwards the whole FWD datagram to the other
 member of that room, only for HS1/HS2/DATA inside, only from a member, within a
@@ -165,7 +178,9 @@ exactly one room are still forwarded for older clients. Members expire after
 
 On a relayed call each side sends inner message `12` ADDR (`count`, then up to
 three addresses, zero-padded to 64 bytes) carrying the public address the relay
-reported in SEEN, inside the encrypted session, a few times. On receiving ADDR a
+reported in a SEEN that echoed the client's tag (or, if no tagged SEEN arrives
+within 3 s, i.e. the relay predates tags, the untagged one), inside the
+encrypted session, a few times, and again whenever that address changes. On receiving ADDR a
 peer probes those addresses with PUNCH filler plus an authenticated DATA
 keepalive, every 500 ms for 20 s and then every 5 s. The first authenticated
 DATA that arrives directly (not via the relay) switches sending to that address;

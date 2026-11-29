@@ -204,3 +204,98 @@ fn three_people_hear_each_other_through_the_host() {
     host.hang_up();
     door_thread.join().unwrap();
 }
+
+#[test]
+fn guest_calling_back_from_the_same_address_gets_straight_back_in() {
+    let host_id = Identity::generate();
+    let carol = Identity::generate();
+    let (h_pub, c_pub) = (host_id.public, carol.public);
+    let hs = sock();
+    let haddr = hs.local_addr().unwrap();
+    let hs2 = hs.clone();
+    let host_thread = thread::spawn(move || {
+        let first = Connection::accept(
+            hs2,
+            &host_id,
+            &[c_pub],
+            None,
+            &[],
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        (host_id, first)
+    });
+    // Carol's socket stays the same across her two calls (same address).
+    let c_sock = sock();
+    let first_leg = Connection::connect(
+        c_sock.clone(),
+        &carol,
+        h_pub,
+        Route::Direct(haddr),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let (host_id, first) = host_thread.join().unwrap();
+    let (hub, joins) = Hub::start(hs.clone()).unwrap();
+    let (_h_mic, h_rx) = mpsc::sync_channel::<Vec<f32>>(16);
+    let h_ctl = Controls::new(false, false);
+    let host = Call::start_hosted(
+        hub,
+        Arc::new(first),
+        h_rx,
+        h_ctl.clone(),
+        DEFAULT_BITRATE,
+        3,
+        std::env::temp_dir(),
+        "Host".into(),
+    )
+    .unwrap();
+    let door = host.door().unwrap();
+    let (ctl, hs3) = (h_ctl.clone(), hs.clone());
+    let door_thread = thread::spawn(move || {
+        while !ctl.stop.load(Ordering::Relaxed) {
+            if let Ok(c) = Connection::accept_queued(
+                hs3.clone(),
+                &joins,
+                &host_id,
+                &[c_pub],
+                &[],
+                None,
+                None,
+                &ctl.stop,
+            ) {
+                door.admit(c).unwrap();
+            }
+        }
+    });
+    assert_eq!(host.guests(), 1);
+    // Carol's line drops (her old session just stops) and she calls back
+    // from the same address while the host still has her old leg.
+    drop(first_leg);
+    let again = Connection::connect(
+        c_sock,
+        &carol,
+        h_pub,
+        Route::Direct(haddr),
+        Duration::from_secs(3),
+    )
+    .expect("the host must answer a guest calling back");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut rejoined = None;
+    while rejoined.is_none() && Instant::now() < deadline {
+        if let Ok(CallEvent::Joined { id, .. }) =
+            host.events.recv_timeout(Duration::from_millis(100))
+        {
+            rejoined = Some(id);
+        }
+        let _ = again.send_keepalive();
+    }
+    let id = rejoined.expect("the host never let her back in");
+    assert_ne!(id, 0, "a guest never gets the host's number");
+    // Her old leg was replaced, not kept alongside: one guest, call goes on.
+    assert_eq!(host.guests(), 1);
+    assert_eq!(host.roster().len(), 2, "{:?}", host.roster());
+    assert!(!h_ctl.stop.load(Ordering::Relaxed));
+    host.hang_up();
+    door_thread.join().unwrap();
+}

@@ -13,12 +13,13 @@
 use crate::file::FileMsg;
 use crate::identity::{is_weak_key, Identity, JoinToken, PublicId, JOIN_TOKEN_LEN, KEY_LEN};
 use crate::packet::{self, inner, MAX_PACKET, NONCE_LEN, TAG_LEN};
+use crate::relay::SEEN_TAG_LEN;
 use crate::replay::ReplayWindow;
 use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -115,6 +116,15 @@ impl Route {
         }
         Ok(())
     }
+    /// JOIN twice: plain (older relays only understand that) and tagged, so a
+    /// newer relay's SEEN answer can be told apart from a forged one.
+    fn send_join_tagged(&self, sock: &UdpSocket, tag: &[u8; SEEN_TAG_LEN]) -> io::Result<()> {
+        if let Route::Relay { relay, room } = self {
+            sock.send_to(&crate::relay::join_packet(room), relay)?;
+            sock.send_to(&crate::relay::join_packet_tagged(room, tag), relay)?;
+        }
+        Ok(())
+    }
     /// Frame a packet for this route (relayed packets carry their room).
     fn frame(&self, pkt: &[u8]) -> Vec<u8> {
         match self {
@@ -136,9 +146,24 @@ struct Punch {
     last_join: Option<Instant>,
     last_announce: Option<Instant>,
     announced: u32,
+    /// The address we last told the peer about.
+    announced_addr: Option<SocketAddr>,
     last_probe: Option<Instant>,
     fast_until: Instant,
 }
+
+/// Our own public address, as the relay reported it.
+#[derive(Default)]
+struct Seen {
+    /// From a SEEN that echoed our JOIN tag: really the relay's answer.
+    proven: Option<SocketAddr>,
+    /// From an untagged SEEN (an older relay, or a forger).
+    unproven: Option<SocketAddr>,
+}
+
+/// How long to wait for a relay to prove its SEEN answers before assuming
+/// it is an older relay that never tags them.
+const OLD_RELAY_GRACE: Duration = Duration::from_secs(3);
 
 /// How long the direct path may stay silent before we fall back to the relay.
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -195,6 +220,36 @@ fn is_timeout(e: &io::Error) -> bool {
     )
 }
 
+/// Errors a UDP socket reports when an ICMP error comes back, or when the
+/// network changes under it (Wi-Fi roaming, sleep and wake, an interface
+/// going away, a full send queue). UDP is lossy anyway: these pass, and a
+/// call's idle timer decides whether the other side is really gone, which
+/// leads to the automatic reconnect rather than an error.
+pub(crate) fn is_transient(e: &io::Error) -> bool {
+    const ENOBUFS: i32 = if cfg!(target_os = "linux") { 105 } else { 55 };
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::Interrupted
+    ) || e.raw_os_error() == Some(ENOBUFS)
+}
+
+/// After a transient receive error: a dead network makes `recv_from` fail
+/// immediately, again and again, so wait a moment instead of spinning.
+fn pause_after(e: &io::Error) {
+    if !matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
+    ) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// An established, authenticated, encrypted call leg.
 pub struct Connection {
     socket: Arc<UdpSocket>,
@@ -216,7 +271,13 @@ pub struct Connection {
     direct: Mutex<Option<SocketAddr>>,
     last_direct_rx: Mutex<Option<Instant>>,
     /// Our own public address, as the relay saw it.
-    seen_self: Mutex<Option<SocketAddr>>,
+    seen: Mutex<Seen>,
+    /// Random tag on our JOINs, echoed by the relay in SEEN.
+    join_tag: [u8; SEEN_TAG_LEN],
+    /// When this connection was set up.
+    born: Instant,
+    /// The socket is IPv6 (dual-stack), so IPv4 peers need v4-mapped addresses.
+    socket_v6: bool,
     /// Where the peer says it can be reached directly (sent encrypted).
     candidates: Mutex<Vec<SocketAddr>>,
     punch: Mutex<Punch>,
@@ -332,13 +393,9 @@ impl Connection {
                 Ok(v) => v,
                 Err(e) if is_timeout(&e) => continue,
                 // ICMP port unreachable surfaces as ConnectionRefused/Reset on some OSes.
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    continue
+                Err(e) if is_transient(&e) => {
+                    pause_after(&e);
+                    continue;
                 }
                 Err(e) => return Err(e.into()),
             };
@@ -541,13 +598,9 @@ impl Connection {
                 None => match socket.recv_from(&mut buf) {
                     Ok(v) => v,
                     Err(e) if is_timeout(&e) => continue,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-                        ) =>
-                    {
-                        continue
+                    Err(e) if is_transient(&e) => {
+                        pause_after(&e);
+                        continue;
                     }
                     Err(e) => return Err(e.into()),
                 },
@@ -667,6 +720,9 @@ impl Connection {
         local: PublicId,
         remote: PublicId,
     ) -> Self {
+        let mut join_tag = [0u8; SEEN_TAG_LEN];
+        crate::stun::getrandom(&mut join_tag);
+        let socket_v6 = matches!(socket.local_addr(), Ok(SocketAddr::V6(_)));
         Connection {
             socket,
             peer_addr: Mutex::new(peer),
@@ -682,12 +738,16 @@ impl Connection {
             audio_seq: AtomicU64::new(0),
             direct: Mutex::new(None),
             last_direct_rx: Mutex::new(None),
-            seen_self: Mutex::new(None),
+            seen: Mutex::new(Seen::default()),
+            join_tag,
+            born: Instant::now(),
+            socket_v6,
             candidates: Mutex::new(Vec::new()),
             punch: Mutex::new(Punch {
                 last_join: None,
                 last_announce: None,
                 announced: 0,
+                announced_addr: None,
                 last_probe: None,
                 fast_until: Instant::now(),
             }),
@@ -756,14 +816,7 @@ impl Connection {
         match self.socket.send_to(&bytes, to) {
             Ok(_) => Ok(()),
             // Transient (peer not up yet / ICMP) — UDP is lossy anyway.
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-                ) =>
-            {
-                Ok(())
-            }
+            Err(e) if is_transient(&e) => Ok(()),
             Err(e) => Err(e.into()),
         }
     }
@@ -879,13 +932,9 @@ impl Connection {
         let (len, from) = match self.socket.recv_from(&mut buf) {
             Ok(v) => v,
             Err(e) if is_timeout(&e) => return Ok(None),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-                ) =>
-            {
-                return Ok(None)
+            Err(e) if is_transient(&e) => {
+                pause_after(&e);
+                return Ok(None);
             }
             Err(e) => return Err(e.into()),
         };
@@ -917,8 +966,13 @@ impl Connection {
         let mut via_relay = false;
         if let Route::Relay { relay, room } = &self.route {
             if from == *relay {
-                if let Some(me) = crate::relay::parse_seen(pkt) {
-                    *self.seen_self.lock().unwrap() = Some(me);
+                if let Some((me, tag)) = crate::relay::parse_seen_tagged(pkt) {
+                    let mut seen = self.seen.lock().unwrap();
+                    match tag {
+                        Some(t) if t == self.join_tag => seen.proven = Some(me),
+                        Some(_) => {} // someone else's answer, or forged
+                        None => seen.unproven = Some(me),
+                    }
                     return None;
                 }
                 match crate::relay::unwrap(pkt) {
@@ -980,11 +1034,24 @@ impl Connection {
             |t: Option<Instant>, every: Duration| t.is_none_or(|t| now.duration_since(t) >= every);
         let mut p = self.punch.lock().unwrap();
         if due(p.last_join, Duration::from_secs(5)) {
-            let _ = self.route.send_join(&self.socket);
+            let _ = self.route.send_join_tagged(&self.socket, &self.join_tag);
             p.last_join = Some(now);
         }
-        let me = *self.seen_self.lock().unwrap();
+        // Tell the peer where we can be reached: the address the relay proved
+        // (it echoed our tag), or, once it's clear the relay is too old to
+        // tag its answers, the untagged one.
+        let me = {
+            let seen = self.seen.lock().unwrap();
+            seen.proven.or(seen
+                .unproven
+                .filter(|_| now.duration_since(self.born) > OLD_RELAY_GRACE))
+        };
         if let Some(me) = me {
+            if p.announced_addr != Some(me) {
+                p.announced_addr = Some(me);
+                p.announced = 0;
+                p.last_announce = None;
+            }
             if p.announced < 6 && due(p.last_announce, Duration::from_secs(5)) {
                 let _ = self.send_inner(&addr_list(&[me]));
                 p.announced += 1;
@@ -998,7 +1065,7 @@ impl Connection {
             Duration::from_secs(5)
         };
         if !cands.is_empty() && due(p.last_probe, every) {
-            for c in &cands {
+            for c in cands.iter().filter_map(|c| self.sendable(*c)) {
                 let mut filler = [0u8; 17];
                 filler[0] = packet::PUNCH;
                 crate::stun::getrandom(&mut filler[1..]);
@@ -1028,7 +1095,24 @@ impl Connection {
 
     /// Re-register with the relay (call every few seconds in relay mode).
     pub fn refresh_route(&self) -> io::Result<()> {
-        self.route.send_join(&self.socket)
+        self.route.send_join_tagged(&self.socket, &self.join_tag)
+    }
+
+    /// `addr` in the form this socket can send to. The app's socket is
+    /// dual-stack IPv6, which needs IPv4 addresses v4-mapped (macOS refuses
+    /// a plain IPv4 destination with EINVAL); an IPv4 socket can't reach a
+    /// real IPv6 address at all.
+    fn sendable(&self, addr: SocketAddr) -> Option<SocketAddr> {
+        match (self.socket_v6, addr) {
+            (true, SocketAddr::V4(a)) => {
+                Some(SocketAddr::new(a.ip().to_ipv6_mapped().into(), a.port()))
+            }
+            (false, SocketAddr::V6(a)) => a
+                .ip()
+                .to_ipv4_mapped()
+                .map(|ip| SocketAddr::new(ip.into(), a.port())),
+            _ => Some(addr),
+        }
     }
 
     /// True if hole punching turned a relayed call into a direct one.
@@ -1138,6 +1222,9 @@ fn parse_inner(pt: &[u8]) -> Option<Event> {
 /// Datagrams nobody claimed yet (new people's handshakes), with their source.
 pub type Handshakes = Receiver<(Vec<u8>, SocketAddr)>;
 
+/// Most unclaimed datagrams queued for the door at once.
+const HANDSHAKE_QUEUE: usize = 256;
+
 /// Shares one UDP socket among several calls (a group call's host has one
 /// connection per guest, all on its listening port). A background thread
 /// reads the socket and hands each datagram to the connection whose path it
@@ -1157,7 +1244,7 @@ impl Hub {
             legs: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
         });
-        let (hs_tx, hs_rx) = mpsc::channel();
+        let (hs_tx, hs_rx) = mpsc::sync_channel(HANDSHAKE_QUEUE);
         let h = hub.clone();
         std::thread::Builder::new()
             .name("hub".into())
@@ -1187,12 +1274,20 @@ impl Hub {
         self.stop.store(true, Ordering::Relaxed);
     }
 
-    fn run(&self, handshakes: Sender<(Vec<u8>, SocketAddr)>) {
+    fn run(&self, handshakes: SyncSender<(Vec<u8>, SocketAddr)>) {
         let mut buf = vec![0u8; MAX_PACKET + 64];
         while !self.stop.load(Ordering::Relaxed) {
             let (len, from) = match self.socket.recv_from(&mut buf) {
                 Ok(v) => v,
-                Err(_) => continue,
+                Err(e) if is_timeout(&e) => continue,
+                Err(e) => {
+                    // Transient or not, never spin on a socket that keeps failing.
+                    pause_after(&e);
+                    if !is_transient(&e) {
+                        std::thread::sleep(POLL);
+                    }
+                    continue;
+                }
             };
             let pkt = &buf[..len];
             let legs = self.legs.lock().unwrap();
@@ -1203,29 +1298,59 @@ impl Hub {
                 }
                 continue;
             }
-            if let Some((c, tx)) = legs.iter().find(|(c, _)| c.owns(pkt, from)) {
-                if let Some(ev) = c.process(pkt, from) {
-                    let _ = tx.send(ev);
-                }
-                continue;
-            }
-            // A known peer on a new path (NAT rebinding, punched hole): only
-            // its keys can authenticate the packet.
-            if pkt.first() == Some(&packet::DATA) {
-                let mut claimed = false;
-                for (c, tx) in legs.iter() {
-                    if let Some(ev) = c.process(pkt, from) {
-                        let _ = tx.send(ev);
-                        claimed = true;
-                        break;
+            // Relayed datagrams carry the real packet inside.
+            let inner = crate::relay::unwrap(pkt).map_or(pkt, |(_, p)| p);
+            match inner.first() {
+                Some(&packet::HS1) => {
+                    // A guest retransmitting the handshake we already
+                    // answered gets the same answer from its leg. Any other
+                    // HS1 is someone asking to join, possibly a guest coming
+                    // back from the same address after a drop, so it goes to
+                    // the door even if the address belongs to a leg.
+                    let dup = legs.iter().find(|(c, _)| {
+                        c.owns(pkt, from) && c.hs_cache.as_ref().is_some_and(|(h, _)| h == inner)
+                    });
+                    if let Some((c, _)) = dup {
+                        c.process(pkt, from);
+                        continue;
                     }
                 }
-                if claimed {
+                Some(&packet::DATA) => {
+                    if let Some((c, tx)) = legs.iter().find(|(c, _)| c.owns(pkt, from)) {
+                        if let Some(ev) = c.process(pkt, from) {
+                            let _ = tx.send(ev);
+                            continue;
+                        }
+                    }
+                    // A known peer on a new path (NAT rebinding, punched
+                    // hole): only its keys can authenticate the packet.
+                    // Otherwise it may confirm a newcomer's handshake.
+                    let mut claimed = false;
+                    for (c, tx) in legs.iter() {
+                        if let Some(ev) = c.process(pkt, from) {
+                            let _ = tx.send(ev);
+                            claimed = true;
+                            break;
+                        }
+                    }
+                    if claimed {
+                        continue;
+                    }
+                }
+                _ => {
+                    // Punch filler and the like: never a handshake.
+                    if let Some((c, tx)) = legs.iter().find(|(c, _)| c.owns(pkt, from)) {
+                        if let Some(ev) = c.process(pkt, from) {
+                            let _ = tx.send(ev);
+                        }
+                    }
                     continue;
                 }
             }
             drop(legs);
-            let _ = handshakes.send((pkt.to_vec(), from));
+            // Bounded: if nobody is taking newcomers (or someone floods the
+            // port), excess datagrams are dropped instead of piling up.
+            let _ = handshakes.try_send((pkt.to_vec(), from));
         }
     }
 }

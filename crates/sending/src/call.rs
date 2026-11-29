@@ -186,7 +186,18 @@ fn add_leg(
     conn: Arc<Connection>,
     inbound: Option<Receiver<Event>>,
 ) -> anyhow::Result<Arc<Leg>> {
-    let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+    let mut legs = shared.legs.lock().unwrap();
+    let id = if shared.host() {
+        // Guests are numbered 1, 2, ... round and round, skipping numbers in
+        // use and never 0 (the host's own voice), so a long call with people
+        // coming and going never mixes two voices into one stream.
+        (0..=u8::MAX)
+            .map(|_| shared.next_id.fetch_add(1, Ordering::Relaxed))
+            .find(|n| *n != 0 && !legs.iter().any(|l| l.id == *n))
+            .ok_or_else(|| anyhow::anyhow!("no free speaker number"))?
+    } else {
+        0
+    };
     let ev_tx = shared.ev_tx.lock().unwrap().clone();
     let leg = Arc::new(Leg {
         id,
@@ -196,7 +207,8 @@ fn add_leg(
         frames: AtomicU64::new(0),
         gone: AtomicBool::new(false),
     });
-    shared.legs.lock().unwrap().push(leg.clone());
+    legs.push(leg.clone());
+    drop(legs);
     shared.roster_dirty.store(true, Ordering::Relaxed);
     let (s, l) = (shared.clone(), leg.clone());
     let h = thread::Builder::new()
@@ -467,13 +479,27 @@ impl Door {
             .as_ref()
             .expect("door only exists for hosts");
         let conn = Arc::new(conn);
-        if self.shared.legs().len() >= MAX_GUESTS {
+        // The same person handshaking again means their old leg is dead
+        // (they dropped and called back, maybe from a new address). Retire it
+        // now instead of after the 15 s timeout, so they don't show twice and
+        // their voice isn't sent to a dead address meanwhile.
+        let stale: Vec<Arc<Leg>> = self
+            .shared
+            .legs()
+            .into_iter()
+            .filter(|l| l.conn.remote == conn.remote)
+            .collect();
+        if self.shared.legs().len() - stale.len() >= MAX_GUESTS {
             let _ = conn.send_bye();
             anyhow::bail!("the call is full");
         }
         let inbound = hub.add(conn.clone());
         let (remote, code) = (conn.remote, conn.joined_with);
+        // New leg first, so the call never looks empty in between.
         let id = add_leg(&self.shared, conn, Some(inbound))?.id;
+        for old in stale {
+            retire_leg(&self.shared, &old);
+        }
         self.shared.emit(CallEvent::Joined { id, remote, code });
         Ok(id)
     }
@@ -581,6 +607,22 @@ fn tx_loop(
     }
 }
 
+/// Take a leg out of the call (its receive thread then exits quietly).
+/// Returns false if it was already gone.
+fn retire_leg(shared: &Shared, leg: &Leg) -> bool {
+    if leg.gone.swap(true, Ordering::Relaxed) {
+        return false;
+    }
+    leg.files.shutdown();
+    if let Some(h) = &shared.hub {
+        h.remove(&leg.conn);
+    }
+    shared.legs.lock().unwrap().retain(|l| l.id != leg.id);
+    shared.jitter.lock().unwrap().remove(leg.id);
+    shared.roster_dirty.store(true, Ordering::Relaxed);
+    true
+}
+
 /// Receive loop for one leg.
 fn leg_rx(shared: Arc<Shared>, leg: Arc<Leg>, inbound: Option<Receiver<Event>>) {
     let ctl = shared.controls.clone();
@@ -662,20 +704,12 @@ fn leg_rx(shared: Arc<Shared>, leg: Arc<Leg>, inbound: Option<Receiver<Event>>) 
         }
     }
     let Some(why) = why_gone else {
-        return; // the call is ending anyway
+        return; // the call is ending anyway, or the leg was replaced
     };
-    leg.gone.store(true, Ordering::Relaxed);
-    leg.files.shutdown();
-    if let Some(h) = &shared.hub {
-        h.remove(&leg.conn);
+    if !retire_leg(&shared, &leg) {
+        return; // replaced by the same person's new leg meanwhile
     }
-    let remaining = {
-        let mut legs = shared.legs.lock().unwrap();
-        legs.retain(|l| l.id != leg.id);
-        legs.len()
-    };
-    shared.jitter.lock().unwrap().remove(leg.id);
-    shared.roster_dirty.store(true, Ordering::Relaxed);
+    let remaining = shared.legs.lock().unwrap().len();
     if host && remaining > 0 {
         let name = leg.name.lock().unwrap().clone();
         shared.emit(CallEvent::Left {

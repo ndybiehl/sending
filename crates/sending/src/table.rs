@@ -1211,21 +1211,27 @@ fn call_screen(
             thread::Builder::new().name("door".into()).spawn(move || {
                 let mut tokens = h.tokens;
                 while !ctl.stop.load(Ordering::Relaxed) {
-                    if let Ok(c) = Connection::accept_queued(
+                    // No timeout: restarting the listener would forget a
+                    // handshake that is waiting for its confirming packet.
+                    // It returns when the call ends (`ctl.stop`).
+                    match Connection::accept_queued(
                         sock.clone(),
                         &joins,
                         &h.me,
                         &h.allow,
                         &tokens,
                         h.relay.clone(),
-                        Some(Duration::from_secs(1)),
+                        None,
                         &ctl.stop,
                     ) {
-                        // A join code works once, even within one call.
-                        if let Some(t) = c.joined_with {
-                            tokens.retain(|k| *k != t);
+                        Ok(c) => {
+                            // A join code works once, even within one call.
+                            if let Some(t) = c.joined_with {
+                                tokens.retain(|k| *k != t);
+                            }
+                            let _ = door.admit(c);
                         }
-                        let _ = door.admit(c);
+                        Err(_) => thread::sleep(Duration::from_millis(50)),
                     }
                 }
             })?;
@@ -1606,7 +1612,7 @@ fn draw_status_bars(c: &mut Canvas, x0: u16, y: u16, w: u16, v: &CallView) {
                 format!("tap {} to talk · m to turn off", v.ptt_key)
             },
         )
-    } else if talking || (v.tick / 4) % 2 == 0 {
+    } else if talking || (v.tick / 4).is_multiple_of(2) {
         (
             Style::bold(white).on(Color::AnsiValue(160)),
             "● MIC LIVE".to_string(),
@@ -2100,7 +2106,7 @@ fn reward_screen(
         c.center_in(x, w, y + 4, &format!("+{} XP", r.xp), Style::bold(GOLD));
         if r.new_level > r.old_level {
             let col = TIER_COLORS[hero::tier(r.new_level)];
-            let glow = if start.elapsed().as_millis() / 300 % 2 == 0 {
+            let glow = if (start.elapsed().as_millis() / 300).is_multiple_of(2) {
                 Style::bold(col)
             } else {
                 Style::bold(GOLD)

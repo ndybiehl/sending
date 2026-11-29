@@ -231,3 +231,27 @@ fn declined_offer_tells_the_sender_and_writes_nothing() {
     let _ = fs::remove_dir_all(src_dir);
     let _ = fs::remove_dir_all(b_dir);
 }
+
+#[test]
+fn a_flood_of_offers_is_capped() {
+    // A peer offering file after file can't pile up unanswered offers without
+    // limit; past the cap they are declined automatically.
+    let src_dir = tmpdir("flood-src");
+    let src = src_dir.join("tiny.txt");
+    fs::write(&src, b"x").unwrap();
+    let p = start_pair(0, tmpdir("flood-a"), tmpdir("flood-b"));
+    for _ in 0..40 {
+        p.a.files.send_file(&src).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut declined = 0;
+    while declined < 8 && Instant::now() < deadline {
+        if let Ok(CallEvent::FileFailed { .. }) = p.a.events.recv_timeout(Duration::from_millis(50))
+        {
+            declined += 1;
+        }
+    }
+    assert_eq!(declined, 8, "offers past the cap must be declined");
+    assert_eq!(p.b.pending_offers().len(), 32);
+    let _ = fs::remove_dir_all(src_dir);
+}
