@@ -193,6 +193,15 @@ fn route_label(conn: &Connection) -> String {
     }
 }
 
+/// A path for showing: under your home folder it starts with `~`.
+fn tilde(p: &std::path::Path) -> String {
+    let shown = p.display().to_string();
+    match dirs::home_dir().map(|h| h.display().to_string()) {
+        Some(h) if !h.is_empty() && shown.starts_with(&h) => format!("~{}", &shown[h.len()..]),
+        _ => shown,
+    }
+}
+
 /// An address as people write it: IPv4 without the `::ffff:` that a
 /// dual-stack socket reports.
 fn shown_addr(a: SocketAddr) -> String {
@@ -813,6 +822,7 @@ pub fn cast(
     };
     let mut link = Link::from(settings);
     let mut new_contact = new_contact;
+    let mut name = name;
     loop {
         let last = conn.peer_addr();
         match call_screen(
@@ -828,6 +838,16 @@ pub fn cast(
         )? {
             CallEnd::Done(msg) => return Ok(msg),
             CallEnd::Lost => {}
+        }
+        // Someone we joined with a code was saved to the party during the
+        // call: use that name from now on.
+        if let Some(c) = home
+            .contacts()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| c.invite.id == invite.id)
+        {
+            name = c.name;
         }
         // Dropped: keep calling back (mic and sound stay as they were) until
         // it works or you press Esc. The join code is spent by now; they have
@@ -1052,6 +1072,7 @@ pub fn attune(
                 "your new friend".to_string()
             }
         };
+        let peer = conn.remote;
         let mut host = host_base.clone();
         // The code this person used is spent; others still work.
         host.tokens.retain(|t| Some(*t) != conn.joined_with);
@@ -1071,6 +1092,13 @@ pub fn attune(
             CallEnd::Done(msg) => break Ok(msg),
             CallEnd::Lost => {}
         }
+        // A newcomer was saved to the party during the call: use that name.
+        let name = home
+            .contacts()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| c.invite.id == peer)
+            .map_or(name, |c| c.name);
         // Dropped: wait for them to call back (they do so automatically).
         // Anyone who could join before can come back (in a group call that
         // is everyone, not just whoever called first).
@@ -1387,7 +1415,7 @@ fn call_screen(
     let mut picking: Option<Field> = None;
     log.push_back(Missive::note(format!(
         "Press f to send a file or photo; drag it onto this window to paste its path. Files you accept go to {}.",
-        call.files.save_dir().display()
+        tilde(call.files.save_dir())
     )));
     let mut tick = 0u64;
     let mut lost = false;
@@ -1513,7 +1541,7 @@ fn call_screen(
                 CallEvent::FileReceived { name: f, path } => log.push_back(Missive::note(format!(
                     "Received {} → {}",
                     clean(&f),
-                    clean(&path.display().to_string())
+                    clean(&tilde(&path))
                 ))),
                 CallEvent::FileSent { name: f } => {
                     log.push_back(Missive::note(format!("{name} received {}.", clean(&f))))
@@ -1617,7 +1645,7 @@ fn call_screen(
                 picking = None;
                 if !raw.trim().is_empty() {
                     let path = crate::transfer::clean_typed_path(&raw);
-                    let shown = clean(&path.display().to_string());
+                    let shown = clean(&tilde(&path));
                     log.push_back(Missive::note(match call.send_file(&path) {
                         Ok(1) => format!("Offered {shown} to {name}; waiting for them to accept."),
                         Ok(n) => format!("Offered {shown} to all {n} people on the line."),
@@ -1656,7 +1684,7 @@ fn call_screen(
         if let Input::Paste(p) = &input {
             let path = crate::transfer::clean_typed_path(&clean(p));
             if path.is_file() {
-                let shown = clean(&path.display().to_string());
+                let shown = clean(&tilde(&path));
                 log.push_back(Missive::note(match call.send_file(&path) {
                     Ok(1) => format!("Offered {shown} to {name}; waiting for them to accept."),
                     Ok(n) => format!("Offered {shown} to all {n} people on the line."),
