@@ -87,7 +87,8 @@ forward its handshakes (only COOKIE replies need a current relay).
   older version.
 * So that the **older** side's user is told too, using only what older builds
   already do: the current side completes the version-1 handshake (the callee
-  answers such an HS1, at most once per person every 30 s; the caller confirms
+  answers such an HS1, at most once per person every 30 s, re-sending the same
+  answer if the HS1 is retransmitted; the caller confirms
   the probe's answer, except when it carried a join code, which confirming
   would spend), sends one TEXT, *"Your Sending is out of date: the person on the
   other end runs a newer version, which can't talk to this one. Update it…"*,

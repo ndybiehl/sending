@@ -418,3 +418,15 @@ behaviour old builds already have:
   and with it the microphone, which tonight's rules forbid. Worth one manual try with a
   friend who hasn't updated yet.
 - Docs: PROTOCOL.md Versions section, README version note, manual's Updating section.
+
+### 14:45 — Afternoon review pass
+
+- No new decisions since 08:54 (brief and OVERNIGHT.md unchanged).
+- Fresh-eyes review of the protocol-v2 code. One fix: if the single version-1 answer to an
+  old friend was lost, the listener wouldn't answer again for 30 s, so the old client never
+  got the update note; the answer is now cached and re-sent for identical retransmissions
+  (the old-caller test drops the first answer and fails without the cache).
+- README now points at all security-relevant files (it named only `session.rs`, "~400
+  lines"); PROTOCOL.md mentions the re-sent answer.
+- Release build with LTO compiles (`sending` 3.4 MB), and all 121 tests also pass in release
+  mode.
