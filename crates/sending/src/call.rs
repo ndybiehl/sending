@@ -50,6 +50,12 @@ pub struct Controls {
     pub card: Mutex<Option<String>>,
 }
 
+/// Push-to-talk keeps sending this many 20 ms frames after the key is let
+/// go. What you said just before letting go is still in the capture and
+/// noise-suppression pipeline at that moment; without a tail its last
+/// syllable is cut off. Mute (`m`) still cuts at once.
+pub const PTT_TAIL_FRAMES: u32 = 6;
+
 /// Mic frames (20 ms each) at which the card is (re)sent on a new leg:
 /// 0 s, 0.5 s, 2 s, 5 s. Repeats only because UDP is lossy.
 const CARD_FRAMES: [u64; 4] = [0, 25, 100, 250];
@@ -533,6 +539,7 @@ fn tx_loop(
     let mut den = Denoiser::new();
     let mut aec = crate::echo::EchoCanceller::new().ok();
     let mut gate = VoiceGate::default();
+    let mut ptt_tail = 0u32;
     let mut last_send = Instant::now();
     let mut last_roster = Instant::now();
     while !ctl.stop.load(Ordering::Relaxed) {
@@ -593,12 +600,21 @@ fn tx_loop(
         let peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         ctl.mic_level.store(peak.to_bits(), Ordering::Relaxed);
         let voice = gate.update(score);
-        let tx = !ctl.muted.load(Ordering::Relaxed)
-            && if ctl.ptt_mode.load(Ordering::Relaxed) {
-                ctl.talk.load(Ordering::Relaxed)
+        let talking = if ctl.ptt_mode.load(Ordering::Relaxed) {
+            if ctl.talk.load(Ordering::Relaxed) {
+                ptt_tail = PTT_TAIL_FRAMES;
+                true
+            } else if ptt_tail > 0 {
+                ptt_tail -= 1;
+                true
             } else {
-                voice
-            };
+                false
+            }
+        } else {
+            ptt_tail = 0;
+            voice
+        };
+        let tx = !ctl.muted.load(Ordering::Relaxed) && talking;
         ctl.transmitting.store(tx, Ordering::Relaxed);
         if !tx {
             // Keep transmitting (silent) frames: a constant packet stream
