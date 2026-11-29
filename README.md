@@ -260,8 +260,9 @@ libopus. Fully hermetic builds (e.g. Nix) are on the roadmap.
       encrypted, acknowledged and retransmitted, hash-checked before saving.
 - [x] **Audio:** echo cancellation (WebRTC AEC3, pure-Rust port) so speakers
       work without headphones; band-limited (windowed-sinc) resampling.
-- [ ] **M2:** mouse support and richer graphics in the terminal, global
-      push-to-talk hotkey.
+- [x] **Mouse:** every on-screen key is a clickable button; click the MIC/SOUND
+      bars; click a friend to choose and call.
+- [ ] **M2:** richer graphics in the terminal, global push-to-talk hotkey.
 - [ ] **M3:** passphrase-encrypted identity file, automatic hole punching via
       the relay as a rendezvous, signed release binaries, Nix build.
 

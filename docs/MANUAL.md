@@ -157,6 +157,13 @@ sending
 
 Use a window at least 100 columns wide and 30 rows tall for the best view.
 
+**You can use the mouse.** Every key shown on screen is also a button you
+can click, the big MIC and SOUND bars on the call screen toggle when
+clicked, and in the tavern you click a friend to choose them (click again
+to call). Because Sending takes the mouse, selecting text works a little
+differently: hold Option (Mac) or Shift (most Linux terminals) while you
+drag.
+
 ### 1. Create your character
 
 The first time you run Sending, it forges a new identity (your private key)

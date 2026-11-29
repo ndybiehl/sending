@@ -180,7 +180,7 @@ pub fn tavern(
         draw_backdrop(&mut c);
         draw_tavern(&mut c, me, hero, &party, sel, flash.as_deref(), tick);
         term.present(c)?;
-        let Some(input) = poll(Duration::from_millis(150))? else {
+        let Some(input) = term.input(Duration::from_millis(150))? else {
             continue;
         };
         if input == Input::Resize {
@@ -189,6 +189,16 @@ pub fn tavern(
         }
         if input == Input::Quit {
             return Ok(TavernAction::Quit);
+        }
+        if let Input::Row(r) = input {
+            let r = r as usize;
+            if r < party.len() {
+                if r == sel {
+                    return Ok(TavernAction::Cast(party[sel].name.clone()));
+                }
+                sel = r;
+            }
+            continue;
         }
         let Some(key) = pressed(&input) else { continue };
         *flash = None;
@@ -312,10 +322,11 @@ fn draw_tavern(
         };
         c.text(rx + 2, row, if selected { "▶ " } else { "  " }, style);
         c.text(rx + 4, row, &p.name, style);
+        c.hit(rx + 1, row, rw.saturating_sub(2), 1, Hit::Row(i as u16));
         let reach = if p.invite.addr.is_some() {
             "can be reached"
         } else {
-            "no address"
+            "calls you"
         };
         c.text(
             rx + rw.saturating_sub(18),
@@ -333,14 +344,25 @@ fn draw_tavern(
     if let Some(f) = flash {
         c.center(fy - 1, f, Style::bold(EMBER));
     }
-    c.center(
+    c.buttons_centered(
         fy,
-        "Enter cast Sending · a attune (await a Sending) · i invite a friend · r recruit",
-        Style::fg(DIM),
+        &[
+            ("Enter", "cast Sending", KeyCode::Enter),
+            ("a", "attune (wait)", KeyCode::Char('a')),
+            ("i", "invite a friend", KeyCode::Char('i')),
+            ("r", "recruit", KeyCode::Char('r')),
+        ],
+    );
+    c.buttons_centered(
+        fy + 1,
+        &[
+            ("c", "character sheet", KeyCode::Char('c')),
+            ("q", "leave the tavern", KeyCode::Char('q')),
+        ],
     );
     c.center(
-        fy + 1,
-        "c character sheet · q leave the tavern",
+        fy + 2,
+        "Click a friend to choose them; click again to cast.",
         Style::fg(DIM),
     );
 }
@@ -433,14 +455,18 @@ fn invite_friend(term: &mut Term, home: &Home, me: &Identity) -> Result<bool> {
         };
         row += c.para(x, row, w, &format!("{reach}{tail}"), Style::fg(DIM)) + 1;
         c.text(x, row, &note, Style::fg(EMERALD));
-        c.text(
+        c.buttons(
             x,
             row + 1,
-            "y copy both lines · a wait for them now · Esc back",
-            Style::fg(DIM),
+            w,
+            &[
+                ("y", "copy both lines", KeyCode::Char('y')),
+                ("a", "wait for them now", KeyCode::Char('a')),
+                ("Esc", "back", KeyCode::Esc),
+            ],
         );
         term.present(c)?;
-        match poll(Duration::from_millis(250))? {
+        match term.input(Duration::from_millis(250))? {
             Some(Input::Resize) => term.invalidate(),
             Some(Input::Quit) => return Ok(false),
             Some(i) => match pressed(&i) {
@@ -448,7 +474,7 @@ fn invite_friend(term: &mut Term, home: &Home, me: &Identity) -> Result<bool> {
                     note = if copy_to_clipboard(&message) {
                         "Copied. Paste it into a message to your friend.".into()
                     } else {
-                        "Couldn't reach a clipboard; select the text with your mouse.".into()
+                        "Couldn't reach a clipboard; hold Option (Mac) or Shift (Linux) and drag to select the text.".into()
                     }
                 }
                 Some(KeyCode::Char('a')) => return Ok(true),
@@ -536,9 +562,17 @@ fn recruit(term: &mut Term, home: &Home, me: &Identity) -> Result<Option<String>
             }
         }
         c.text(x, y + 10, &err, Style::fg(BLOOD));
-        c.text(x, y + 12, "Enter: continue   Esc: cancel", Style::fg(DIM));
+        c.buttons(
+            x,
+            y + 12,
+            w,
+            &[
+                ("Enter", "continue", KeyCode::Enter),
+                ("Esc", "cancel", KeyCode::Esc),
+            ],
+        );
         term.present(c)?;
-        let Some(input) = poll(Duration::from_millis(60))? else {
+        let Some(input) = term.input(Duration::from_millis(60))? else {
             continue;
         };
         if input == Input::Quit || pressed(&input) == Some(KeyCode::Esc) {
@@ -623,9 +657,9 @@ fn wait_screen<T: Send + 'static>(
             &format!("{}s", start.elapsed().as_secs()),
             Style::fg(DIM),
         );
-        c.text(x, y + 9, "Esc: break off", Style::fg(DIM));
+        c.buttons(x, y + 9, w, &[("Esc", "break off", KeyCode::Esc)]);
         term.present(c)?;
-        if let Some(i) = poll(Duration::from_millis(80))? {
+        if let Some(i) = term.input(Duration::from_millis(80))? {
             if i == Input::Resize {
                 term.invalidate();
             } else if i == Input::Quit || pressed(&i) == Some(KeyCode::Esc) {
@@ -1203,7 +1237,7 @@ fn call_screen(
         );
         term.present(c)?;
 
-        let Some(input) = poll(Duration::from_millis(50))? else {
+        let Some(input) = term.input(Duration::from_millis(50))? else {
             continue;
         };
         if input == Input::Quit {
@@ -1354,7 +1388,7 @@ fn draw_status_bars(c: &mut Canvas, x0: u16, y: u16, w: u16, v: &CallView) {
         (
             Style::bold(INK).on(grey),
             "MIC OFF".to_string(),
-            "they can't hear you · press m to talk".to_string(),
+            "they can't hear you · click or press m to talk".to_string(),
         )
     } else if ptt && !ctl.talk.load(Ordering::Relaxed) {
         (
@@ -1389,7 +1423,7 @@ fn draw_status_bars(c: &mut Canvas, x0: u16, y: u16, w: u16, v: &CallView) {
             if they_talk {
                 format!("{} is talking · press s to listen", v.name)
             } else {
-                "you don't hear them · press s to listen".to_string()
+                "you don't hear them · click or press s to listen".to_string()
             },
         )
     } else {
@@ -1405,6 +1439,8 @@ fn draw_status_bars(c: &mut Canvas, x0: u16, y: u16, w: u16, v: &CallView) {
     ] {
         c.fill(x, y, half, 3, style);
         c.center_in(x, half, y, big, style);
+        let key = if x == x0 { 'm' } else { 's' };
+        c.hit(x, y, half, 3, Hit::Key(KeyCode::Char(key)));
         let small: String = clean(small).chars().take(half as usize).collect();
         c.center_in(
             x,
@@ -1707,24 +1743,29 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
     if let Some(f) = v.picking {
         c.text(x0, fy, "File to send: ", Style::fg(GOLD));
         f.draw(c, x0 + 14, fy, w.saturating_sub(14), v.tick);
-        c.text(
+        let mut bx = c.text(
             x0,
             fy + 1,
-            "Type a path or drag a file onto this window · Enter send · Esc cancel",
+            "Type a path or drag a file here  ",
             Style::fg(DIM),
         );
+        bx = c.button(bx, fy + 1, "Enter", "send", KeyCode::Enter);
+        c.button(bx, fy + 1, "Esc", "cancel", KeyCode::Esc);
     } else if let (Some(o), None) = (offer, v.typing) {
         c.text(
             x0,
             fy,
             &format!(
-                "{} offers {} ({}) · y accept · x decline",
+                "{} offers {} ({})",
                 v.name,
                 clean(&o.name),
                 human_size(o.size)
             ),
             Style::bold(EMBER),
         );
+        let bx = (x0 + w).saturating_sub(30);
+        let bx = c.button(bx, fy, "y", "accept", KeyCode::Char('y'));
+        c.button(bx, fy, "x", "decline", KeyCode::Char('x'));
         c.text(
             x0,
             fy + 1,
@@ -1734,22 +1775,29 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
     } else if let Some(f) = v.typing {
         c.text(x0, fy, "Write a missive: ", Style::fg(GOLD));
         f.draw(c, x0 + 17, fy, w.saturating_sub(17), v.tick);
-        c.text(x0, fy + 1, "Enter send · Esc cancel", Style::fg(DIM));
+        let bx = c.button(x0, fy + 1, "Enter", "send", KeyCode::Enter);
+        c.button(bx, fy + 1, "Esc", "cancel", KeyCode::Esc);
     } else {
-        let talk = if v.hold_ptt {
-            "hold space speak"
-        } else {
-            "space speak on/off"
-        };
-        c.text(
-            x0,
-            fy,
-            &format!(
-                "m mic · s sound · v voice/push-to-talk · {talk} · n noise · e echo · t missive · f file · q end"
-            ),
-            Style::fg(DIM),
-        );
-        c.text(x0, fy + 1, v.devices, Style::fg(Color::AnsiValue(238)));
+        let mut items = vec![
+            ("m", "mic", KeyCode::Char('m')),
+            ("s", "sound", KeyCode::Char('s')),
+            ("v", "push-to-talk", KeyCode::Char('v')),
+        ];
+        // A click can't be "held", so offer space as a button only where it toggles.
+        if !v.hold_ptt {
+            items.push(("space", "talk on/off", KeyCode::Char(' ')));
+        }
+        items.extend([
+            ("e", "echo", KeyCode::Char('e')),
+            ("n", "noise", KeyCode::Char('n')),
+            ("t", "message", KeyCode::Char('t')),
+            ("f", "file", KeyCode::Char('f')),
+            ("q", "hang up", KeyCode::Char('q')),
+        ]);
+        let rows = c.buttons(x0, fy, w, &items);
+        if rows == 1 {
+            c.text(x0, fy + 1, v.devices, Style::fg(Color::AnsiValue(238)));
+        }
     }
 }
 
@@ -1807,7 +1855,7 @@ fn reward_screen(
         c.center_in(x, w, y + 9, &hero.summary(), Style::fg(INK));
         c.center_in(x, w, y + 11, "Press any key", Style::fg(DIM));
         term.present(c)?;
-        if let Some(i) = poll(Duration::from_millis(150))? {
+        if let Some(i) = term.input(Duration::from_millis(150))? {
             if i == Input::Resize {
                 term.invalidate();
             } else if start.elapsed() > Duration::from_millis(600)

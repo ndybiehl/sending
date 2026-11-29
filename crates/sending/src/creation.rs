@@ -64,7 +64,15 @@ pub fn create(term: &mut Term, sheet: &Path, draft: Option<Hero>) -> Result<Opti
                 c.text(x, y + 3, "Name: ", Style::fg(GOLD));
                 name.draw(&mut c, x + 6, y + 3, w - 6, tick);
                 c.text(x, y + 6, &note, Style::fg(BLOOD));
-                c.text(x, y + 8, "Enter: continue   Esc: back", Style::fg(DIM));
+                c.buttons(
+                    x,
+                    y + 8,
+                    w,
+                    &[
+                        ("Enter", "continue", KeyCode::Enter),
+                        ("Esc", "back", KeyCode::Esc),
+                    ],
+                );
             }
             Step::Ancestry => draw_choice(
                 &mut c,
@@ -110,11 +118,14 @@ pub fn create(term: &mut Term, sheet: &Path, draft: Option<Hero>) -> Result<Opti
                     "⚀ ⚁ ⚂ ⚃ ⚄ ⚅",
                     Style::bold(if tick % 8 < 4 { GOLD } else { EMBER }),
                 );
-                c.text(
+                c.buttons(
                     x,
                     y + 10,
-                    "R or Enter: roll the bones   Esc: back",
-                    Style::fg(DIM),
+                    w,
+                    &[
+                        ("R", "roll the bones", KeyCode::Char('r')),
+                        ("Esc", "back", KeyCode::Esc),
+                    ],
                 );
             }
             Step::Rolling { start } => {
@@ -128,7 +139,7 @@ pub fn create(term: &mut Term, sheet: &Path, draft: Option<Hero>) -> Result<Opti
         }
         term.present(c)?;
 
-        let input = poll(Duration::from_millis(60))?;
+        let input = term.input(Duration::from_millis(60))?;
         if let Step::Rolling { start } = step {
             let done = start.elapsed() > rolling_time();
             if done && input.as_ref().and_then(pressed).is_some() {
@@ -308,8 +319,12 @@ fn draw_title(c: &mut Canvas, tick: u64) {
         Style::fg(INK),
     );
     let glow = if tick % 12 < 6 { GOLD } else { EMBER };
-    c.center(top + 11, "[ press any key to begin ]", Style::bold(glow));
-    c.center(top + 13, "Esc to leave", Style::fg(DIM));
+    c.center(
+        top + 11,
+        "[ press any key or click to begin ]",
+        Style::bold(glow),
+    );
+    c.buttons_centered(top + 13, &[("Esc", "leave", KeyCode::Esc)]);
 }
 
 fn draw_choice(c: &mut Canvas, title: &str, items: &[(String, &str, String)], sel: usize) {
@@ -332,11 +347,16 @@ fn draw_choice(c: &mut Canvas, title: &str, items: &[(String, &str, String)], se
     c.text(dx, y, label, Style::bold(PARCHMENT));
     let used = c.para(dx, y + 2, dw, blurb, Style::fg(INK));
     c.text(dx, y + 3 + used, extra, Style::fg(EMERALD));
-    c.text(
+    c.buttons(
         x,
         y + items.len() as u16 + 1,
-        "↑/↓ choose   Enter: confirm   Esc: back",
-        Style::fg(DIM),
+        60,
+        &[
+            ("↑", "", KeyCode::Up),
+            ("↓", "choose", KeyCode::Down),
+            ("Enter", "confirm", KeyCode::Enter),
+            ("Esc", "back", KeyCode::Esc),
+        ],
     );
 }
 
@@ -466,7 +486,19 @@ fn draw_assign(c: &mut Canvas, h: &Hero, order: &[usize; 6], cursor: usize, note
         "↑/↓ ability   ←/→ swap in another roll   s: suggest for my class",
         Style::fg(DIM),
     );
-    c.text(x, y + 13, "Enter: these are my scores", Style::fg(DIM));
+    c.buttons(
+        x,
+        y + 13,
+        70,
+        &[
+            ("↑", "", KeyCode::Up),
+            ("↓", "ability", KeyCode::Down),
+            ("←", "", KeyCode::Left),
+            ("→", "swap", KeyCode::Right),
+            ("s", "suggest", KeyCode::Char('s')),
+            ("Enter", "these are my scores", KeyCode::Enter),
+        ],
+    );
 }
 
 /// The full character sheet, until a key is pressed.
@@ -476,7 +508,7 @@ pub fn show_sheet(term: &mut Term, h: &Hero, footer: &str) -> Result<()> {
         draw_backdrop(&mut c);
         draw_sheet(&mut c, h, footer);
         term.present(c)?;
-        match poll(Duration::from_millis(200))? {
+        match term.input(Duration::from_millis(200))? {
             Some(Input::Resize) => term.invalidate(),
             Some(Input::Quit) => return Ok(()),
             Some(i) if pressed(&i).is_some() => return Ok(()),

@@ -7,8 +7,8 @@
 
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::style::{
     Attribute, Color, Print, SetAttribute, SetBackgroundColor, SetForegroundColor,
@@ -85,11 +85,22 @@ const BLANK: Cell = Cell {
     style: Style::fg(INK),
 };
 
+/// What clicking a region of the screen does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    /// Acts exactly like pressing this key.
+    Key(KeyCode),
+    /// A row in a list (e.g. a party member).
+    Row(u16),
+}
+
 /// One frame. Draw into it, then [`Term::present`] it.
 pub struct Canvas {
     pub w: u16,
     pub h: u16,
     cells: Vec<Cell>,
+    /// Clickable regions: (x, y, w, h, what).
+    hits: Vec<(u16, u16, u16, u16, Hit)>,
 }
 
 impl Canvas {
@@ -97,6 +108,7 @@ impl Canvas {
         Canvas {
             w,
             h,
+            hits: Vec::new(),
             cells: vec![BLANK; w as usize * h as usize],
         }
     }
@@ -184,6 +196,62 @@ impl Canvas {
         lines.len() as u16
     }
 
+    /// Make a rectangle clickable. Later regions win where they overlap.
+    pub fn hit(&mut self, x: u16, y: u16, w: u16, h: u16, what: Hit) {
+        self.hits.push((x, y, w, h, what));
+    }
+
+    fn hit_at(&self, x: u16, y: u16) -> Option<Hit> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|(hx, hy, hw, hh, _)| x >= *hx && x < hx + hw && y >= *hy && y < hy + hh)
+            .map(|h| h.4)
+    }
+
+    /// A clickable key button: ` key ` highlighted, then the label.
+    /// Clicking it is the same as pressing `code`. Returns the x after it.
+    pub fn button(&mut self, x: u16, y: u16, key: &str, label: &str, code: KeyCode) -> u16 {
+        let start = x;
+        let mut end = self.text(
+            x,
+            y,
+            &format!(" {key} "),
+            Style::bold(GOLD).on(Color::AnsiValue(236)),
+        );
+        end = self.text(end + 1, y, label, Style::fg(PARCHMENT));
+        self.hit(start, y, end - start, 1, Hit::Key(code));
+        end + 2
+    }
+
+    /// A row of buttons that wraps within `width`. Returns rows used.
+    pub fn buttons(&mut self, x: u16, y: u16, width: u16, items: &[(&str, &str, KeyCode)]) -> u16 {
+        let (mut cx, mut cy) = (x, y);
+        for (key, label, code) in items {
+            let need = (key.chars().count() + label.chars().count() + 5) as u16;
+            if cx > x && cx + need > x + width {
+                cx = x;
+                cy += 1;
+            }
+            cx = self.button(cx, cy, key, label, *code);
+        }
+        cy - y + 1
+    }
+
+    /// A row of buttons centred on the screen (wraps if it doesn't fit).
+    pub fn buttons_centered(&mut self, y: u16, items: &[(&str, &str, KeyCode)]) -> u16 {
+        let total: u16 = items
+            .iter()
+            .map(|(k, l, _)| (k.chars().count() + l.chars().count() + 5) as u16)
+            .sum::<u16>()
+            .saturating_sub(2);
+        if total <= self.w {
+            self.buttons((self.w - total) / 2, y, total + 2, items)
+        } else {
+            self.buttons(1, y, self.w.saturating_sub(2), items)
+        }
+    }
+
     /// Fill a rectangle with spaces in `style` (use a style with a background).
     pub fn fill(&mut self, x: u16, y: u16, w: u16, h: u16, style: Style) {
         let blank = " ".repeat(w as usize);
@@ -217,7 +285,13 @@ impl Term {
     pub fn enter() -> io::Result<Term> {
         terminal::enable_raw_mode()?;
         let mut out = io::stdout();
-        execute!(out, EnterAlternateScreen, Hide, EnableBracketedPaste)?;
+        execute!(
+            out,
+            EnterAlternateScreen,
+            Hide,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        )?;
         let key_release = terminal::supports_keyboard_enhancement().unwrap_or(false);
         if key_release {
             let _ = execute!(
@@ -303,6 +377,22 @@ impl Term {
         let _ = execute!(self.out, SetTitle(clean(t)));
     }
 
+    /// Wait for input like [`poll`], turning clicks on buttons into the key
+    /// presses they stand for, and clicks on list rows into [`Input::Row`].
+    pub fn input(&mut self, timeout: Duration) -> io::Result<Option<Input>> {
+        let i = poll(timeout)?;
+        if let Some(Input::Click { x, y }) = &i {
+            match self.prev.as_ref().and_then(|c| c.hit_at(*x, *y)) {
+                Some(Hit::Key(code)) => {
+                    return Ok(Some(Input::Key(KeyEvent::new(code, KeyModifiers::NONE))))
+                }
+                Some(Hit::Row(n)) => return Ok(Some(Input::Row(n))),
+                None => {}
+            }
+        }
+        Ok(i)
+    }
+
     /// Force the next frame to repaint everything.
     pub fn invalidate(&mut self) {
         self.prev = None;
@@ -317,6 +407,7 @@ impl Drop for Term {
         let _ = execute!(
             self.out,
             DisableBracketedPaste,
+            DisableMouseCapture,
             SetTitle(""),
             SetAttribute(Attribute::Reset),
             Show,
@@ -331,6 +422,13 @@ impl Drop for Term {
 pub enum Input {
     Key(KeyEvent),
     Paste(String),
+    /// Left click somewhere that isn't a button.
+    Click {
+        x: u16,
+        y: u16,
+    },
+    /// Click on a list row.
+    Row(u16),
     Resize,
     /// Ctrl-C: always means "get me out of here".
     Quit,
@@ -350,6 +448,12 @@ pub fn poll(timeout: Duration) -> io::Result<Option<Input>> {
             }
         }
         Event::Paste(s) => Some(Input::Paste(s)),
+        Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
+            Some(Input::Click {
+                x: m.column,
+                y: m.row,
+            })
+        }
         Event::Resize(..) => Some(Input::Resize),
         _ => None,
     })
@@ -359,6 +463,8 @@ pub fn poll(timeout: Duration) -> io::Result<Option<Input>> {
 pub fn pressed(i: &Input) -> Option<KeyCode> {
     match i {
         Input::Key(k) if k.kind != KeyEventKind::Release => Some(k.code),
+        // A click on nothing in particular still counts for "press any key".
+        Input::Click { .. } => Some(KeyCode::Null),
         _ => None,
     }
 }
@@ -434,6 +540,19 @@ mod tests {
             Canvas::wrap("abcdefghijkl", 5),
             vec!["abcde", "fghij", "kl"]
         );
+    }
+
+    #[test]
+    fn buttons_are_clickable_and_act_like_keys() {
+        let mut c = Canvas::new(80, 5);
+        let end = c.button(2, 1, "m", "mic", KeyCode::Char('m'));
+        assert!(end > 8);
+        c.hit(0, 3, 80, 1, Hit::Row(4));
+        assert_eq!(c.hit_at(3, 1), Some(Hit::Key(KeyCode::Char('m'))));
+        assert_eq!(c.hit_at(end + 5, 1), None);
+        assert_eq!(c.hit_at(40, 3), Some(Hit::Row(4)));
+        // A click on empty space still counts as "any key".
+        assert_eq!(pressed(&Input::Click { x: 1, y: 1 }), Some(KeyCode::Null));
     }
 
     #[test]
