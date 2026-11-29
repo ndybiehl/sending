@@ -1094,6 +1094,14 @@ impl Connection {
                     // but now and then read, so our user can be told which
                     // friend needs to update.
                     if handshake::is_hs1_v1_len(pkt.len()) {
+                        // Retransmitted because our answer was lost: the
+                        // same answer again, at once.
+                        if courtesy
+                            .iter()
+                            .any(|(c, _)| c.handle_duplicate_v1(pkt, from, &route_for(via)))
+                        {
+                            continue;
+                        }
                         if !busy.busy(now)
                             && last_v1
                                 .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
@@ -1124,7 +1132,7 @@ impl Connection {
                                             from,
                                             r,
                                             transport,
-                                            None,
+                                            Some((pkt.to_vec(), out.clone())),
                                             me.public,
                                             caller,
                                         );
@@ -1310,6 +1318,18 @@ impl Connection {
             }
         }
         false
+    }
+
+    /// Answer a retransmitted version-1 HS1 (an older client whose answer
+    /// was lost) with the same answer.
+    fn handle_duplicate_v1(&self, pkt: &[u8], from: SocketAddr, path: &Route) -> bool {
+        match &self.hs_cache {
+            Some((hs1, hs2)) if hs1.as_slice() == pkt => {
+                let _ = self.socket.send_to(&path.frame(hs2), from);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Decrypt + replay-check a DATA packet. Returns the plaintext.

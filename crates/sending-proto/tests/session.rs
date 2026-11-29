@@ -1349,13 +1349,19 @@ fn an_old_caller_is_told_to_update() {
     me.set_read_timeout(Some(Duration::from_millis(400)))
         .unwrap();
     let mut buf = [0u8; 2048];
-    // Retransmit like an old client until the (version-1) answer comes.
+    // Retransmit like an old client until the (version-1) answer comes. The
+    // first answer is "lost": the retransmission must get it again.
     let deadline = Instant::now() + Duration::from_secs(4);
+    let mut lost = false;
     let transport = loop {
         assert!(Instant::now() < deadline, "no answer for the old client");
         me.send_to(&hs1, baddr).unwrap();
         if let Ok((n, _)) = me.recv_from(&mut buf) {
             if n == 49 && buf[0] == packet::HS2 {
+                if !lost {
+                    lost = true;
+                    continue;
+                }
                 let mut p = [0u8; 64];
                 hs.read_message(&buf[1..n], &mut p).unwrap();
                 break hs.into_stateless_transport_mode().unwrap();
