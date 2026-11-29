@@ -1381,3 +1381,134 @@ impl Hub {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// xorshift64: deterministic "random" bytes for fuzz-style tests.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn bytes(&mut self, max: usize) -> Vec<u8> {
+            let n = (self.next() as usize) % (max + 1);
+            (0..n).map(|_| self.next() as u8).collect()
+        }
+    }
+
+    #[test]
+    fn hostile_inner_messages_never_panic() {
+        let mut r = Rng(0x5eed_1234_abcd_0001);
+        let kinds = [
+            inner::AUDIO,
+            inner::KEEPALIVE,
+            inner::TEXT,
+            inner::BYE,
+            inner::CARD,
+            inner::FILE_OFFER,
+            inner::FILE_ACCEPT,
+            inner::FILE_CANCEL,
+            inner::FILE_CHUNK,
+            inner::FILE_ACK,
+            inner::FILE_DONE,
+            inner::ADDR,
+            inner::GROUP_AUDIO,
+            inner::ROSTER,
+            inner::GROUP_TEXT,
+        ];
+        for i in 0..200_000 {
+            let mut pt = r.bytes(1300);
+            if !pt.is_empty() && i % 2 == 0 {
+                pt[0] = kinds[(r.next() as usize) % kinds.len()];
+            }
+            // Length fields that point past the end are the classic bug.
+            if pt.len() > 3 && i % 3 == 0 {
+                pt[1] = 0xff;
+                pt[2] = 0xff;
+            }
+            let _ = parse_inner(&pt);
+            let _ = parse_addr_list(&pt);
+        }
+    }
+
+    #[test]
+    fn hostile_relay_and_stun_packets_never_panic() {
+        let mut r = Rng(0x0dd_ba11_0000_0042);
+        let mut relay = crate::relay::RelayState::new();
+        let t = Instant::now();
+        let txid = [3u8; 12];
+        for i in 0..200_000u32 {
+            let mut p = r.bytes(1500);
+            if !p.is_empty() {
+                p[0] = [
+                    packet::JOIN,
+                    packet::SEEN,
+                    packet::FWD,
+                    packet::HS1,
+                    packet::DATA,
+                    0x01,
+                ][(r.next() as usize) % 6];
+            }
+            if p.len() >= 20 && p[0] == 0x01 {
+                // Plausible STUN header, to get past the first checks.
+                p[1] = 0x01;
+                p[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes());
+                p[8..20].copy_from_slice(&txid);
+            }
+            let from: SocketAddr = ([10, 0, (i % 7) as u8, 1], 1000 + (i % 13) as u16).into();
+            let _ = relay.handle(from, &p, t + Duration::from_millis(i as u64));
+            let _ = crate::relay::unwrap(&p);
+            let _ = crate::relay::parse_seen_tagged(&p);
+            let _ = crate::relay::decode_addr(&p);
+            let _ = crate::stun::parse_response(&p, &txid);
+            let _ = crate::file::FileMsg::parse(&p);
+        }
+        relay.expire(t + Duration::from_secs(3600));
+        assert_eq!(relay.room_count(), 0);
+    }
+
+    #[test]
+    fn hostile_invites_never_panic() {
+        let mut r = Rng(0xfeed_face_cafe_beef);
+        let alphabet: Vec<char> =
+            "sending:@#,=[]%.-_ abcdefghijklmnopqrstuvwxyz234567'\"\n\u{1b}é✦"
+                .chars()
+                .collect();
+        let real = crate::identity::Invite {
+            id: Identity::generate().public,
+            addr: Some("192.168.1.2:7600,relay=r.example:7601".into()),
+            token: Some([9; JOIN_TOKEN_LEN]),
+        }
+        .encode();
+        for i in 0..50_000 {
+            let s: String = if i % 2 == 0 {
+                let n = (r.next() % 120) as usize;
+                (0..n)
+                    .map(|_| alphabet[(r.next() as usize) % alphabet.len()])
+                    .collect()
+            } else {
+                // Mutate a real invite one character at a time.
+                let mut c: Vec<char> = real.chars().collect();
+                let at = (r.next() as usize) % c.len();
+                c[at] = alphabet[(r.next() as usize) % alphabet.len()];
+                c.into_iter().collect()
+            };
+            if let Ok(inv) = crate::identity::Invite::parse(&s) {
+                // Anything accepted re-encodes to something that parses the same.
+                assert_eq!(
+                    crate::identity::Invite::parse(&inv.encode()),
+                    Ok(inv.clone())
+                );
+                assert!(inv
+                    .addr
+                    .as_deref()
+                    .is_none_or(crate::identity::valid_addr_list));
+            }
+        }
+    }
+}

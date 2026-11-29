@@ -99,9 +99,14 @@ pub fn map_for(sock: &UdpSocket, a: SocketAddr) -> SocketAddr {
 }
 
 pub fn bind(port: u16) -> Result<Arc<UdpSocket>> {
-    Ok(Arc::new(
-        UdpSocket::bind(("::", port)).or_else(|_| UdpSocket::bind(("0.0.0.0", port)))?,
-    ))
+    match UdpSocket::bind(("::", port)).or_else(|_| UdpSocket::bind(("0.0.0.0", port))) {
+        Ok(s) => Ok(Arc::new(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => bail!(
+            "UDP port {port} is already in use: is {APP_NAME} already attuned in another \
+             window? (Or pick another port with --port.)"
+        ),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("opening UDP port {port}"))),
+    }
 }
 
 /// This machine's LAN address, found by asking the OS which interface it

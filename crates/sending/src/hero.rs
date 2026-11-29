@@ -931,6 +931,59 @@ mod tests {
     }
 
     #[test]
+    fn hostile_cards_never_panic_and_names_stay_clean() {
+        let mut x: u64 = 0x1234_5678_9abc_def1;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let pieces = [
+            "card-v1",
+            "|",
+            "elf",
+            "bard",
+            "human",
+            "wizard",
+            "1",
+            "20",
+            "30",
+            "999",
+            "0",
+            "9,9,9,9,9,9",
+            ",",
+            "\u{1b}[2J",
+            "\u{202e}",
+            "名前",
+            "Ayla",
+            "-",
+            "'",
+            "\n",
+            "",
+        ];
+        let mut h = rolled_hero();
+        h.assign(h.suggested_order()).unwrap();
+        let real = h.card(7);
+        for i in 0..50_000 {
+            let s: String = if i % 2 == 0 {
+                (0..(rnd() % 14))
+                    .map(|_| pieces[(rnd() as usize) % pieces.len()])
+                    .collect()
+            } else {
+                let mut c: Vec<char> = real.chars().collect();
+                let at = (rnd() as usize) % c.len();
+                c[at] = ['|', ',', '9', 'x', '\u{0}', 'é'][(rnd() as usize) % 6];
+                c.into_iter().collect()
+            };
+            if let Some(p) = PeerCard::parse(&s) {
+                assert!(!p.name.is_empty() && p.name.chars().all(valid_name_char));
+                assert!((1..=MAX_LEVEL).contains(&p.level) && (1..=20).contains(&p.roll));
+            }
+        }
+    }
+
+    #[test]
     fn seal_has_one_rune_per_group() {
         let sn = "40417 88213 09256 61190 37702 15548 92031 77460 21985 63307 48122 05519";
         assert_eq!(runes(sn).chars().count(), 12);

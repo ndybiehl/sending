@@ -1000,7 +1000,11 @@ pub fn safe_name(raw: &str) -> String {
         .filter(|&c| !c.is_control() && !crate::tui::is_invisible_format(c))
         .map(|c| if c == ':' { '_' } else { c })
         .collect();
-    let trimmed = cleaned.trim().trim_start_matches('.').trim();
+    // Any leading run of dots and spaces (". .bashrc" must not become
+    // ".bashrc").
+    let trimmed = cleaned
+        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end();
     let mut s = trimmed.to_string();
     while s.len() > MAX_NAME {
         s.pop();
@@ -1073,12 +1077,43 @@ mod tests {
         assert_eq!(safe_name("../../etc/passwd"), "passwd");
         assert_eq!(safe_name("C:\\Users\\x\\evil.exe"), "evil.exe");
         assert_eq!(safe_name(".bashrc"), "bashrc");
+        assert_eq!(safe_name(". .bashrc"), "bashrc");
+        assert_eq!(safe_name(" . . .ssh"), "ssh");
         assert_eq!(safe_name("..."), "file");
         assert_eq!(safe_name(""), "file");
         assert_eq!(safe_name("a\u{1b}[31mb.txt"), "a[31mb.txt");
         assert_eq!(safe_name("photo 1.jpg"), "photo 1.jpg");
         assert_eq!(safe_name("invoice\u{202e}fdp.app"), "invoicefdp.app");
         assert!(safe_name(&"x".repeat(1000)).len() <= MAX_NAME);
+    }
+
+    #[test]
+    fn hostile_names_always_become_safe_file_names() {
+        let mut x: u64 = 0xdead_beef_0bad_f00d;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let alphabet: Vec<char> = "./\\:..\u{0}\u{1b}\n\r\t \u{202e}\u{200b}\u{feff}aé名✦-_"
+            .chars()
+            .collect();
+        for _ in 0..50_000 {
+            let n = (rnd() % 300) as usize;
+            let raw: String = (0..n)
+                .map(|_| alphabet[(rnd() as usize) % alphabet.len()])
+                .collect();
+            let s = safe_name(&raw);
+            assert!(!s.is_empty() && s.len() <= MAX_NAME, "{raw:?} -> {s:?}");
+            assert!(!s.starts_with('.'), "{raw:?} -> {s:?}");
+            assert!(!s.contains(['/', '\\', ':']), "{raw:?} -> {s:?}");
+            assert!(
+                s.chars()
+                    .all(|c| !c.is_control() && !crate::tui::is_invisible_format(c)),
+                "{raw:?} -> {s:?}"
+            );
+        }
     }
 
     #[test]

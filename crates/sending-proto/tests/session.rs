@@ -909,3 +909,33 @@ fn forged_relay_answer_is_not_announced() {
         "the friend probed the forger's address"
     );
 }
+
+#[test]
+fn hub_queue_is_bounded_and_ignores_filler() {
+    use sending_proto::session::Hub;
+    let hs = sock();
+    let haddr = hs.local_addr().unwrap();
+    let (hub, joins) = Hub::start(hs).unwrap();
+    let flood = UdpSocket::bind("127.0.0.1:0").unwrap();
+    // Nobody is taking newcomers while a stranger floods the port.
+    for i in 0..1500u32 {
+        let mut p = vec![packet::HS1; 120];
+        p[1..5].copy_from_slice(&i.to_be_bytes());
+        let _ = flood.send_to(&p, haddr);
+        if i % 5 == 0 {
+            let _ = flood.send_to(&[packet::PUNCH; 17], haddr);
+            let _ = flood.send_to(&[0x00, 1, 2, 3], haddr);
+        }
+        if i % 100 == 0 {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    thread::sleep(Duration::from_millis(300));
+    let mut queued = 0;
+    while let Ok((d, _)) = joins.try_recv() {
+        assert_eq!(d[0], packet::HS1, "only handshakes are queued");
+        queued += 1;
+    }
+    assert!(queued > 0 && queued <= 256, "queued {queued}");
+    hub.stop();
+}
