@@ -7,8 +7,9 @@
 
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEventKind,
 };
 use crossterm::style::{
     Attribute, Color, Print, SetAttribute, SetBackgroundColor, SetForegroundColor,
@@ -307,7 +308,10 @@ impl Term {
             EnterAlternateScreen,
             Hide,
             EnableBracketedPaste,
-            EnableMouseCapture
+            EnableMouseCapture,
+            // So a held push-to-talk key can be let go when you switch away
+            // (the release then goes to another window).
+            EnableFocusChange
         )?;
         let key_release = terminal::supports_keyboard_enhancement().unwrap_or(false);
         if key_release {
@@ -423,6 +427,7 @@ impl Drop for Term {
         }
         let _ = execute!(
             self.out,
+            DisableFocusChange,
             DisableBracketedPaste,
             DisableMouseCapture,
             SetTitle(""),
@@ -447,6 +452,8 @@ pub enum Input {
     /// Click on a list row.
     Row(u16),
     Resize,
+    /// The terminal window lost keyboard focus (where it can tell us).
+    FocusLost,
     /// Ctrl-C: always means "get me out of here".
     Quit,
 }
@@ -472,6 +479,7 @@ pub fn poll(timeout: Duration) -> io::Result<Option<Input>> {
             })
         }
         Event::Resize(..) => Some(Input::Resize),
+        Event::FocusLost => Some(Input::FocusLost),
         _ => None,
     })
 }

@@ -1461,6 +1461,14 @@ fn call_screen(
             term.invalidate();
             continue;
         }
+        if input == Input::FocusLost {
+            // Holding the talk key and switching to another window: its
+            // release goes there, so stop talking now rather than stay live.
+            if term.key_release {
+                controls.talk.store(false, Ordering::Relaxed);
+            }
+            continue;
+        }
         if let Some(f) = picking.as_mut() {
             if pressed(&input) == Some(KeyCode::Esc) {
                 picking = None;
