@@ -189,7 +189,19 @@ fn route_label(conn: &Connection) -> String {
     } else if conn.is_relayed() {
         "via your relay (trying for direct)".into()
     } else {
-        format!("direct {}", conn.peer_addr())
+        format!("direct {}", shown_addr(conn.peer_addr()))
+    }
+}
+
+/// An address as people write it: IPv4 without the `::ffff:` that a
+/// dual-stack socket reports.
+fn shown_addr(a: SocketAddr) -> String {
+    match a {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::from((v4, v6.port())).to_string(),
+            None => a.to_string(),
+        },
+        v4 => v4.to_string(),
     }
 }
 
@@ -929,6 +941,7 @@ pub fn attune(
         allow: Arc::new(std::sync::Mutex::new(ids.clone())),
         tokens: tokens.clone(),
         relay: relay_addr,
+        party_dir: from.is_empty().then(|| home.dir.clone()),
     };
     let rooms = host_base.rooms(&tokens);
     let local = sock.local_addr()?;
@@ -1072,7 +1085,10 @@ pub fn attune(
             .filter(|t| home.join_tokens().unwrap_or_default().contains(t))
             .copied()
             .collect();
-        let allow_now = back.allowed();
+        let allow_now = back.allowed_now();
+        for id in &allow_now {
+            back.remember(*id);
+        }
         let rooms_now = back.rooms(&tokens_now);
         res = wait_screen(
             term,
@@ -1164,9 +1180,37 @@ pub struct HostSetup {
     pub tokens: Vec<sending_proto::identity::JoinToken>,
     /// The relay to wait on, if any.
     pub relay: Option<SocketAddr>,
+    /// Listening for the whole party (not `--from` a few): the config
+    /// folder whose party list is checked too, so a friend recruited in the
+    /// middle of a call can join it.
+    pub party_dir: Option<std::path::PathBuf>,
 }
 
 impl HostSetup {
+    /// May `who` come in? Let in before this session, or (when listening
+    /// for the whole party) in the party list right now. Only asked about
+    /// callers whose handshake already authenticated.
+    pub fn may_join(&self, who: &PublicId) -> bool {
+        self.allow.lock().unwrap().contains(who)
+            || self.party_dir.as_ref().is_some_and(|d| {
+                Home { dir: d.clone() }
+                    .contacts()
+                    .is_ok_and(|cs| cs.iter().any(|c| c.invite.id == *who))
+            })
+    }
+
+    /// Everyone who may come in right now (for listeners that take a list).
+    pub fn allowed_now(&self) -> Vec<PublicId> {
+        let mut all = self.allowed();
+        if let Some(d) = &self.party_dir {
+            for c in (Home { dir: d.clone() }).contacts().unwrap_or_default() {
+                if !all.contains(&c.invite.id) {
+                    all.push(c.invite.id);
+                }
+            }
+        }
+        all
+    }
     /// Let `who` back in later (they were just let in once).
     pub fn remember(&self, who: PublicId) {
         let mut a = self.allow.lock().unwrap();
@@ -1211,6 +1255,8 @@ fn call_screen(
     let sock = conn.socket();
     let conn = Arc::new(conn);
     let mut name = name.to_string();
+    // Already in the party (named by you), or someone new who joined with a code?
+    let known_peer = new_contact.is_none();
     let mut save_new = |home: &Home, wanted: &str, log: &mut VecDeque<Missive>| -> Option<String> {
         let invite = new_contact.take()?;
         let n = home.unique_contact_name(wanted).ok()?;
@@ -1283,11 +1329,11 @@ fn call_screen(
                     // handshake that is waiting for its confirming packet.
                     // It returns when the call ends (`ctl.stop`), or after
                     // letting someone in (then the lists are refreshed).
-                    match Connection::accept_queued(
+                    match Connection::accept_queued_by(
                         sock.clone(),
                         &joins,
                         &h.me,
-                        &h.allowed(),
+                        &|k| h.may_join(k),
                         &tokens,
                         h.rooms(&tokens),
                         None,
@@ -1318,6 +1364,13 @@ fn call_screen(
             save_dir,
         )?,
     };
+    // Hosting someone from the party: show them by the name you gave them
+    // (as for everyone who joins later), not by whatever their card says.
+    if call.is_host() && known_peer {
+        if let Some((id, _, _)) = call.safety_numbers().first() {
+            call.set_leg_name(*id, &name);
+        }
+    }
     // Guests who joined with a code: added to the party once their name is known.
     let mut pending_saves: Vec<(u8, PublicId)> = Vec::new();
     call.jitter.lock().unwrap().silence_output = link.deafened;
@@ -1492,8 +1545,18 @@ fn call_screen(
 
         let route = route_label(&call.conn);
         let numbers = call.safety_numbers();
+        let roster_now = call.roster();
         let (sn_who, sn) = match numbers.len() {
             0 => (String::new(), String::new()),
+            // A guest in a group call: their one number is with the host.
+            1 if roster_now.len() > 2 && !call.is_host() => {
+                let host = roster_now
+                    .iter()
+                    .find(|(i, _)| *i == 0)
+                    .map(|(_, n)| n.clone())
+                    .unwrap_or_else(|| "the host".into());
+                (format!("{host}, the host"), numbers[0].2.clone())
+            }
             1 => (String::new(), numbers[0].2.clone()),
             n => {
                 let (_, who, sn) = &numbers[sn_pick % n];
@@ -1902,7 +1965,7 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
             Style::fg(GOLD),
         );
         let levels = v.call.jitter.lock().unwrap().levels();
-        let me_id = if v.call.is_host() { Some(0) } else { None };
+        let me_id = v.call.my_id();
         for (i, (id, n)) in roster.iter().take(7).enumerate() {
             let y = top + 1 + i as u16;
             let you = Some(*id) == me_id || (me_id.is_none() && *n == v.hero.name);
@@ -1996,13 +2059,22 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
             &format!("({})", clean(v.sn_who)),
             Style::fg(GOLD),
         );
-        c.hit(x0, sy, w, 2, Hit::Key(KeyCode::Char('w')));
-        c.text(
-            x0,
-            sy + 2,
-            "Each person has their own number: read six groups with them. w: next person.",
-            Style::fg(DIM),
-        );
+        if v.call.is_host() {
+            c.hit(x0, sy, w, 2, Hit::Key(KeyCode::Char('w')));
+            c.text(
+                x0,
+                sy + 2,
+                "Each person has their own number: read six groups with them. w: next person.",
+                Style::fg(DIM),
+            );
+        } else {
+            c.text(
+                x0,
+                sy + 2,
+                "This is your number with the host: read six groups with them. If any differ, hang up.",
+                Style::fg(DIM),
+            );
+        }
     }
 
     // Meters.
@@ -2027,7 +2099,8 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
     let mut x = c.text(x0, my, &format!("{state:<11}"), sstyle);
     x = c.text(x, my, "you ", Style::fg(DIM));
     x = c.text(x, my, &meter(ctl.mic_level(), 8), Style::fg(EMERALD));
-    x = c.text(x + 2, my, &format!("{} ", v.name), Style::fg(DIM));
+    let them = if roster_len > 2 { "others" } else { v.name };
+    x = c.text(x + 2, my, &format!("{them} "), Style::fg(DIM));
     x = c.text(x, my, &meter(j.level, 8), Style::fg(SKY));
     drop(j);
     let weave = if loss > 5.0 {
@@ -2297,6 +2370,7 @@ mod tests {
             allow: Arc::new(std::sync::Mutex::new(vec![friend])),
             tokens: vec![code],
             relay: Some(relay),
+            party_dir: None,
         };
         let rooms = h.rooms(&h.tokens).unwrap();
         assert_eq!(rooms.relay, relay);

@@ -155,8 +155,9 @@ struct Shared {
     ev_tx: Mutex<Sender<CallEvent>>,
     hub: Option<Arc<Hub>>,
     my_name: Mutex<String>,
-    /// Guest: who the host says is on the line.
+    /// Guest: who the host says is on the line, and which entry is us.
     roster: Mutex<Vec<(u8, String)>>,
+    my_id: Mutex<Option<u8>>,
     roster_dirty: AtomicBool,
     next_id: AtomicU8,
     save_dir: PathBuf,
@@ -331,6 +332,7 @@ impl Call {
             hub: hub.clone(),
             my_name: Mutex::new(my_name),
             roster: Mutex::new(Vec::new()),
+            my_id: Mutex::new(None),
             roster_dirty: AtomicBool::new(false),
             next_id: AtomicU8::new(if host { 1 } else { 0 }),
             save_dir,
@@ -424,6 +426,16 @@ impl Call {
                 (l.id, name, l.safety_number.clone())
             })
             .collect()
+    }
+
+    /// Your own number on the roster: 0 for the host; for a guest, what
+    /// the host said (`None` with hosts too old to say, or before it has).
+    pub fn my_id(&self) -> Option<u8> {
+        if self.shared.host() {
+            Some(0)
+        } else {
+            *self.shared.my_id.lock().unwrap()
+        }
     }
 
     /// Host: how many guests are connected.
@@ -577,7 +589,7 @@ fn tx_loop(
         {
             let roster = shared.host_roster();
             for l in &legs {
-                let _ = l.conn.send_roster(&roster);
+                let _ = l.conn.send_roster(&roster, Some(l.id));
             }
             last_roster = Instant::now();
         }
@@ -751,7 +763,7 @@ fn leg_rx(shared: Arc<Shared>, leg: Arc<Leg>, inbound: Option<Receiver<Event>>) 
                 let from = shared.name_of(speaker);
                 shared.emit(CallEvent::GroupText { from, text });
             }
-            Some(Event::Roster(r)) if !host => {
+            Some(Event::Roster { list: r, you }) if !host => {
                 // Voices of people who left: drop their buffers and decoders.
                 shared
                     .jitter
@@ -759,6 +771,9 @@ fn leg_rx(shared: Arc<Shared>, leg: Arc<Leg>, inbound: Option<Receiver<Event>>) 
                     .unwrap()
                     .retain(|id| id == 0 || r.iter().any(|(i, _)| *i == id));
                 *shared.roster.lock().unwrap() = r;
+                if you.is_some() {
+                    *shared.my_id.lock().unwrap() = you;
+                }
             }
             Some(Event::Card(c)) => {
                 // A guest's card names them only until the host names them

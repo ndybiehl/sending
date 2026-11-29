@@ -243,6 +243,12 @@ signature is the same on every rebuild; `--install` replaces the files in
 `~/.local/bin` without disturbing a copy that is running. `--dry-run` shows
 what it would do.
 
+To try the app without any audio device (no microphone permission, nothing
+played), set `SENDING_FAKE_AUDIO=1`: the "microphone" sends a quiet tone and
+the "speaker" discards what arrives. Handy for two or three copies on one
+machine (`--home`, `listen --port`, `--no-router`) to test calls, group calls
+and reconnects.
+
 ### Reproducible builds
 
 CI builds Linux x86_64 and macOS (Apple Silicon and Intel) on every push and

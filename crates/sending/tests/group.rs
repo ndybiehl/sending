@@ -171,6 +171,17 @@ fn three_people_hear_each_other_through_the_host() {
     assert_eq!(names.len(), 3, "roster: {names:?}");
     assert_eq!(names[0], "Host");
 
+    // Each guest knows which entry on the roster is them.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while (alice_call.my_id().is_none() || carol_call.my_id().is_none())
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(100));
+    }
+    let (a_id, c_id) = (alice_call.my_id().unwrap(), carol_call.my_id().unwrap());
+    assert!(a_id != 0 && c_id != 0 && a_id != c_id, "{a_id} {c_id}");
+    assert_eq!(host.my_id(), Some(0));
+
     // The host can check each guest's safety number on its own, and each
     // matches what that guest sees for the host.
     let at_host: Vec<String> = host

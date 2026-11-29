@@ -206,8 +206,12 @@ pub enum Event {
         seq: u32,
         data: Vec<u8>,
     },
-    /// Group call: who is on the line (host's numbering, host is 0).
-    Roster(Vec<(u8, String)>),
+    /// Group call: who is on the line (host's numbering, host is 0), and
+    /// which of them is you (hosts from before this field leave it `None`).
+    Roster {
+        list: Vec<(u8, String)>,
+        you: Option<u8>,
+    },
     /// Group call: a message someone else wrote, forwarded by the host.
     GroupText {
         speaker: u8,
@@ -529,7 +533,15 @@ impl Connection {
         cancel: &AtomicBool,
     ) -> Result<Connection, SessionError> {
         Self::accept_core(
-            socket, None, me, allow, tokens, relay, punch, timeout, cancel,
+            socket,
+            None,
+            me,
+            &|k| allow.contains(k),
+            tokens,
+            relay,
+            punch,
+            timeout,
+            cancel,
         )
     }
 
@@ -542,6 +554,33 @@ impl Connection {
         inbox: &Handshakes,
         me: &Identity,
         allow: &[PublicId],
+        tokens: &[JoinToken],
+        relay: Option<RelayRooms>,
+        timeout: Option<Duration>,
+        cancel: &AtomicBool,
+    ) -> Result<Connection, SessionError> {
+        Self::accept_queued_by(
+            socket,
+            inbox,
+            me,
+            &|k| allow.contains(k),
+            tokens,
+            relay,
+            timeout,
+            cancel,
+        )
+    }
+
+    /// Like [`Connection::accept_queued`], deciding who may join with
+    /// `allow`, which is asked only about callers whose handshake has already
+    /// authenticated (so it may do a little work, like reading the party
+    /// list, without strangers being able to make it run).
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_queued_by(
+        socket: Arc<UdpSocket>,
+        inbox: &Handshakes,
+        me: &Identity,
+        allow: &dyn Fn(&PublicId) -> bool,
         tokens: &[JoinToken],
         relay: Option<RelayRooms>,
         timeout: Option<Duration>,
@@ -565,7 +604,7 @@ impl Connection {
         socket: Arc<UdpSocket>,
         inbox: Option<&Handshakes>,
         me: &Identity,
-        allow: &[PublicId],
+        allow: &dyn Fn(&PublicId) -> bool,
         tokens: &[JoinToken],
         relay: Option<RelayRooms>,
         punch: &[SocketAddr],
@@ -697,7 +736,7 @@ impl Connection {
                     } else {
                         continue;
                     };
-                    if !allow.contains(&caller) && joined_with.is_none() {
+                    if joined_with.is_none() && !allow(&caller) {
                         continue; // silence for strangers
                     }
                     let ts = u64::from_be_bytes(payload[..8].try_into().unwrap());
@@ -918,18 +957,28 @@ impl Connection {
     }
 
     /// Group host: the list of people on the line, padded to 512 bytes.
-    pub fn send_roster(&self, roster: &[(u8, String)]) -> Result<(), SessionError> {
+    /// Group host: the list of people on the line, padded to 512 bytes.
+    /// `you` (the recipient's own number) follows the entries as
+    /// `[0xFF][id]`; older guests stop reading after the entries.
+    pub fn send_roster(
+        &self,
+        roster: &[(u8, String)],
+        you: Option<u8>,
+    ) -> Result<(), SessionError> {
         let mut p = vec![inner::ROSTER, 0];
         for (id, name) in roster.iter().take(16) {
             let n: String = name.chars().take(24).collect();
             let b = n.as_bytes();
-            if p.len() + 2 + b.len() > 512 {
+            if p.len() + 2 + b.len() > 510 {
                 break;
             }
             p.push(*id);
             p.push(b.len() as u8);
             p.extend_from_slice(b);
             p[1] += 1;
+        }
+        if let Some(you) = you {
+            p.extend_from_slice(&[0xFF, you]);
         }
         p.resize(512, 0);
         self.send_inner(&p)
@@ -1249,7 +1298,11 @@ fn parse_inner(pt: &[u8]) -> Option<Event> {
                 out.push((id, name));
                 at += 2 + n;
             }
-            Some(Event::Roster(out))
+            let you = match pt.get(at..at + 2) {
+                Some(&[0xFF, id]) => Some(id),
+                _ => None,
+            };
+            Some(Event::Roster { list: out, you })
         }
         inner::GROUP_TEXT if pt.len() >= 4 => {
             let n = u16::from_be_bytes([pt[2], pt[3]]) as usize;

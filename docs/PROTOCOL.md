@@ -69,7 +69,7 @@ authenticates. The receiver keeps a 1024-packet sliding replay window.
 | `9` FILE_CHUNK | `id: u32`, `index: u32`, exactly 1024 bytes (last chunk zero-padded) |
 | `10` FILE_ACK | `id: u32`, `base: u32`, `bitmap: [u8; 32]` |
 | `13` GROUP_AUDIO | host → guest: `speaker: u8`, `seq: u32 BE`, one Opus frame (another participant's, forwarded unchanged) |
-| `14` ROSTER | host → guest: `count: u8`, then `[id: u8][len: u8][name]` per participant (host is id 0), zero-padded to 512 bytes |
+| `14` ROSTER | host → guest: `count: u8`, then `[id: u8][len: u8][name]` per participant (host is id 0), then `[0xFF][id]` naming the recipient's own entry (older hosts omit it), zero-padded to 512 bytes |
 | `15` GROUP_TEXT | host → guest: `speaker: u8`, `len: u16 BE`, UTF-8, zero-padded to a multiple of 128 bytes |
 | `11` FILE_DONE | `id: u32`, `ok: u8` (1 if the whole-file hash matched) |
 
