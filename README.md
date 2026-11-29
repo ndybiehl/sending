@@ -232,6 +232,12 @@ cargo build --release --locked
 Run two copies on one machine with separate identities:
 `sending --home /tmp/a ...` and `sending --home /tmp/b ...`.
 
+On your own Mac, `scripts/build-macos-local.sh [--install]` builds and signs
+with one stable local code-signing certificate (never ad hoc), so the
+signature is the same on every rebuild; `--install` replaces the files in
+`~/.local/bin` without disturbing a copy that is running. `--dry-run` shows
+what it would do.
+
 ### Reproducible builds
 
 CI builds Linux x86_64 and macOS (Apple Silicon and Intel) on every push and
