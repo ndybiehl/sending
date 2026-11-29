@@ -120,7 +120,11 @@ say "Building (a few minutes the first time)..."
 cd "$SRC"
 cargo build --release --locked --quiet
 mkdir -p "$BIN"
-cp target/release/sending target/release/sending-relay "$BIN/"
+# Replace (not overwrite) so macOS never runs a binary with a stale signature.
+for f in sending sending-relay; do
+    rm -f "$BIN/$f"
+    cp "target/release/$f" "$BIN/$f"
+done
 
 # ----------------------------------------------------------------- PATH ---
 on_path=yes
