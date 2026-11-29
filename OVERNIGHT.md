@@ -172,3 +172,39 @@ Pass 4:
 - TUI walk-through in a detached tmux session (scratch `--home`, no calls, no invite screen
   since it talks to the router): fixed backdrop stars showing inside the tavern boxes and
   between buttons, and text running over the dice panel's border.
+
+### 00:20–00:30 — Pass 5 (tests, docs) and loose ends
+
+- **Fuzz-style tests** for every parser that sees network input (inner messages, ADDR,
+  relay/STUN packets, file messages, invites, character cards, file names), run under debug
+  overflow checks. None panic. They found one real bug: `safe_name` turned `". .bashrc"`
+  into the hidden `.bashrc` (fixed: any leading run of dots and spaces is stripped).
+- Hub flood test (≤ 256 queued, filler never queued).
+- **Clock-skew diagnosis**: a friend whose clock is > 15 min off got silence forever with no
+  explanation. The listener (after authenticating them) now shows "Alice tried to cast, but
+  their clock is N minutes ahead/behind yours" on the attune screen. Test included.
+- Busy port error says "is Sending already attuned in another window?".
+- `scripts/build-macos-local.sh`: build + sign with the stable "GrokBar Local Dev" identity
+  (CLAUDE.md rule), no ad-hoc fallback, installs by replacing files (no exit 137). **Only run
+  with `--dry-run`** tonight; the real run may need a one-time Keychain approval from you.
+- Manual and README brought up to date (several sections were wrong: "automatic hole
+  punching is not built yet", `~/.cargo/bin` PATH advice, a dead `#courier-blind-relay`
+  link).
+
+Note: the session paused for a usage-limit reset around 00:35 and resumed at 04:41.
+
+### 04:41 — Round two
+
+- **Group calls: the host can now check every guest's safety number** (it only ever saw the
+  first guest's). Shown in a note when someone joins; `w` (or clicking the number) steps
+  through everyone. `w` is now reserved from push-to-talk keys.
+- **Deadlock fixed**: `tick()` took `punch` then `candidates`; `process()` took them in the
+  opposite order on an ADDR message. If they met, the send and receive threads hung and the
+  call went silent without ever timing out. Audited all other lock nestings: no others.
+- **Regression of mine, fixed**: after my earlier "let the whole party back in" change, the
+  reconnect wait used the allow-list and relay rooms from when attuning began, so someone who
+  had just joined with a join code (code spent, not yet on that list, host not in their relay
+  pair room) couldn't get back in after a drop. The host now keeps a shared list that grows
+  with everyone let in during the session, and derives relay rooms from it on every restart
+  (also for the group door). Unit test for `HostSetup`.
+- Jitter estimator resets after a ≥ 5 s gap; guests drop buffers of speakers who left.
