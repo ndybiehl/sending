@@ -119,7 +119,9 @@ macOS will ask once for microphone access for your terminal app.
   Calls that can't connect directly go through it and then **punch through
   to a direct path by themselves** (most home routers; not two symmetric or
   carrier-grade NATs, which simply stay on the relay). The relay only forwards
-  ciphertext; keep it updated along with Sending.
+  ciphertext; keep it updated along with Sending, and once everyone is, run it
+  with `--strict` so nobody can use it to send traffic to a forged address.
+  `sending doctor` checks your side (port, router, relay).
 * **By hand:** forward a UDP port (default 7600) and put your public address in
   the invite (`--addr`), or swap STUN-discovered addresses (`sending invite --stun`,
   which tells that STUN server your IP) and use `sending listen --punch <addr>`.

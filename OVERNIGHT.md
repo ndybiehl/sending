@@ -309,3 +309,12 @@ which older guests ignore.
 - A join attempt that finds no one mentions a used/expired code and `sending doctor`.
 - **Wide characters** (CJK, emoji) in names are drawn in two cells instead of being
   garbled by the next character; centring/truncation by display width.
+
+### 05:15 — More round-two fixes
+
+- `SENDING_RELAY_STRICT=1` for the Pi installer (adds `--strict` to the service).
+- Character-sheet parser fuzzed (damaged sheets refused, no panics).
+- **Esc while casting** used to leave the handshake running for up to 20 s; if the friend
+  answered meanwhile, they got a call with nobody on it (connected, then silent, then a
+  reconnect loop). The caller's handshake is now cancellable and stops within a poll
+  interval; RECONNECTING no longer freezes for 3 s on Esc. Test included.
