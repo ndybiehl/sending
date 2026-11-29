@@ -984,6 +984,45 @@ mod tests {
     }
 
     #[test]
+    fn damaged_sheets_are_refused_never_panic() {
+        let mut h = rolled_hero();
+        h.assign(h.suggested_order()).unwrap();
+        let good = h.to_file_string();
+        assert!(Hero::from_file_string(&good).is_ok());
+        let mut x: u64 = 0x0123_4567_89ab_cdef;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let bytes: Vec<char> = "0123456789=,\n -abcxyz\u{1b}é99999999999999999999"
+            .chars()
+            .collect();
+        for _ in 0..30_000 {
+            let mut c: Vec<char> = good.chars().collect();
+            for _ in 0..(1 + rnd() % 4) {
+                let at = (rnd() as usize) % c.len();
+                match rnd() % 3 {
+                    0 => c[at] = bytes[(rnd() as usize) % bytes.len()],
+                    1 => {
+                        c.remove(at);
+                    }
+                    _ => c.insert(at, bytes[(rnd() as usize) % bytes.len()]),
+                }
+                if c.is_empty() {
+                    break;
+                }
+            }
+            let s: String = c.into_iter().collect();
+            if let Ok(back) = Hero::from_file_string(&s) {
+                // Whatever is accepted has sane scores.
+                assert!(back.scores().iter().all(|v| (1..=30).contains(v)), "{s}");
+            }
+        }
+    }
+
+    #[test]
     fn seal_has_one_rune_per_group() {
         let sn = "40417 88213 09256 61190 37702 15548 92031 77460 21985 63307 48122 05519";
         assert_eq!(runes(sn).chars().count(), 12);
