@@ -101,7 +101,7 @@ if ! have cargo; then
         sh -s -- -y --profile minimal --default-toolchain none --no-modify-path >/dev/null
     . "$HOME/.cargo/env"
 elif ! have rustup; then
-    warn "Using your existing Rust ($(cargo --version)); Sending needs 1.85 or newer."
+    warn "Using your existing Rust ($(cargo --version)); Sending needs 1.88 or newer."
 fi
 
 # --------------------------------------------------------------- source ---
@@ -151,4 +151,4 @@ if [ "$on_path" = no ]; then
 else
     echo "    Now paste the 'sending join ...' line you were sent."
 fi
-echo "    Use headphones. The first call asks for microphone access for your terminal app."
+echo "    The first call asks for microphone access for your terminal app."

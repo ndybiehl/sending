@@ -22,6 +22,8 @@ pub struct Controls {
     pub muted: AtomicBool,
     /// "Sound off": incoming voice is received but not played.
     pub deafened: AtomicBool,
+    /// Remove the speaker's sound from the mic (lets you skip headphones).
+    pub echo_cancel: AtomicBool,
     /// Push-to-talk mode (otherwise voice-activated).
     pub ptt_mode: AtomicBool,
     /// PTT key currently held (or toggled on).
@@ -46,6 +48,7 @@ impl Controls {
         Arc::new(Controls {
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
+            echo_cancel: AtomicBool::new(true),
             ptt_mode: AtomicBool::new(ptt),
             talk: AtomicBool::new(false),
             denoise: AtomicBool::new(denoise),
@@ -115,6 +118,9 @@ impl Call {
         let jitter = Arc::new(Mutex::new(JitterBuffer::new(jitter_frames)));
         let (ev_tx, events) = mpsc::channel();
         let files = Transfers::new(conn.clone(), save_dir, ev_tx.clone());
+        // What the speaker plays, for the echo canceller on the send path.
+        let (render_tx, render_rx) = mpsc::sync_channel::<Vec<f32>>(64);
+        jitter.lock().unwrap().tap = Some(render_tx);
         let mut threads = Vec::new();
 
         // --- file transfer timers (sending chunks, retransmits, acks) ---
@@ -137,6 +143,7 @@ impl Call {
             let mut enc = Encoder::new(bitrate)?;
             threads.push(thread::Builder::new().name("tx".into()).spawn(move || {
                 let mut den = Denoiser::new();
+                let mut aec = crate::echo::EchoCanceller::new().ok();
                 let mut gate = VoiceGate::default();
                 let mut last_send = Instant::now();
                 let mut last_route = Instant::now();
@@ -164,6 +171,17 @@ impl Call {
                         }
                     }
                     frames += 1;
+                    // Echo first (it needs the raw mic), then noise suppression.
+                    while let Ok(r) = render_rx.try_recv() {
+                        if let Some(a) = aec.as_mut() {
+                            a.render(&r);
+                        }
+                    }
+                    if ctl.echo_cancel.load(Ordering::Relaxed) {
+                        if let Some(a) = aec.as_mut() {
+                            a.capture(&mut frame);
+                        }
+                    }
                     let score = if ctl.denoise.load(Ordering::Relaxed) {
                         den.process(&mut frame)
                     } else {

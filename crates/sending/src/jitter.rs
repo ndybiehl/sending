@@ -37,6 +37,8 @@ pub struct JitterBuffer {
     pub level: f32,
     /// "Sound off": keep receiving (and metering `level`) but play silence.
     pub silence_output: bool,
+    /// Copy of every frame handed to the speaker, for the echo canceller.
+    pub tap: Option<std::sync::mpsc::SyncSender<Vec<f32>>>,
 }
 
 impl JitterBuffer {
@@ -51,6 +53,7 @@ impl JitterBuffer {
             stats: JitterStats::default(),
             level: 0.0,
             silence_output: false,
+            tap: None,
         }
     }
 
@@ -74,6 +77,10 @@ impl JitterBuffer {
         let kind = self.pop_inner(out);
         if self.silence_output {
             out.fill(0.0);
+        }
+        if let Some(t) = &self.tap {
+            // Never block the audio thread; a dropped reference frame is harmless.
+            let _ = t.try_send(out.to_vec());
         }
         kind
     }

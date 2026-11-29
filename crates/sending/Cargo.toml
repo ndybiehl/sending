@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
+aec3 = { version = "0.4.0", default-features = false }
 blake2 = "0.10"
 clap = { version = "4.6.10", features = ["derive"] }
 cpal = "0.18.2"

@@ -47,6 +47,8 @@ pub struct CallSettings {
     pub start_muted: bool,
     /// Start with sound off (you don't hear them); press `s` to listen.
     pub start_deafened: bool,
+    /// Cancel speaker echo so the call works without headphones.
+    pub echo_cancel: bool,
     /// While waiting for a call, ask the router (NAT-PMP / UPnP) to forward the port.
     pub open_router_port: bool,
 }
@@ -65,6 +67,7 @@ impl Default for CallSettings {
             save_dir: None,
             start_muted: true,
             start_deafened: true,
+            echo_cancel: true,
             open_router_port: true,
         }
     }
@@ -1049,6 +1052,9 @@ fn call_screen(
     // looks the same either way.
     controls.muted.store(link.muted, Ordering::Relaxed);
     controls.deafened.store(link.deafened, Ordering::Relaxed);
+    controls
+        .echo_cancel
+        .store(settings.echo_cancel, Ordering::Relaxed);
     // Always send a card packet (empty when sharing is off), so the traffic
     // looks the same whether or not you share your character.
     *controls.card.lock().unwrap() = Some(if settings.share_card {
@@ -1273,6 +1279,7 @@ fn call_screen(
             (KeyCode::Char('v'), _) => Controls::toggle(&controls.ptt_mode),
             (KeyCode::Char('n'), _) => Controls::toggle(&controls.denoise),
             (KeyCode::Char('s'), _) => Controls::toggle(&controls.deafened),
+            (KeyCode::Char('e'), _) => Controls::toggle(&controls.echo_cancel),
             (KeyCode::Char('t'), _) => typing = Some(Field::new(sending_proto::packet::MAX_TEXT)),
             (KeyCode::Char('f'), _) => picking = Some(Field::new(4096)),
             (KeyCode::Char('y'), _) => {
@@ -1596,11 +1603,21 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
         x0,
         my + 1,
         &format!(
-            "{mode} · noise ward {}",
+            "{mode} · noise ward {} · echo ward {} (speakers {})",
             if ctl.denoise.load(Ordering::Relaxed) {
                 "up"
             } else {
                 "down"
+            },
+            if ctl.echo_cancel.load(Ordering::Relaxed) {
+                "up"
+            } else {
+                "down"
+            },
+            if ctl.echo_cancel.load(Ordering::Relaxed) {
+                "OK"
+            } else {
+                "will echo: use headphones"
             }
         ),
         Style::fg(DIM),
@@ -1728,7 +1745,7 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
             x0,
             fy,
             &format!(
-                "m mic · s sound · v voice/concentration · {talk} · n noise ward · t missive · f file · q end"
+                "m mic · s sound · v voice/push-to-talk · {talk} · n noise · e echo · t missive · f file · q end"
             ),
             Style::fg(DIM),
         );

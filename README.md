@@ -211,7 +211,7 @@ Code layout:
 
 ## Build
 
-Rust 1.85+ (pinned in `rust-toolchain.toml`) and CMake (Opus is compiled from
+Rust 1.88+ (pinned in `rust-toolchain.toml`) and CMake (Opus is compiled from
 vendored source).
 
 ```sh
@@ -258,13 +258,15 @@ libopus. Fully hermetic builds (e.g. Nix) are on the roadmap.
       full-screen terminal UI.
 - [x] **Files:** send and receive files and photos during a call, end-to-end
       encrypted, acknowledged and retransmitted, hash-checked before saving.
+- [x] **Audio:** echo cancellation (WebRTC AEC3, pure-Rust port) so speakers
+      work without headphones; band-limited (windowed-sinc) resampling.
 - [ ] **M2:** mouse support and richer graphics in the terminal, global
-      push-to-talk hotkey, echo cancellation (WebRTC AEC3) so speakers work
-      without headphones, better resampling.
+      push-to-talk hotkey.
 - [ ] **M3:** passphrase-encrypted identity file, automatic hole punching via
       the relay as a rendezvous, signed release binaries, Nix build.
 
-Use headphones for now: there is no echo cancellation yet.
+Speakers work: echo cancellation is on by default (`e` toggles it during a
+call). Headphones still sound best.
 
 ## License
 

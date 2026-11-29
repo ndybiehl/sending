@@ -125,6 +125,9 @@ struct CallOpts {
     /// Start with your microphone live instead of silenced.
     #[arg(long)]
     unmuted: bool,
+    /// Turn off echo cancellation (only if you always use headphones).
+    #[arg(long)]
+    no_echo_cancel: bool,
     /// Start with sound on (hear them right away) instead of off.
     #[arg(long)]
     sound_on: bool,
@@ -147,6 +150,7 @@ impl CallOpts {
             save_dir: self.save_dir.clone(),
             start_muted: !self.unmuted,
             start_deafened: !self.sound_on,
+            echo_cancel: !self.no_echo_cancel,
             open_router_port: !self.no_router,
         }
     }

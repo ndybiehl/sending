@@ -7,6 +7,7 @@ pub mod codec;
 pub mod config;
 pub mod creation;
 pub mod dsp;
+pub mod echo;
 pub mod hero;
 pub mod jitter;
 pub mod portmap;

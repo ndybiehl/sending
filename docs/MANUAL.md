@@ -76,7 +76,7 @@ build takes a few minutes. Read the script first if you like: it is
 ### Building by hand
 
 This version does not yet publish prebuilt binaries. Build from source. You
-need Rust 1.85 or newer (the repo pins **1.85.1** in `rust-toolchain.toml`)
+need Rust 1.88 or newer (the repo pins **1.88.0** in `rust-toolchain.toml`)
 and CMake, because Opus is compiled from vendored source.
 
 If you use [rustup](https://rustup.rs), checking out the repo will select
@@ -331,6 +331,7 @@ Keys:
 | --- | --- |
 | `m` | Mic on or off. Every call starts with the mic off |
 | `s` | Sound on or off. Every call starts with sound off |
+| `e` | Echo cancellation on or off (on by default, so speakers work) |
 | `v` | Switch between open voice (voice activation) and concentration (push-to-talk) |
 | `space` | Speak. Held while space is down if your terminal reports key releases; otherwise tap to toggle |
 | `n` | Raise or lower the noise ward (noise suppression) |
@@ -365,7 +366,7 @@ never overwrites an existing file (you get `photo (1).jpg` instead). If the
 call ends or the transfer fails, the partial file is deleted. Sending keeps
 no record of what was sent.
 
-Use headphones until echo cancellation ships. On macOS, the terminal app
+Speakers are fine: echo cancellation is on (press `e` to toggle it). On macOS, the terminal app
 you run Sending from will ask once for microphone access.
 
 ### Call options
@@ -384,6 +385,7 @@ These work on both `cast` and `attune` from the command line:
 | `--no-card` | Don't show your character card to the other person |
 | `--unmuted` | Start the call with your microphone live instead of off |
 | `--sound-on` | Start the call with sound on instead of off |
+| `--no-echo-cancel` | Turn off echo cancellation (only if you always use headphones) |
 | `--no-router` | Don't ask your router to open the port while attuning |
 | `--save-dir <dir>` | Folder for files you accept (default: your Downloads folder) |
 
@@ -491,10 +493,14 @@ sending cast alice --relay relay.example.com:7601
 
 If you omit the port, Sending assumes **7601** for a relay.
 
-## Headphones
+## Speakers or headphones
 
-There is no echo cancellation in this version (it is planned). Use
-headphones so your microphone does not pick up the speakers.
+Either works. Sending cancels echo (WebRTC's AEC3 echo canceller): it knows
+what your speakers are playing and removes it from your microphone before
+anything is sent, so your friend doesn't hear themselves. It takes a second
+or two to adapt at the start of a call. Headphones still give the cleanest
+sound, and if you always use them you can pass `--no-echo-cancel`. During a
+call, `e` turns it on or off.
 
 ## Microphone permission on macOS
 
@@ -596,8 +602,9 @@ card was lost on a bad network. The call itself is unaffected.
 Grant microphone access to the terminal app, then retry. Check
 `sending devices` and pass `--input` if the wrong device was chosen.
 
-**You hear yourself, or the call howls.**
-Use headphones. There is no echo cancellation yet.
+**Your friend hears themselves, or the call howls.**
+Check that echo cancellation is on (the call screen shows "echo ward up";
+press `e`). Turn your speakers down a little, or use headphones.
 
 **Safety numbers do not match.**
 Hang up. The sigil may have been swapped. Trade new sigils over a channel
@@ -780,16 +787,15 @@ the threat model in the [README](../README.md).
 
 - There is no iPhone or iOS app. Sending runs on macOS and Linux only.
 - The app runs full-screen in a terminal; there is no separate window.
-- There is no echo cancellation. Use headphones.
 - The identity file is not passphrase-protected.
 - Prebuilt, signed release binaries are not published yet.
 - Automatic hole punching via the relay is not built yet; you set
   `--punch` or `--relay` yourself.
 - Windows is not supported.
 
-Planned next: mouse support and richer graphics in the terminal, echo
-cancellation, a global push-to-talk key, and later a passphrase on the
-identity file, automatic hole punching, and signed release binaries.
+Planned next: mouse support and richer graphics in the terminal, a global
+push-to-talk key, a passphrase on the identity file, automatic hole
+punching, and signed release binaries.
 
 ## License
 
