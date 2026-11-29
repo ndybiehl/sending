@@ -15,7 +15,7 @@ use crate::packet::{self, inner, MAX_PACKET, NONCE_LEN, TAG_LEN};
 use crate::replay::ReplayWindow;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -65,8 +65,13 @@ impl Route {
 /// Things that arrive on an established connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    Audio { seq: u32, data: Vec<u8> },
+    Audio {
+        seq: u32,
+        data: Vec<u8>,
+    },
     Text(String),
+    /// The peer's character card (opaque to this crate; the app parses it).
+    Card(String),
     Keepalive,
     Bye,
 }
@@ -185,6 +190,22 @@ impl Connection {
         punch: &[SocketAddr],
         timeout: Option<Duration>,
     ) -> Result<Connection, SessionError> {
+        let never = AtomicBool::new(false);
+        Self::accept_cancellable(socket, me, allow, route, punch, timeout, &never)
+    }
+
+    /// Like [`Connection::accept`], but gives up with `Timeout` soon after
+    /// `cancel` becomes true (within one socket poll interval), so a UI can
+    /// stop waiting without abandoning a thread that holds the port.
+    pub fn accept_cancellable(
+        socket: Arc<UdpSocket>,
+        me: &Identity,
+        allow: &[PublicId],
+        route: Option<Route>,
+        punch: &[SocketAddr],
+        timeout: Option<Duration>,
+        cancel: &AtomicBool,
+    ) -> Result<Connection, SessionError> {
         let params: snow::params::NoiseParams = crate::NOISE_PARAMS.parse().expect("params");
         let prologue = crate::prologue();
         socket.set_read_timeout(Some(POLL))?;
@@ -196,7 +217,7 @@ impl Connection {
         let mut pending: Option<(Connection, Instant)> = None;
         loop {
             let now = Instant::now();
-            if deadline.is_some_and(|d| now >= d) {
+            if deadline.is_some_and(|d| now >= d) || cancel.load(Ordering::Relaxed) {
                 return Err(SessionError::Timeout);
             }
             if now >= next_tick {
@@ -404,6 +425,20 @@ impl Connection {
         self.send_inner(&p)
     }
 
+    /// Send the character card. Always padded to one 256-byte bucket, so
+    /// every card looks the same size on the wire.
+    pub fn send_card(&self, card: &str) -> Result<(), SessionError> {
+        let b = card.as_bytes();
+        if b.len() > packet::MAX_CARD {
+            return Err(SessionError::TooLarge);
+        }
+        let mut p = vec![0u8; 256];
+        p[0] = inner::CARD;
+        p[1..3].copy_from_slice(&(b.len() as u16).to_be_bytes());
+        p[3..3 + b.len()].copy_from_slice(b);
+        self.send_inner(&p)
+    }
+
     pub fn send_keepalive(&self) -> Result<(), SessionError> {
         self.send_inner(&[inner::KEEPALIVE])
     }
@@ -492,6 +527,11 @@ fn parse_inner(pt: &[u8]) -> Option<Event> {
             let n = u16::from_be_bytes([pt[1], pt[2]]) as usize;
             let s = pt.get(3..3 + n)?;
             Some(Event::Text(String::from_utf8_lossy(s).into_owned()))
+        }
+        inner::CARD if pt.len() >= 3 => {
+            let n = u16::from_be_bytes([pt[1], pt[2]]) as usize;
+            let s = pt.get(3..3 + n)?;
+            Some(Event::Card(String::from_utf8_lossy(s).into_owned()))
         }
         inner::BYE => Some(Event::Bye),
         _ => None,

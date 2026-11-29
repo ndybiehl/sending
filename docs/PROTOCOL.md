@@ -37,9 +37,30 @@ authenticates. The receiver keeps a 1024-packet sliding replay window.
 | `2` KEEPALIVE | — |
 | `3` TEXT | `len: u16 BE`, UTF-8, zero padding to a multiple of 128 bytes |
 | `4` BYE | — (sent 3× on hang-up) |
+| `5` CARD | `len: u16 BE`, UTF-8 character card, zero padding to exactly 256 bytes |
 
 Audio flows continuously for the whole call (silence frames when muted or not
 talking), so packet timing and size don't reveal speech.
+
+Receivers ignore inner kinds they don't know, so new kinds (like CARD) don't
+need a protocol version bump: older builds drop them silently.
+
+### Character card
+
+Each side sends a CARD 4 times (about 0 s, 0.5 s, 2 s and 5 s into the call;
+repeats only because UDP is lossy). It is always padded to 256 bytes and always
+sent, with an empty body when the user passes `--no-card`, so traffic does not
+reveal whether a card is shared. The body (max 253 bytes) is:
+
+```
+card-v1|<name>|<ancestry>|<class>|<level>|<STR>,<DEX>,<CON>,<INT>,<WIS>,<CHA>|<hp>|<d20>
+```
+
+The receiver treats it as untrusted: the format must match exactly, ancestry
+and class must be known keys, numbers must be in range (level 1-20, scores
+1-30, hp ≤ 999, d20 1-20), and the name is reduced to letters, digits, space
+and `' - .`. Anything else is ignored. The card is cosmetic and never affects
+the call.
 
 ## Roaming
 

@@ -1366,6 +1366,7 @@ dependencies = [
  "cpal",
  "crossterm",
  "dirs",
+ "getrandom",
  "nnnoiseless",
  "opus",
  "sending-proto",

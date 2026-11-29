@@ -5,7 +5,11 @@ pub mod audio;
 pub mod call;
 pub mod codec;
 pub mod config;
+pub mod creation;
 pub mod dsp;
+pub mod hero;
 pub mod jitter;
+pub mod table;
+pub mod tui;
 
 pub use sending_proto::APP_NAME;

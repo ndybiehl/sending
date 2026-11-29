@@ -1,5 +1,5 @@
-//! On-disk state: your identity key and your contacts. Nothing else is
-//! stored (no call history, no logs).
+//! On-disk state: your identity key, your contacts, and your character
+//! sheet. Nothing else is stored (no call history, no logs).
 
 use anyhow::{bail, Context, Result};
 use sending_proto::identity::{Identity, Invite};
@@ -17,7 +17,8 @@ pub struct Contact {
     pub invite: Invite,
 }
 
-fn write_private(path: &Path, contents: &str) -> Result<()> {
+/// Write a file only you can read (mode 600 on Unix).
+pub fn write_private(path: &Path, contents: &str) -> Result<()> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -51,6 +52,11 @@ impl Home {
 
     fn identity_path(&self) -> PathBuf {
         self.dir.join("identity.key")
+    }
+
+    /// Your character sheet (name, ancestry, class, rolls, XP).
+    pub fn sheet_path(&self) -> PathBuf {
+        self.dir.join("character.txt")
     }
 
     fn contacts_path(&self) -> PathBuf {

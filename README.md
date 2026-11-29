@@ -1,33 +1,47 @@
 # Sending
 
-Private voice calls between friends. Peer-to-peer, end-to-end encrypted, no
-accounts, no servers you have to trust, no telemetry. Mac and Linux.
+Private voice calls between friends, played like a tabletop fantasy game.
+Peer-to-peer, end-to-end encrypted, no accounts, no servers you have to trust,
+no telemetry. Mac and Linux.
 
 *Named for the old spell that carries your words to one friend far away, and
 to no one else.*
 
-```
-$ sending call alice
-Calling alice...
-Connected to alice (192.168.1.20:7600, direct).
-Safety number: 40417 88213 09256 61190 37702 15548 92031 77460 21985 63307 48122 05519
-Read the first few digits to each other. If they differ, hang up.
+Before your first call you create a character: a name, an ancestry, a class,
+and six ability scores rolled 4d6-drop-the-lowest, **once, for keeps**. Your
+friends are your party. You *cast Sending* to call one and *attune* to wait for
+a call. Every call opens with a d20 roll, shows both character cards, and earns
+XP toward new levels, titles, and name colours.
 
-● TALKING VOX you ▮▮▮▮▮    alice ▮▮       loss 0.0%  ns on
 ```
+✦ SENDING ✦  linked with alice · direct 192.168.1.20:7600 · 03:12
+
+╔═══════════════ YOU ═══════════════╗ ╔══════════════ alice ══════════════╗
+║    /\       Brom Ironvoice        ║ ║   ___      Thalia                 ║
+║   /✦ \      Dwarf Wizard 4        ║ ║  (^‿^)     Elf Bard 6             ║
+║  (•_•)|     Apprentice            ║ ║  /|♪|\     Troubadour             ║
+╚═══════════════════════════════════╝ ╚═══════════════════════════════════╝
+Your d20: 20  NATURAL 20! Your Sending arrives with a peal of distant bells.
+Runic seal ᚢᛈᛏᛉᛞᛚᛊᛇᚢᛗᚦᛟ
+Safety no. 40417 88213 09256 61190 37702 15548 92031 77460 21985 63307 48122 05519
+● SPEAKING you ▮▮▮▮▮···  alice ▮▮······  weave loss 0.0%
+```
+
+The game never touches the call: dice don't block or change anything, and the
+encryption is the same as ever. See the [security precautions](docs/MANUAL.md#security-precautions).
 
 Status: **milestone 1** — working two-person encrypted calls on a LAN (or any
-reachable address), from the terminal. See [Roadmap](#roadmap).
+reachable address), in a full-screen terminal app. See [Roadmap](#roadmap).
 
 ## User manual
 
-A plain-language [user manual](docs/MANUAL.md) covers install, first-time
-setup, calls, the safety number, networking, the optional relay,
-troubleshooting, and the privacy model.
+A plain-language [user manual](docs/MANUAL.md) covers install, character
+creation, the tavern, calls, levels, the safety number, networking, the
+optional relay, troubleshooting, and every security precaution.
 
 A PDF built from that file is published with the repository:
 
-<https://github.com/ndybiehl/sending/releases/download/manual-v1/Sending-User-Manual.pdf>
+<https://github.com/ndybiehl/sending/releases/latest/download/Sending-User-Manual.pdf>
 
 ---
 
@@ -43,28 +57,34 @@ Goals, in order: **privacy**, **clear audio**, **small enough to read**.
 ## Quick start
 
 ```sh
-# both of you, once
-sending id                      # creates your identity, shows your ID
-sending invite --addr 192.168.1.20:7600   # an invite with where to reach you
+sending        # enter the tavern; the first time, create your character
+```
 
-# swap invites out of band (in person, Signal, ...) and save each other
-sending add alice 'sending:abcd...@192.168.1.20:7600'
+In the tavern: `s` shows your **sigil** (invite) to give a friend out of band
+(in person, Signal, ...), `r` recruits a friend from theirs, `a` attunes (waits
+for a call from your party), and Enter casts Sending to the chosen friend.
 
-# one of you listens, the other calls
-sending listen                  # accepts calls from saved contacts only
-sending call alice
+The same from the command line (old names still work):
+
+```sh
+sending sigil --addr 192.168.1.20:7600          # aka: invite
+sending recruit alice 'sending:abcd...@192.168.1.20:7600'   # aka: add
+sending attune                                  # aka: listen
+sending cast alice                              # aka: call
+sending hero                                    # your character sheet
 ```
 
 On the call, compare the **safety number** out loud (both sides see the same
-60 digits). If it matches, you are talking to the key you saved, and nobody is
-in the middle.
+60 digits; the runic seal is drawn from them). If it matches, you are talking
+to the key you saved, and nobody is in the middle.
 
-Keys during a call: `m` mute · `v` switch voice activation / push-to-talk ·
-`space` talk (held where the terminal reports key releases, otherwise tap on/off)
-· `n` noise suppression · `t` send a text line · `q` hang up.
+Keys during a call: `m` silence (mute) · `v` voice activation / push-to-talk ·
+`space` speak (held where the terminal reports key releases, otherwise tap on/off)
+· `n` noise ward · `t` write a missive · `q` end the spell.
 
 Options: `--ptt`, `--input <device>`, `--output <device>` (see `sending devices`),
-`--no-denoise`, `--bitrate`, `--jitter`, `--relay host:port`, `--home <dir>`.
+`--no-denoise`, `--bitrate`, `--jitter`, `--relay host:port`, `--no-card`,
+`--home <dir>`.
 
 macOS will ask once for microphone access for your terminal app.
 
@@ -93,6 +113,8 @@ macOS will ask once for microphone access for your terminal app.
 | Tampering, replay, injection | Authenticated encryption per packet, a 64-bit explicit nonce, and a sliding replay window. Replayed handshakes are never confirmed (a timestamp plus a required authenticated packet). |
 | Inferring *what* you say from packet sizes | Opus runs at **constant bitrate**, so all voice packets are the same size. (Variable-bitrate encrypted VoIP has been shown to leak phrases.) |
 | Inferring *when* you talk | Silent frames keep flowing while you're muted or not talking, so traffic looks the same either way. |
+| A friend's screen text attacking your terminal | Character cards are strictly validated and every received string is stripped of control and escape characters before it is drawn. |
+| Learning whether you share your character card | A fixed-size (256-byte) card packet is sent at the same moments in every call, empty with `--no-card`. |
 | Hidden code, telemetry, accounts | None. No accounts, no phone-home, no analytics, no auto-update. The only network traffic is to your peer (and to a STUN server or relay only if you ask). The source is all here. |
 
 **Not protected**
@@ -151,7 +173,7 @@ Code layout:
 | Crate | What | Depends on audio? |
 | --- | --- | --- |
 | `crates/sending-proto` | identities, invites, Noise handshake, encrypted transport, replay window, STUN, relay logic | no |
-| `crates/sending` | the app: audio devices, Opus, RNNoise, jitter buffer, call engine, CLI | yes |
+| `crates/sending` | the app: audio devices, Opus, RNNoise, jitter buffer, call engine, the character/dice rules (`hero.rs`), the full-screen terminal UI (`tui.rs`, `creation.rs`, `table.rs`), CLI | yes |
 | `crates/sending-relay` | optional blind relay (≈60 lines around `sending-proto::relay`) | no |
 
 ## How to verify
@@ -213,6 +235,9 @@ libopus. Fully hermetic builds (e.g. Nix) are on the roadmap.
 - [x] **M1:** identities, invites, safety numbers, Noise IK over UDP, Opus CBR +
       FEC, jitter buffer, RNNoise, voice activation / push-to-talk, mute, device
       choice, text lines, STUN discovery, hole punching, blind relay, tests, CI.
+- [x] **The game:** character creation (ancestry, class, 4d6-drop-lowest rolled
+      once), the tavern, encrypted character cards, opening d20, XP and levels,
+      full-screen terminal UI.
 - [ ] **M2:** a small native window (one screen: contact, call, mute, PTT key),
       global push-to-talk hotkey, echo cancellation (WebRTC AEC3) so speakers
       work without headphones, better resampling.

@@ -28,7 +28,14 @@ pub struct Controls {
     pub transmitting: AtomicBool,
     /// Status out: mic peak level (f32 bits).
     pub mic_level: AtomicU32,
+    /// Your character card, sent a few times at the start of the call (set it
+    /// before `Call::start`). `None` shares nothing.
+    pub card: Mutex<Option<String>>,
 }
+
+/// Mic frames (20 ms each) at which the card is (re)sent: 0 s, 0.5 s, 2 s, 5 s.
+/// Repeats only because UDP is lossy; the receiver keeps the first good one.
+const CARD_FRAMES: [u64; 4] = [0, 25, 100, 250];
 
 impl Controls {
     pub fn new(ptt: bool, denoise: bool) -> Arc<Self> {
@@ -40,6 +47,7 @@ impl Controls {
             stop: AtomicBool::new(false),
             transmitting: AtomicBool::new(false),
             mic_level: AtomicU32::new(0),
+            card: Mutex::new(None),
         })
     }
     pub fn mic_level(&self) -> f32 {
@@ -53,6 +61,8 @@ impl Controls {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallEvent {
     Text(String),
+    /// The peer's character card (raw; parse with `hero::PeerCard`).
+    Card(String),
     PeerHungUp,
     TimedOut,
     Error(String),
@@ -91,6 +101,7 @@ impl Call {
                 let mut gate = VoiceGate::default();
                 let mut last_send = Instant::now();
                 let mut last_route = Instant::now();
+                let mut frames: u64 = 0;
                 while !ctl.stop.load(Ordering::Relaxed) {
                     if conn.is_relayed() && last_route.elapsed() > Duration::from_secs(5) {
                         let _ = conn.refresh_route();
@@ -108,6 +119,12 @@ impl Call {
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
+                    if CARD_FRAMES.contains(&frames) {
+                        if let Some(card) = ctl.card.lock().unwrap().as_deref() {
+                            let _ = conn.send_card(card);
+                        }
+                    }
+                    frames += 1;
                     let score = if ctl.denoise.load(Ordering::Relaxed) {
                         den.process(&mut frame)
                     } else {
@@ -158,6 +175,9 @@ impl Call {
                         }
                         Ok(Some(Event::Text(t))) => {
                             let _ = ev_tx.send(CallEvent::Text(t));
+                        }
+                        Ok(Some(Event::Card(c))) => {
+                            let _ = ev_tx.send(CallEvent::Card(c));
                         }
                         Ok(Some(Event::Bye)) => {
                             let _ = ev_tx.send(CallEvent::PeerHungUp);

@@ -30,7 +30,13 @@ pub mod inner {
     pub const TEXT: u8 = 3;
     /// `[BYE]` — polite hang-up.
     pub const BYE: u8 = 4;
+    /// `[CARD][len: u16 BE][utf8][zero padding to a 256-byte bucket]` — the
+    /// sender's character card, sent a few times right after connecting.
+    /// Older builds ignore unknown kinds, so this needs no version bump.
+    pub const CARD: u8 = 5;
 }
 
 /// Max text message length in bytes (keeps one message in one datagram).
 pub const MAX_TEXT: usize = 1000;
+/// Max character card length in bytes.
+pub const MAX_CARD: usize = 253;

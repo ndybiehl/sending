@@ -1,37 +1,67 @@
 # Sending User Manual
 
-For Sending 0.1.0 (milestone 1). This manual describes the current
-command-line app for macOS and Linux. If a flag or command here disagrees
-with the binary on your machine, trust `sending --help` and
-`sending <command> --help`.
+For Sending 0.1.0. This manual describes the terminal app for macOS and
+Linux. If a flag or command here disagrees with the binary on your machine,
+trust `sending --help` and `sending <command> --help`.
 
 A PDF of this manual is published from the public GitHub repository:
 
-<https://github.com/ndybiehl/sending/releases/download/manual-v1/Sending-User-Manual.pdf>
+<https://github.com/ndybiehl/sending/releases/latest/download/Sending-User-Manual.pdf>
 
 The Markdown source lives at [docs/MANUAL.md](MANUAL.md) in the same repo.
 
 ## What Sending is
 
 Sending is a small, open-source app for private voice calls between two
-people. Calls go peer-to-peer when they can, and are end-to-end encrypted
-with the Noise protocol. There are no accounts, no phone-home servers, and
-no telemetry.
+people, dressed up as a tabletop fantasy game. Calls go peer-to-peer when
+they can, and are end-to-end encrypted with the Noise protocol. There are no
+accounts, no phone-home servers, and no telemetry.
 
-It is meant as a simple alternative to Mumble for two friends who want to
-talk without trusting a voice server. The first milestone runs in a
-terminal. A small app window, echo cancellation, and other features are
-planned; they are not in this version.
+It is named for the old spell that carries your words to one friend far
+away, and to no one else. So the app plays the part:
+
+- Before your first call you **create a character**: a name, an ancestry,
+  a class, and six ability scores rolled with real dice rules (4d6, drop
+  the lowest, rolled once).
+- Your friends are your **party**. You **cast Sending** to call one, or
+  **attune** to wait for a call.
+- Each call opens with a **d20 roll**, shows both characters' cards, and
+  earns **XP**. Levels unlock new titles and name colours.
+
+The game is decoration on top of a serious privacy tool. Dice and levels
+never block, delay, or change a call, and nothing in the game weakens the
+encryption. See [Security precautions](#security-precautions).
 
 Sending is licensed under GPL-3.0-or-later. The source is at
 <https://github.com/ndybiehl/sending>.
 
+## Words used in this manual
+
+| In the game | What it is |
+| --- | --- |
+| Tavern | The home screen (run `sending` with no command) |
+| Party | Your saved contacts |
+| Sigil | Your invite: your public ID, plus where to reach you |
+| Recruit | Save a friend's sigil as a contact |
+| Cast Sending | Call someone |
+| Attune | Wait for a call (listen) |
+| Runic seal / safety number | The 60-digit check you read aloud; the runes are decoration made from the same digits |
+| Silence | Mute |
+| Concentration | Push-to-talk |
+| Noise ward | Noise suppression |
+| Missive | A text message during a call |
+| Courier | The optional blind relay |
+| The Weave falters | Packet loss |
+
+The old command names still work (`call`, `listen`, `invite`, `add`,
+`contacts`), and so do the game names (`cast`, `attune`, `sigil`,
+`recruit`, `party`).
+
 ## Install
 
-This version does not yet publish prebuilt binaries as GitHub Releases.
-Build from source. You need Rust 1.85 or newer (the repo pins **1.85.1** in
-`rust-toolchain.toml`) and CMake, because Opus is compiled from vendored
-source.
+This version does not yet publish prebuilt binaries. Build from source. You
+need Rust 1.85 or newer (the repo pins **1.85.1** in `rust-toolchain.toml`)
+and CMake, because Opus is compiled from vendored source.
 
 If you use [rustup](https://rustup.rs), checking out the repo will select
 the pinned toolchain automatically.
@@ -43,7 +73,7 @@ brew install cmake
 # plus Rust from rustup.rs, or: brew install rust
 git clone https://github.com/ndybiehl/sending.git
 cd sending
-cargo build --release --locked
+cargo install --locked --path crates/sending
 ```
 
 ### Linux
@@ -65,314 +95,400 @@ Then, as on macOS:
 ```sh
 git clone https://github.com/ndybiehl/sending.git
 cd sending
-cargo build --release --locked
+cargo install --locked --path crates/sending
 ```
 
 ### After the build
 
-The binaries are:
+`cargo install` puts `sending` in `~/.cargo/bin`. If typing `sending`
+says "command not found", add that folder to your `PATH` (rustup does this
+for you; with Homebrew's Rust, add `export PATH="$HOME/.cargo/bin:$PATH"`
+to `~/.zprofile`).
 
-- `./target/release/sending` — the voice app
-- `./target/release/sending-relay` — an optional blind relay (only needed
-  if a direct call cannot get through)
-
-Copy them to a directory on your `PATH` if you like, then check that they
-run:
+The optional relay is built separately:
 
 ```sh
-sending --help
+cargo install --locked --path crates/sending-relay
+```
+
+Check that it runs:
+
+```sh
 sending --version
 ```
 
-To try two identities on one machine without mixing their keys, give each
-copy its own config directory, for example
-`sending --home /tmp/a ...` and `sending --home /tmp/b ...`.
+To try two characters on one machine without mixing their keys, give each
+its own config folder: `sending --home /tmp/a` and `sending --home /tmp/b`.
 
-## First-time setup
-
-Do this once on each computer. You and your friend each need an identity
-and a way to reach each other.
-
-### 1. Create your identity
+### Updating
 
 ```sh
-sending id
+cd sending
+git pull
+cargo install --locked --path crates/sending
 ```
 
-The first time any Sending command runs, it creates an identity and tells
-you where the private key was written. `sending id` prints your public ID.
-That ID is safe to share. The private key never leaves your config
-directory (see [Config files](#config-files-and---home)).
+Your identity, party, and character live in your config folder, not in the
+program, so updating never touches them.
 
-### 2. Make an invite
+## Your first session
 
-An invite is a short string that holds your ID and, usually, the address
-your friend should call. Give it a reachable address with `--addr`, using
-the UDP port you will listen on (default **7600**):
+Open a terminal and run:
 
 ```sh
-sending invite --addr 192.168.1.20:7600
+sending
 ```
 
-The printed line looks like `sending:<id>@192.168.1.20:7600`. For a call
-across the internet, put a public hostname or public IP here, not a LAN
-address, and see [Connecting over the internet](#connecting-over-the-internet).
+Use a window at least 100 columns wide and 30 rows tall for the best view.
 
-`--addr` is optional. Without it, the invite is just `sending:<id>` and
-has no address. A friend can still save that invite, but they cannot
-`sending call` you directly until you give them an address or you both
-use a [relay](#blind-relay).
+### 1. Create your character
 
-You can also ask a STUN server for your public address (this is opt-in,
-and that server will see your IP):
+The first time you run Sending, it forges a new identity (your private key)
+and then walks you through character creation. You cannot cast or attune
+until you have a character.
 
-```sh
-sending invite --stun
-```
+1. **Name.** Letters, digits, spaces, and `' - .` only, up to 24
+   characters. Your friends see it when you call them.
+2. **Ancestry.** Human (+1 to every ability), Elf (+2 DEX), Dwarf (+2 CON),
+   Halfling (+2 DEX), Gnome (+2 INT), Half-Elf (+2 CHA), or Half-Orc (+2 STR,
+   +1 CON). Use the Up/Down arrow keys and Enter.
+3. **Class.** Barbarian, Bard, Cleric, Druid, Fighter, Monk, Paladin,
+   Ranger, Rogue, Sorcerer, Warlock, or Wizard. Each has a hit die, a key
+   ability, a portrait, and its own titles as you level up.
+4. **Roll for stats.** Press `R`. Sending rolls four six-sided dice six
+   times and drops the lowest die each time. You see each roll tumble and
+   settle, with the dropped die greyed out.
+5. **Assign your scores.** Put each of the six totals on one ability. Use
+   the Up/Down arrows to pick an ability and Left/Right to swap a different
+   roll onto it. Press
+   `s` to arrange them the way your class would, and Enter to accept. Your
+   ancestry bonus and the modifier for each score are shown as you go.
+6. **Your character sheet** appears: scores, modifiers, hit points, armour
+   class, and an XP bar.
 
-With no value, `--stun` uses `stun.l.google.com:19302`. You may pass a
-different server as `--stun host:port`. Sending will also print a note
-that the discovered port is only valid while your NAT keeps that mapping.
-Use `--port` if you will listen on something other than 7600 (the STUN
-query is sent from that local UDP port).
+**You roll once.** As in the old games, there are no rerolls. The roll is
+saved to disk *before* the dice animation plays, so quitting halfway and
+starting over brings you back to the same dice. Your name, ancestry, and
+class are sealed along with the roll.
 
-Hand the invite over out of band: in person, or over some other channel
-you already trust, such as Signal. Do not trust an invite that just
-appeared from a stranger.
+### 2. The tavern
 
-### 3. Save each other's invites
-
-```sh
-sending add alice 'sending:abcd...@192.168.1.20:7600'
-```
-
-The name (`alice` in the example) cannot contain spaces. Sending will
-print a **safety number** for the two of you. Compare it with your friend
-in person or by voice so you know the invite was not swapped. You can
-list saved contacts later with:
-
-```sh
-sending contacts
-```
-
-## Making a call
-
-One of you listens; the other calls. The listener must already have the
-caller saved as a contact. Sending answers only allow-listed keys. To
-anyone else, including a scanner that does not know your key, the port is
-silent.
-
-On the listener's machine:
-
-```sh
-sending listen
-```
-
-By default this waits on UDP port 7600 and accepts a call from any saved
-contact. To accept only certain people, repeat `--from`:
-
-```sh
-sending listen --from alice
-```
-
-On the caller's machine:
-
-```sh
-sending call alice
-```
-
-You can also call an invite string directly instead of a saved name.
-The caller binds any local UDP port by default (`--port 0`). The call
-gives up after 20 seconds if it cannot connect.
-
-When the call comes up, both sides print the same 60-digit safety number
-and a reminder to read the first few digits to each other. If they
-differ, hang up.
-
-Use headphones until echo cancellation ships (it is not in this version).
-On macOS, the Terminal (or other terminal app you launch Sending from)
-will ask once for microphone access.
-
-## The safety number
-
-The safety number is 60 digits in 12 groups of 5. Both sides always see
-the same digits for the same pair of identities. You also see it when you
-`sending add` a contact, and a short prefix of it in `sending contacts`.
-
-Read at least the first few groups out loud at the start of a call. If
-they match, you are talking to the key you saved, and nobody is sitting
-in the middle. If they do not match, hang up and exchange invites again
-over a channel you trust.
-
-## During a call
-
-Keys (type them in the terminal that is running the call):
+After creation (and every time you run `sending` afterwards) you arrive at
+the tavern. Your character is on the left and your party on the right.
 
 | Key | Action |
 | --- | --- |
-| `m` | Mute or unmute |
-| `v` | Switch between voice activation and push-to-talk |
-| `space` | Talk. Held while space is down if your terminal reports key releases; otherwise tap to toggle talk on or off |
-| `n` | Toggle noise suppression |
-| `t` | Type a text line (Enter sends, Esc cancels) |
-| `q` or Esc | Hang up |
-| Ctrl-C | Hang up |
+| Up/Down arrows | Choose a party member |
+| Enter | Cast Sending (call the chosen party member) |
+| `a` | Attune (wait for a call from anyone in your party) |
+| `s` | Show your sigil |
+| `r` | Recruit a friend from their sigil |
+| `c` | Character sheet |
+| `q` or Esc | Leave the tavern |
 
-Text sent with `t` is only for the current call. Sending does not store
-chat history.
+### 3. Trade sigils with a friend
 
-Shared options on both `listen` and `call`:
+Press `s` to see your **sigil**. It looks like
+`sending:<your id>@192.168.1.20:7600`. The tavern fills in this
+computer's address on your local network automatically, without sending
+anything over the network to find it. Press `y` to copy it.
+
+Give your sigil to your friend **out of band**: in person, or over a
+messenger you already trust. Never trust a sigil that just appeared from a
+stranger.
+
+For calls across the internet, make a sigil with a public address from the
+command line instead (see [Connecting over the
+internet](#connecting-over-the-internet)):
+
+```sh
+sending sigil --addr your.public.host:7600
+```
+
+### 4. Recruit them
+
+When your friend sends you their sigil, press `r` in the tavern, paste it,
+press Enter, and give them a one-word name (letters, digits, `-` or `_`).
+Sending shows the **runic seal and safety number** for the two of you.
+Compare it with them on your first call.
+
+From the command line:
+
+```sh
+sending recruit alice 'sending:abcd...@192.168.1.20:7600'
+```
+
+### 5. Cast Sending
+
+One of you **attunes** (press `a` in the tavern); the other **casts** (pick
+them in the party list and press Enter). The person attuning must already
+have the caster in their party: Sending answers only people you have
+recruited. To anyone else, including a scanner, the port stays silent.
+
+From the command line:
+
+```sh
+sending attune               # wait for anyone in your party
+sending attune --from alice  # only alice
+sending cast alice           # call alice
+```
+
+Casting gives up after 20 seconds if no one answers. Press Esc to stop
+casting or attuning early.
+
+## During a call
+
+The call screen shows:
+
+- **Both character cards**: yours, and your friend's once it arrives. A
+  friend on an older version of Sending shows up as a hooded figure.
+- **The opening roll.** Each side rolls a d20 as the call connects. A
+  natural 20 is worth bonus XP; a natural 1 earns a joke. The call is
+  already up by then, so the roll changes nothing but the text.
+- **The runic seal and the safety number.** Read the first few digit
+  groups aloud to each other. If they differ, hang up: an impostor may be
+  in the middle.
+- **Levels**: your voice level, theirs, and the "weave loss" (packet loss)
+  percentage.
+- **Missives**: text messages for this call only.
+
+Keys:
+
+| Key | Action |
+| --- | --- |
+| `m` | Silence (mute) or unmute |
+| `v` | Switch between open voice (voice activation) and concentration (push-to-talk) |
+| `space` | Speak. Held while space is down if your terminal reports key releases; otherwise tap to toggle |
+| `n` | Raise or lower the noise ward (noise suppression) |
+| `t` | Write a missive (Enter sends, Esc cancels) |
+| `q` or Esc | End the spell (hang up) |
+| Ctrl-C | End the spell |
+
+Missives are only for the current call. Sending does not store chat
+history.
+
+Use headphones until echo cancellation ships. On macOS, the terminal app
+you run Sending from will ask once for microphone access.
+
+### Call options
+
+These work on both `cast` and `attune` from the command line:
 
 | Option | Meaning |
 | --- | --- |
-| `--ptt` | Start in push-to-talk instead of voice activation |
+| `--ptt` | Start in concentration (push-to-talk) |
 | `--input <name>` | Input device, substring match (see `sending devices`) |
 | `--output <name>` | Output device, substring match |
-| `--no-denoise` | Disable noise suppression |
+| `--no-denoise` | Start with the noise ward down |
 | `--bitrate <bits/s>` | Opus constant bitrate (default 32000) |
 | `--jitter <n>` | Jitter buffer in 20 ms frames (default 3). Higher is smoother on a bad network, with more delay |
-| `--relay host:port` | Use a blind relay when a direct connection is impossible. The relay sees ciphertext only |
+| `--relay host:port` | Use a courier (blind relay) when a direct connection is impossible. It sees ciphertext only |
+| `--no-card` | Don't show your character card to the other person |
 
-`sending devices` lists the audio input and output devices Sending can
-see.
+## Experience and levels
+
+When a call ends you see how long you spent "in the Weave" and the XP you
+earned:
+
+- 10 XP per minute on a call (1 XP every 6 seconds)
+- 5 XP for every connected call, whoever called
+- 25 XP for a natural 20 on the opening roll
+
+| Level | Total XP |
+| --- | --- |
+| 2 | 100 |
+| 3 | 300 |
+| 4 | 600 |
+| 5 | 1,000 |
+| 10 | 4,500 |
+| 20 (max) | 19,000 |
+
+Each level needs 50 × level × (level − 1) XP in total. Hit points grow
+with each level. At levels 5, 11, and 17 you unlock a new title for your
+class and your name takes on a new colour (green, then blue, purple, and
+gold).
+
+`sending hero` prints your character sheet in the terminal.
+
+## The safety number and runic seal
+
+The safety number is 60 digits in 12 groups of 5. Both sides always see the
+same digits for the same pair of identities. You see it when you recruit
+someone, on every call, and a short prefix of it in `sending party`.
+
+The **runic seal** is 12 runes, one for each group of digits. It is there
+to look good and to make a mismatch jump out at a glance. **Always compare
+the digits**, not just the runes: the runes are a short summary, and only
+the digits are the full check.
+
+Read at least the first few groups out loud at the start of a call. If they
+match, you are talking to the key you recruited, and nobody is sitting in
+the middle. If they do not match, hang up and trade sigils again over a
+channel you trust.
 
 ## Connecting over the internet
 
-On a LAN, a local `--addr` is usually enough. For a call between cities
-(for example about a thousand miles apart), at least one path has to
-reach across both NATs.
+On a local network, the sigil from the tavern is usually enough. For a call
+between cities, at least one path has to reach across both home routers.
 
 ### Forward a UDP port
 
-This is the simplest reliable setup. On one side (the listener):
+This is the simplest reliable setup. On one side (the one who attunes):
 
 1. Forward **UDP** port 7600 (or whatever you pass as `--port`) from the
    router to that computer. TCP will not help; Sending uses UDP.
 2. Allow that UDP port through the computer's firewall if one is on.
-3. Put the public IP or hostname in the invite:
-   `sending invite --addr your.public.ip:7600`.
-4. Run `sending listen` (with `--port` if you chose a different port).
-5. The other person saves that invite and runs `sending call <name>`.
+3. Put the public IP or hostname in the sigil:
+   `sending sigil --addr your.public.ip:7600`.
+4. Attune (in the tavern, or `sending attune`).
+5. The other person recruits that sigil and casts.
 
-A stable hostname (dynamic DNS or a machine you already host) is easier
-than a home IP that changes.
+A stable hostname (dynamic DNS) is easier than a home IP that changes.
 
 ### Hole punching (experimental)
 
-Each side learns a public address with `sending invite --stun`, then you
-swap those invites. At about the same time, the listener runs:
+Each side learns a public address with `sending sigil --stun`, then you
+swap those sigils. At about the same time, the one attuning runs:
 
 ```sh
-sending listen --punch <caller's public host:port>
+sending attune --punch <caller's public host:port>
 ```
 
-and the caller runs `sending call` with the invite that contains the
-listener's public address. You can repeat `--punch` if you need more than
-one address.
+and the caller casts using the sigil that holds the listener's public
+address. You can repeat `--punch`.
 
-This often works through typical home NATs. It does not work through
+This often works through typical home routers. It does not work through
 symmetric or carrier-grade NAT. `--stun` contacts a STUN server, which
-therefore sees your IP; it is opt-in.
+therefore sees your IP; it is opt-in. With no value it uses
+`stun.l.google.com:19302`; pass `--stun host:port` for another server.
 
-### Blind relay
+### Courier (blind relay)
 
-If neither port forwarding nor hole punching works, run the optional
-relay on any machine you both can reach (a VPS you control, for example).
-The relay only forwards ciphertext. It cannot decrypt the call. It keeps
-no traffic logs and stores nothing on disk.
+If neither port forwarding nor hole punching works, run the optional relay
+on any machine you both can reach (a VPS you control, for example). The
+relay only forwards ciphertext. It cannot decrypt the call, keeps no
+traffic logs, and stores nothing on disk.
 
-On the relay host, after building the project:
+On the relay host:
 
 ```sh
 sending-relay
 ```
 
-By default it listens on `0.0.0.0:7601`. Use `--listen host:port` to
-change that. `--stats` prints room and member counts every minute, never
-addresses or contents.
+By default it listens on `0.0.0.0:7601`. Use `--listen host:port` to change
+that. `--stats` prints room and member counts every minute, never addresses
+or contents.
 
-Both sides of the call then pass the relay, and the listener must accept
-exactly one contact:
+Both sides then pass the relay, and the one attuning must accept exactly
+one contact:
 
 ```sh
-sending listen --from alice --relay relay.example.com:7601
-sending call alice --relay relay.example.com:7601
+sending attune --from alice --relay relay.example.com:7601
+sending cast alice --relay relay.example.com:7601
 ```
 
-If you omit the port, Sending assumes **7601** for a relay. On `listen`,
-`--relay` requires exactly one `--from` contact.
+If you omit the port, Sending assumes **7601** for a relay.
 
 ## Headphones
 
 There is no echo cancellation in this version (it is planned). Use
-headphones so your microphone does not pick up the speakers. Otherwise
-your friend will hear an echo, or the call may howl.
+headphones so your microphone does not pick up the speakers.
 
 ## Microphone permission on macOS
 
-The first time Sending captures audio, macOS asks for microphone access
-for the app that launched it — usually Terminal, iTerm, or the app that
-runs your shell. Allow it. If you clicked Don't Allow, open
-System Settings → Privacy & Security → Microphone, enable it for that
-terminal app, and try again.
+The first time Sending captures audio, macOS asks for microphone access for
+the app that launched it, usually Terminal or iTerm. Allow it. If you
+clicked Don't Allow, open System Settings > Privacy & Security >
+Microphone, enable it for that terminal app, and try again.
 
 ## Config files and `--home`
 
-By default, Sending keeps its files in your OS config directory, under a
+By default, Sending keeps its files in your OS config folder, under a
 folder named `sending`:
 
 - macOS: `~/Library/Application Support/sending`
 - Linux: `~/.config/sending` (or `$XDG_CONFIG_HOME/sending`)
 
-That folder holds:
+That folder holds three files:
 
-- `identity.key` — your private identity. On Unix it is created with
-  owner-only permissions (`0600`), and the folder is set to `0700`.
-  Anyone who copies this file can pose as you in future calls. It is not
-  passphrase-protected yet. Back it up carefully, and do not share it.
-- `contacts.txt` — saved names and invites. Nothing else is stored: no
-  call history and no logs.
+- `identity.key`: your private identity. Anyone who copies this file can
+  pose as you in future calls. It is not passphrase-protected yet. Back it
+  up carefully and never share it.
+- `contacts.txt`: your party (names and sigils).
+- `character.txt`: your character sheet (name, ancestry, class, the six
+  dice rolls, assigned scores, XP, and a few counters). It holds no secrets.
 
-`--home <dir>` (available on every command) uses a different folder
-instead. That is how you run two separate identities on one machine.
+On macOS and Linux all three are created readable only by you (`0600`), and
+the folder is set to `0700`. Nothing else is stored: no call history, no
+chat logs, no other logs.
+
+`--home <dir>` (available on every command) uses a different folder. That
+is how you run two separate identities and characters on one machine.
 
 ## Command reference
 
 Global options (all commands):
 
-- `--home <HOME>` — config directory (identity and contacts)
-- `-h`, `--help` — help
-- `-V`, `--version` — version (`sending --version` prints `sending 0.1.0`)
+- `--home <HOME>`: config folder (identity, party, character)
+- `-h`, `--help`: help
+- `-V`, `--version`: version
 
-| Command | What it does | Extra options and arguments |
-| --- | --- | --- |
-| `sending id` | Show your ID (creates one on first run) | |
-| `sending invite` | Print an invite to give a friend | `--addr <ADDR>`, `--stun [<HOST:PORT>]`, `--port <PORT>` (default 7600) |
-| `sending add <NAME> <INVITE>` | Save a friend's invite under a short name | |
-| `sending contacts` | List saved contacts | |
-| `sending devices` | List audio devices | |
-| `sending listen` | Wait for a call from a contact | `--from <FROM>` (repeatable; default: all saved contacts), `--port` (default 7600), `--punch <HOST:PORT>` (repeatable), plus the call options in the table above |
-| `sending call <WHO>` | Call a saved contact name, or an invite string | `--port` (default 0, meaning any local port), plus the call options in the table above |
-| `sending-relay` | Blind UDP relay | `--listen` (default `0.0.0.0:7601`), `--stats` |
+| Command | Also called | What it does | Options |
+| --- | --- | --- | --- |
+| `sending` | | Enter the tavern (creates your character on first run) | |
+| `sending hero` | | Print your character sheet | |
+| `sending id` | | Show your public ID | |
+| `sending invite` | `sigil` | Print your sigil | `--addr <ADDR>`, `--stun [<HOST:PORT>]`, `--port <PORT>` (default 7600) |
+| `sending add <NAME> <SIGIL>` | `recruit` | Add a friend to your party | |
+| `sending contacts` | `party` | List your party | |
+| `sending devices` | | List audio devices | |
+| `sending listen` | `attune` | Wait for a call from your party | `--from <NAME>` (repeatable; default: whole party), `--port` (default 7600), `--punch <HOST:PORT>` (repeatable), plus the call options |
+| `sending call <WHO>` | `cast` | Call a party member by name, or a sigil | `--port` (default 0, any local port), plus the call options |
+| `sending-relay` | | Blind UDP relay (courier) | `--listen` (default `0.0.0.0:7601`), `--stats` |
+
+`cast` and `attune` start character creation first if you don't have a
+character yet. They need an interactive terminal.
 
 ## Troubleshooting
 
-**The call never connects, or it says the port may not be reachable.**
-Is the other person already running `sending listen`? Does the invite
-have an address they can actually route to (public IP or hostname for an
-internet call, not a `192.168` address from another city)? Is **UDP**
-port 7600 forwarded and allowed through the firewall? If you are behind
-a hard NAT, try the [relay](#blind-relay).
+**"command not found" after installing.**
+Add `~/.cargo/bin` to your `PATH` (see [After the build](#after-the-build)).
 
-**`listen` says there are no contacts to accept calls from.**
-Save your friend's invite with `sending add <name> <invite>` first.
+**The screen looks cramped or cut off.**
+Make the terminal window bigger (100 × 30 or more), or use a smaller font.
 
-**`call` says the invite has no address.**
-Ask your friend for an invite made with `--addr` (or `--stun`), or both
-use `--relay`.
+**Some symbols look misaligned or show as boxes.**
+Your terminal font lacks a few fantasy glyphs. The app still works; a font
+such as SF Mono, Menlo, JetBrains Mono, or DejaVu Sans Mono looks best.
 
-**`add` refuses an invite as your own.**
-That string is your identity, not your friend's.
+**I want to reroll my stats.**
+You can't. That's the game. If you truly want a new character, move
+`character.txt` out of your config folder and run `sending` again. You
+start over at level 1 with a fresh roll.
+
+**"character.txt is damaged".**
+Sending checks that your scores match the dice you rolled and refuses a
+sheet that has been edited by hand. Restore your backup, or move the file
+away to create a new character.
+
+**Casting never connects.**
+Is the other person attuned? Does the sigil have an address they can
+actually reach (a public IP or hostname for an internet call, not a
+`192.168` address from another city)? Is **UDP** port 7600 forwarded and
+allowed through the firewall? Behind a hard NAT, try a
+[courier](#courier-blind-relay).
+
+**"your party is empty".**
+Recruit your friend first: press `r` in the tavern, or
+`sending recruit <name> <sigil>`.
+
+**"sigil has no address".**
+Ask your friend for a sigil made with `--addr` (or `--stun`), or both use
+`--relay`.
+
+**Their card shows a hooded figure.**
+They are on an older version of Sending, they used `--no-card`, or their
+card was lost on a bad network. The call itself is unaffected.
 
 **macOS never asks for the mic, or the mic is silent.**
 Grant microphone access to the terminal app, then retry. Check
@@ -382,47 +498,161 @@ Grant microphone access to the terminal app, then retry. Check
 Use headphones. There is no echo cancellation yet.
 
 **Safety numbers do not match.**
-Hang up. The invite may have been swapped. Exchange a new invite on a
-channel you trust, `sending add` it again, and compare the new number.
+Hang up. The sigil may have been swapped. Trade new sigils over a channel
+you trust, recruit again, and compare the new number.
 
-**`--relay` on `listen` is rejected.**
-Pass exactly one `--from` contact, and use the same `--relay host:port`
-on both sides.
+**Strangers get no reply.**
+That is intentional. Sending does not answer anyone who is not in your
+party.
 
-**Hole punching does not connect.**
-You probably have a symmetric or carrier-grade NAT. Forward a UDP port
-or use the relay.
+## Security precautions
 
-**Strangers, or you before you are saved as a contact, get no reply.**
-That is intentional. The listener does not answer anyone who is not
-allow-listed.
+This section lists everything Sending does to keep your calls private, so
+you can check it against the code. Nothing here is homemade cryptography:
+Sending uses the well-studied Noise protocol and only frames its messages
+into UDP packets.
 
-## Privacy and security
+### Encryption and identity
 
-Sending encrypts every packet with ChaCha20-Poly1305. The keys come from
-a Noise IK handshake (`Noise_IK_25519_ChaChaPoly_BLAKE2s`) that only the
-two of you can complete. Each call also uses fresh ephemeral X25519 keys,
-so stealing your identity key later does not decrypt past calls.
+1. **End-to-end encryption.** Every packet after the handshake is encrypted
+   and authenticated with ChaCha20-Poly1305. The keys come from a Noise IK
+   handshake (`Noise_IK_25519_ChaChaPoly_BLAKE2s`) that only the two of you
+   can complete. The crypto library is [`snow`](https://github.com/mcginty/snow)
+   using only the RustCrypto and dalek backends (no OpenSSL).
+2. **Forward secrecy.** Each call uses fresh, throwaway X25519 keys. Someone
+   who steals your identity key later still cannot decrypt calls they
+   recorded earlier.
+3. **Mutual authentication.** The caller must already know the other
+   person's public key (from their sigil), and the person attuning checks
+   the caller's key against their party. Nobody else can finish the
+   handshake.
+4. **Bound to this app and version.** Every handshake mixes in the app name
+   and protocol version, so messages from another program (or another
+   version of this one) can never be confused with a Sending call.
+5. **Safety numbers.** A 60-digit number derived from both keys (iterated
+   BLAKE2b) lets you confirm out loud that nobody swapped a sigil. The
+   runic seal is drawn from the same digits; the digits are always shown.
 
-The listener answers only saved (or `--from`) keys. Voice is Opus at a
-constant bitrate, and silent frames keep going while you are muted or
-not talking, so packet sizes and talk spurts do not leak the words or
-the rhythm of the conversation as easily as variable-bitrate VoIP would.
+### Who can reach you
 
-With no `--stun` and no `--relay`, the only network peer is the person
-you called or who called you.
+6. **Silence for strangers.** While attuned, Sending ignores anyone whose
+   key isn't in your party. Strangers and port scanners get no reply at
+   all, not even an error.
+7. **Replay protection.** A recorded handshake can't be replayed: it carries
+   a timestamp that must be within 15 minutes, and the call only counts as
+   connected after an encrypted packet proves the caller holds the keys.
+   Every packet carries a 64-bit counter, and a 1,024-packet sliding window
+   drops repeats.
+8. **Tamper protection.** A packet that fails authentication is dropped
+   silently. Sending only follows a change of the other person's network
+   address (for example, Wi-Fi to Ethernet) after an authenticated packet
+   arrives from the new address. In relay mode it only accepts packets from
+   the relay.
+9. **Size limits.** Packets are capped at 1,400 bytes, text messages at
+   1,000 bytes, and character cards at 253 bytes; anything larger is
+   refused.
 
-**What this does not hide:**
+### What the traffic gives away
+
+10. **Constant-bitrate audio.** Opus runs at a fixed bitrate, so every voice
+    packet is the same size. (Variable-bitrate encrypted calls have been
+    shown to leak words.)
+11. **Silence looks like speech.** Sending keeps sending silent frames
+    while you are muted or not talking, so an observer can't tell when you
+    speak.
+12. **Padded messages.** Text messages are padded to 128-byte steps.
+    Character cards are always padded to exactly 256 bytes, and a card
+    packet is sent at the same moments in every call, even with
+    `--no-card` (an empty card), so the traffic doesn't reveal whether you
+    share your character.
+
+### The game layer
+
+13. **Cards travel only inside the encrypted call.** Your character card is
+    sent only after the handshake is confirmed, only to the person you are
+    talking to, encrypted like your voice. It is never sent to a relay,
+    STUN server, or anyone else in readable form.
+14. **Everything from the other side is checked before it's shown.** A
+    friend's card must match the expected format exactly, with known
+    ancestries and classes and every number in range; anything else is
+    ignored. Names are reduced to letters, digits, spaces, and `' - .`.
+    Chat messages and audio device names are stripped of control characters
+    (including escape codes and zero-width characters) before they are
+    drawn, so nobody can send text that moves your cursor, retitles your
+    window, or forges part of your screen. (The older plain-text call
+    screen printed received messages as-is; this closes that hole.)
+15. **The dice are fair and can't affect the call.** Rolls use your
+    operating system's secure random number generator with rejection
+    sampling, so every face is equally likely. The d20 is rolled after the
+    call is already connected and only changes the text on screen.
+16. **Roll once, checked on load.** Your rolls are written to disk before
+    you see them. When the sheet is loaded, Sending checks that your
+    assigned scores are exactly the dice you rolled and that every value is
+    in range, and refuses a damaged or edited sheet instead of guessing.
+    (This keeps the game honest. It is not a security boundary: you can
+    always delete the sheet and start a new character.)
+17. **No new compatibility risk.** Older versions of Sending simply ignore
+    the card message, so calls between old and new versions still work and
+    the protocol version didn't need to change.
+18. **Clean cancel.** Pressing Esc while attuned stops listening within a
+    fraction of a second and frees the port. No background listener is
+    left running.
+19. **No network lookups for convenience.** The tavern finds your local
+    network address by asking your operating system which interface it
+    would use; no packet is sent. Copying your sigil (`y`) uses your
+    system's own clipboard tool, only when you press the key.
+
+### On your computer
+
+20. **Private files.** Your identity key, party list, and character sheet
+    are created readable only by you, in a folder only you can open.
+21. **Your private key stays put.** It never leaves your config folder.
+    When background tasks need it to set up a call, they share the one
+    copy in memory rather than duplicating it.
+22. **Your terminal is put back.** Sending restores your terminal (normal
+    screen, cursor, line mode) when it exits, even after an error.
+
+### No phoning home
+
+23. **No accounts, no telemetry, no analytics, no automatic updates.** With
+    no `--stun` and no `--relay`, the only computer Sending talks to is the
+    person you called or who called you. STUN and relays are opt-in.
+24. **Blind relay.** The optional relay forwards only handshake and
+    encrypted packets between the two members of a room. It cannot decrypt
+    anything, keeps no traffic logs, stores nothing on disk, and forgets
+    members after 30 seconds of silence. It sees a room tag derived from
+    both keys, not the keys themselves.
+
+### How it's built and checked
+
+25. **Memory-safe code.** Sending is written in Rust, which rules out the
+    memory bugs common in code that parses packets from the internet.
+26. **Pinned and audited dependencies.** `Cargo.lock` pins every dependency
+    version and checksum, builds use `--locked`, and CI runs `cargo audit`
+    for known vulnerabilities on every push.
+27. **Tests that try to break in.** The automated tests make real encrypted
+    calls on your own machine and check that a tone crosses and character
+    cards cross, and that strangers, wrong keys, replayed handshakes, and
+    replayed or tampered packets all fail. Hostile character cards and
+    escape-code names are tested too.
+28. **Reproducible builds.** CI builds macOS and Linux binaries with path
+    remapping and publishes checksums, so anyone can rebuild and compare.
+29. **Open source under GPL-3.0-or-later**, so a modified build has to
+    publish its source too.
+
+### What Sending does not hide
 
 - That a call happened, between which IP addresses, and for how long.
-- Your IP address, in a direct call (your friend sees it). A relay sees
-  both IPs and can tell when the same pair talks again (it sees a room
-  tag derived from both keys, not the keys themselves).
-- Anything on a compromised computer; malware can still hear the
+- Your IP address in a direct call (your friend sees it). A relay sees both
+  IPs and can tell when the same pair talks again.
+- Your character card, to the person you call. Your level roughly reflects
+  how much time you have spent on calls; use `--no-card` if that bothers
+  you.
+- Anything on a compromised computer. Malware can still hear the
   microphone.
-- A swapped invite, if you never compare safety numbers.
-- Your `identity.key` if someone copies it. It is not
-  passphrase-protected yet.
+- A swapped sigil, if you never compare safety numbers.
+- Your `identity.key` if someone copies it. It is not passphrase-protected
+  yet.
 - Floods of traffic to your UDP port.
 - A future quantum attacker; X25519 is not quantum-resistant.
 
@@ -430,22 +660,21 @@ Report vulnerabilities privately through GitHub's Security tab on the
 repository, not in a public issue. See [SECURITY.md](../SECURITY.md) and
 the threat model in the [README](../README.md).
 
-## Known limits (milestone 1)
+## Known limits
 
 - There is no iPhone or iOS app. Sending runs on macOS and Linux only.
-- There is no graphical window. The app is a terminal program.
+- There is no native window yet; the app runs full-screen in a terminal.
 - There is no echo cancellation. Use headphones.
-- Chat text is not saved after the call.
+- Missives are not saved after the call.
 - The identity file is not passphrase-protected.
 - Prebuilt, signed release binaries are not published yet.
-- Automatic hole punching via the relay as a rendezvous is not built
-  yet; you set `--punch` or `--relay` yourself.
+- Automatic hole punching via the relay is not built yet; you set
+  `--punch` or `--relay` yourself.
 - Windows is not supported.
 
-Milestone 2 is planned to add a small native window and echo
-cancellation. Milestone 3 is planned to add a passphrase on the identity
-file, automatic hole punching with the relay as rendezvous, and signed
-release binaries.
+Planned next: a small native window, echo cancellation, a global
+push-to-talk key, saved chat history, and later a passphrase on the
+identity file, automatic hole punching, and signed release binaries.
 
 ## License
 

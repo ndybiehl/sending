@@ -1,7 +1,7 @@
 //! A full two-peer voice call over localhost UDP, without audio hardware:
 //! a synthetic 440 Hz tone goes in on one side and must come out the other.
 
-use sending::call::{Call, Controls};
+use sending::call::{Call, CallEvent, Controls};
 use sending::codec::{DEFAULT_BITRATE, FRAME};
 use sending_proto::identity::Identity;
 use sending_proto::session::{Connection, Route};
@@ -115,4 +115,34 @@ fn muted_sends_silence_but_keeps_the_stream() {
 fn push_to_talk_gates_audio() {
     assert!(rms(&run(false, Some(false))[FRAME * 10..]) < 0.01);
     assert!(rms(&run(false, Some(true))[FRAME * 10..]) > 0.1);
+}
+
+#[test]
+fn character_cards_cross_both_ways() {
+    let (a, b) = connect_pair();
+    let (a_tx, a_rx) = mpsc::sync_channel(16);
+    let (b_tx, b_rx) = mpsc::sync_channel(16);
+    let a_ctl = Controls::new(false, false);
+    *a_ctl.card.lock().unwrap() = Some("card-v1|Ayla".into());
+    let b_ctl = Controls::new(false, false);
+    *b_ctl.card.lock().unwrap() = Some("card-v1|Brom".into());
+    let call_a = Call::start(Arc::new(a), a_rx, a_ctl, DEFAULT_BITRATE, 3).unwrap();
+    let call_b = Call::start(Arc::new(b), b_rx, b_ctl, DEFAULT_BITRATE, 3).unwrap();
+    let card = |call: &Call| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(CallEvent::Card(c)) = call.events.recv_timeout(Duration::from_millis(50)) {
+                return c;
+            }
+        }
+        panic!("no card");
+    };
+    for k in 0..10 {
+        a_tx.send(tone(k)).unwrap();
+        b_tx.send(tone(k)).unwrap();
+    }
+    assert_eq!(card(&call_b), "card-v1|Ayla");
+    assert_eq!(card(&call_a), "card-v1|Brom");
+    call_a.hang_up();
+    call_b.hang_up();
 }

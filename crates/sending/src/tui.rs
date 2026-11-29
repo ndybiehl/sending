@@ -1,0 +1,409 @@
+//! A tiny full-screen terminal toolkit on top of crossterm: a cell grid that
+//! only redraws what changed (no flicker, even in terminals without
+//! synchronized updates), a few drawing helpers, and the colour palette.
+//!
+//! Anything that came from the network goes through [`clean`] before it is
+//! drawn, so a friend's message can never smuggle terminal escape codes.
+
+use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
+use crossterm::style::{Attribute, Color, Print, SetAttribute, SetForegroundColor};
+use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::{execute, queue};
+use std::io::{self, Write};
+use std::time::Duration;
+
+// Palette (256-colour, so it also works in macOS Terminal).
+pub const GOLD: Color = Color::AnsiValue(178);
+pub const PARCHMENT: Color = Color::AnsiValue(223);
+pub const INK: Color = Color::AnsiValue(252);
+pub const DIM: Color = Color::AnsiValue(243);
+pub const BLOOD: Color = Color::AnsiValue(160);
+pub const ARCANE: Color = Color::AnsiValue(141);
+pub const EMERALD: Color = Color::AnsiValue(114);
+pub const SKY: Color = Color::AnsiValue(75);
+pub const EMBER: Color = Color::AnsiValue(209);
+
+/// Name colour by tier (levels 1-4, 5-10, 11-16, 17-20) — unlocked by levelling.
+pub const TIER_COLORS: [Color; 4] = [EMERALD, SKY, ARCANE, Color::AnsiValue(214)];
+
+/// Remove control characters (ESC, BEL, CR, ...) so text from a peer cannot
+/// move the cursor, retitle the window, or forge parts of the screen.
+pub fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| if c == '\t' { ' ' } else { c })
+        .filter(|c| !c.is_control() && !('\u{200b}'..='\u{200f}').contains(c))
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Style {
+    pub fg: Color,
+    pub bold: bool,
+}
+
+impl Style {
+    pub const fn fg(fg: Color) -> Self {
+        Style { fg, bold: false }
+    }
+    pub const fn bold(fg: Color) -> Self {
+        Style { fg, bold: true }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Cell {
+    ch: char,
+    style: Style,
+}
+
+const BLANK: Cell = Cell {
+    ch: ' ',
+    style: Style::fg(INK),
+};
+
+/// One frame. Draw into it, then [`Term::present`] it.
+pub struct Canvas {
+    pub w: u16,
+    pub h: u16,
+    cells: Vec<Cell>,
+}
+
+impl Canvas {
+    fn new(w: u16, h: u16) -> Self {
+        Canvas {
+            w,
+            h,
+            cells: vec![BLANK; w as usize * h as usize],
+        }
+    }
+
+    /// Write `text` at (x, y), clipped to the screen. Returns the column after it.
+    pub fn text(&mut self, x: u16, y: u16, text: &str, style: Style) -> u16 {
+        let mut cx = x;
+        if y >= self.h {
+            return x;
+        }
+        for ch in text.chars() {
+            if cx >= self.w {
+                break;
+            }
+            let ch = if ch.is_control() { ' ' } else { ch };
+            self.cells[y as usize * self.w as usize + cx as usize] = Cell { ch, style };
+            cx += 1;
+        }
+        cx
+    }
+
+    /// Centre `text` on row `y`.
+    pub fn center(&mut self, y: u16, text: &str, style: Style) {
+        let n = text.chars().count() as u16;
+        self.text(self.w.saturating_sub(n) / 2, y, text, style);
+    }
+
+    /// Centre `text` within the columns `x..x+w`.
+    pub fn center_in(&mut self, x: u16, w: u16, y: u16, text: &str, style: Style) {
+        let n = text.chars().count() as u16;
+        self.text(x + w.saturating_sub(n) / 2, y, text, style);
+    }
+
+    /// A box with a title in its top edge.
+    pub fn frame(&mut self, x: u16, y: u16, w: u16, h: u16, title: &str, style: Style) {
+        if w < 2 || h < 2 {
+            return;
+        }
+        let inner = (w - 2) as usize;
+        self.text(x, y, &format!("╔{}╗", "═".repeat(inner)), style);
+        for row in 1..h - 1 {
+            self.text(x, y + row, "║", style);
+            self.text(x + w - 1, y + row, "║", style);
+        }
+        self.text(x, y + h - 1, &format!("╚{}╝", "═".repeat(inner)), style);
+        if !title.is_empty() {
+            let t = format!("╡ {title} ╞");
+            self.center_in(x, w, y, &t, Style::bold(style.fg));
+        }
+    }
+
+    /// Word-wrap `text` into the given width; returns the lines.
+    pub fn wrap(text: &str, width: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut line = String::new();
+        for word in text.split_whitespace() {
+            let need = line.chars().count() + word.chars().count() + usize::from(!line.is_empty());
+            if need > width && !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            // Hard-split words longer than the width.
+            let mut w = word.to_string();
+            while w.chars().count() > width {
+                let head: String = w.chars().take(width).collect();
+                w = w.chars().skip(width).collect();
+                lines.push(head);
+            }
+            line.push_str(&w);
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        lines
+    }
+
+    /// Draw wrapped text; returns the number of rows used.
+    pub fn para(&mut self, x: u16, y: u16, width: u16, text: &str, style: Style) -> u16 {
+        let lines = Self::wrap(text, width.max(1) as usize);
+        for (i, l) in lines.iter().enumerate() {
+            self.text(x, y + i as u16, l, style);
+        }
+        lines.len() as u16
+    }
+
+    /// A horizontal bar `filled` of `width`.
+    pub fn bar(&mut self, x: u16, y: u16, width: u16, frac: f32, on: Style) {
+        let n = ((frac.clamp(0.0, 1.0)) * width as f32).round() as u16;
+        self.text(x, y, &"█".repeat(n as usize), on);
+        self.text(
+            x + n,
+            y,
+            &"░".repeat(width.saturating_sub(n) as usize),
+            Style::fg(DIM),
+        );
+    }
+}
+
+/// The terminal in full-screen mode. Restores it on drop, even on panic-unwind.
+pub struct Term {
+    out: io::Stdout,
+    prev: Option<Canvas>,
+    /// True if the terminal reports key releases (real hold-to-talk).
+    pub key_release: bool,
+}
+
+impl Term {
+    pub fn enter() -> io::Result<Term> {
+        terminal::enable_raw_mode()?;
+        let mut out = io::stdout();
+        execute!(out, EnterAlternateScreen, Hide, EnableBracketedPaste)?;
+        let key_release = terminal::supports_keyboard_enhancement().unwrap_or(false);
+        if key_release {
+            let _ = execute!(
+                out,
+                event::PushKeyboardEnhancementFlags(
+                    event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                )
+            );
+        }
+        Ok(Term {
+            out,
+            prev: None,
+            key_release,
+        })
+    }
+
+    /// A blank canvas the size of the terminal.
+    pub fn canvas(&self) -> Canvas {
+        let (w, h) = terminal::size().unwrap_or((80, 24));
+        Canvas::new(w, h)
+    }
+
+    /// Show a frame, sending only the cells that changed since the last one.
+    pub fn present(&mut self, c: Canvas) -> io::Result<()> {
+        let full = self.prev.as_ref().is_none_or(|p| p.w != c.w || p.h != c.h);
+        if full {
+            queue!(self.out, terminal::Clear(terminal::ClearType::All))?;
+        }
+        let mut cur: Option<Style> = None;
+        for y in 0..c.h {
+            let mut x = 0u16;
+            while x < c.w {
+                let i = y as usize * c.w as usize + x as usize;
+                let cell = c.cells[i];
+                let changed = full || self.prev.as_ref().is_some_and(|p| p.cells[i] != cell);
+                if !changed {
+                    x += 1;
+                    continue;
+                }
+                // Position explicitly for every run, and again after any
+                // non-ASCII glyph, so a glyph a font draws double-width can
+                // never shift the rest of the row.
+                queue!(self.out, MoveTo(x, y))?;
+                loop {
+                    let i = y as usize * c.w as usize + x as usize;
+                    let cell = c.cells[i];
+                    if cur != Some(cell.style) {
+                        queue!(
+                            self.out,
+                            SetAttribute(Attribute::Reset),
+                            SetForegroundColor(cell.style.fg)
+                        )?;
+                        if cell.style.bold {
+                            queue!(self.out, SetAttribute(Attribute::Bold))?;
+                        }
+                        cur = Some(cell.style);
+                    }
+                    queue!(self.out, Print(cell.ch))?;
+                    x += 1;
+                    if x >= c.w || !cell.ch.is_ascii() {
+                        break;
+                    }
+                    let j = y as usize * c.w as usize + x as usize;
+                    let next_changed =
+                        full || self.prev.as_ref().is_some_and(|p| p.cells[j] != c.cells[j]);
+                    if !next_changed {
+                        break;
+                    }
+                }
+            }
+        }
+        queue!(self.out, SetAttribute(Attribute::Reset))?;
+        self.out.flush()?;
+        self.prev = Some(c);
+        Ok(())
+    }
+
+    /// Force the next frame to repaint everything.
+    pub fn invalidate(&mut self) {
+        self.prev = None;
+    }
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        if self.key_release {
+            let _ = execute!(self.out, event::PopKeyboardEnhancementFlags);
+        }
+        let _ = execute!(
+            self.out,
+            DisableBracketedPaste,
+            SetAttribute(Attribute::Reset),
+            Show,
+            LeaveAlternateScreen
+        );
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+/// What a screen cares about from the keyboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Input {
+    Key(KeyEvent),
+    Paste(String),
+    Resize,
+    /// Ctrl-C: always means "get me out of here".
+    Quit,
+}
+
+/// Wait up to `timeout` for input. Key repeats count as presses.
+pub fn poll(timeout: Duration) -> io::Result<Option<Input>> {
+    if !event::poll(timeout)? {
+        return Ok(None);
+    }
+    Ok(match event::read()? {
+        Event::Key(k) => {
+            if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+                Some(Input::Quit)
+            } else {
+                Some(Input::Key(k))
+            }
+        }
+        Event::Paste(s) => Some(Input::Paste(s)),
+        Event::Resize(..) => Some(Input::Resize),
+        _ => None,
+    })
+}
+
+/// A key press (not a release), as a plain code.
+pub fn pressed(i: &Input) -> Option<KeyCode> {
+    match i {
+        Input::Key(k) if k.kind != KeyEventKind::Release => Some(k.code),
+        _ => None,
+    }
+}
+
+/// A one-line text field.
+#[derive(Default)]
+pub struct Field {
+    pub value: String,
+    pub max: usize,
+}
+
+impl Field {
+    pub fn new(max: usize) -> Self {
+        Field {
+            value: String::new(),
+            max,
+        }
+    }
+    /// Feed input; returns true if Enter was pressed.
+    pub fn feed(&mut self, i: &Input, allow: impl Fn(char) -> bool) -> bool {
+        match i {
+            Input::Paste(s) => {
+                for c in clean(s).chars().filter(|&c| allow(c)) {
+                    if self.value.chars().count() < self.max {
+                        self.value.push(c);
+                    }
+                }
+            }
+            _ => match pressed(i) {
+                Some(KeyCode::Enter) => return true,
+                Some(KeyCode::Backspace) => {
+                    self.value.pop();
+                }
+                Some(KeyCode::Char(c)) if allow(c) && self.value.chars().count() < self.max => {
+                    self.value.push(c)
+                }
+                _ => {}
+            },
+        }
+        false
+    }
+    /// Draw with a blinking-ish cursor block.
+    pub fn draw(&self, c: &mut Canvas, x: u16, y: u16, width: u16, tick: u64) {
+        let shown: String = {
+            let n = self.value.chars().count();
+            let w = width.saturating_sub(1) as usize;
+            self.value.chars().skip(n.saturating_sub(w)).collect()
+        };
+        let end = c.text(x, y, &shown, Style::bold(PARCHMENT));
+        if tick % 10 < 6 {
+            c.text(end, y, "▏", Style::fg(GOLD));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_strips_escape_sequences() {
+        assert_eq!(clean("hi\x1b[2J\x07there\r\n"), "hi[2Jthere");
+        assert_eq!(clean("a\tb"), "a b");
+        assert_eq!(clean("zero\u{200b}width"), "zerowidth");
+    }
+
+    #[test]
+    fn wrap_respects_width() {
+        let l = Canvas::wrap("the quick brown fox jumps over the lazy dog", 10);
+        assert!(l.iter().all(|x| x.chars().count() <= 10));
+        assert_eq!(l.join(" "), "the quick brown fox jumps over the lazy dog");
+        assert_eq!(
+            Canvas::wrap("abcdefghijkl", 5),
+            vec!["abcde", "fghij", "kl"]
+        );
+    }
+
+    #[test]
+    fn canvas_clips() {
+        let mut c = Canvas::new(5, 2);
+        assert_eq!(c.text(3, 0, "hello", Style::fg(INK)), 5);
+        c.text(0, 9, "off-screen", Style::fg(INK));
+        assert_eq!(c.cells[4].ch, 'e');
+    }
+}

@@ -288,3 +288,37 @@ fn call_through_relay() {
     c.send_text("via relay").unwrap();
     assert_eq!(callee.join().unwrap(), Event::Text("via relay".into()));
 }
+
+#[test]
+fn character_card_crosses_and_is_size_capped() {
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+    let (a_pub, b_pub) = (alice.public, bob.public);
+    let bs = sock();
+    let baddr = bs.local_addr().unwrap();
+    let callee = thread::spawn(move || {
+        let c = Connection::accept(bs, &bob, &[a_pub], None, &[], Some(Duration::from_secs(5)))
+            .unwrap();
+        next_event(&c, |e| matches!(e, Event::Card(_)))
+    });
+    let c = Connection::connect(
+        sock(),
+        &alice,
+        b_pub,
+        Route::Direct(baddr),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(matches!(
+        c.send_card(&"x".repeat(packet::MAX_CARD + 1)),
+        Err(SessionError::TooLarge)
+    ));
+    // Lossy UDP: the app sends its card a few times; so do we.
+    for _ in 0..3 {
+        c.send_card("card-v1|Thalia|elf|bard|1").unwrap();
+    }
+    assert_eq!(
+        callee.join().unwrap(),
+        Event::Card("card-v1|Thalia|elf|bard|1".into())
+    );
+}
