@@ -453,12 +453,7 @@ fn draw_assign(c: &mut Canvas, h: &Hero, order: &[usize; 6], cursor: usize, note
         );
         c.text(x + 29, row, &format!("{score:>3}"), Style::bold(PARCHMENT));
         c.text(x + 35, row, &signed(modifier(score)), Style::fg(SKY));
-        let dice: String = roll
-            .dice
-            .iter()
-            .map(|&d| die_face(d))
-            .map(|f| format!("{f} "))
-            .collect();
+        let dice: String = roll.dice.iter().flat_map(|&d| [die_face(d), ' ']).collect();
         c.text(x + 41, row, &dice, Style::fg(DIM));
         if prio[0] == i {
             c.text(x + 51, row, "★ key ability", Style::fg(EMBER));
