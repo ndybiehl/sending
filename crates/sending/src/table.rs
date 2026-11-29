@@ -813,10 +813,17 @@ pub fn cast(
     let mut conn = match res {
         None => return Ok("You let the spell fade.".into()),
         Some(Err(e)) => {
+            let code_hint = if token.is_some() {
+                " If they are, the join code may already have been used or be more than 7 days \
+                 old: ask them for a new one."
+            } else {
+                ""
+            };
             return Ok(format!(
                 "The spell found no one ({e}). Is {name} attuned (waiting), and on the same \
-                 network, Tailscale, or reachable from the internet?"
-            ))
+                 network, Tailscale, or reachable from the internet?{code_hint} \
+                 (`{APP_NAME} doctor` checks your side.)"
+            ));
         }
         Some(Ok(conn)) => conn,
     };
