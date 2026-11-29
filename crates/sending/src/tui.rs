@@ -98,6 +98,35 @@ struct Cell {
     style: Style,
 }
 
+/// Marks the right half of a double-width character (never drawn itself).
+const WIDE_PAD: char = '\u{0}';
+
+/// Characters terminals draw two columns wide: CJK ideographs, kana,
+/// Hangul, fullwidth forms and most emoji. (Ambiguous-width symbols, like
+/// the app's own ✦ ● ♪, are drawn narrow by Western terminals.)
+pub fn is_wide(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x115F
+        | 0x2E80..=0x303E
+        | 0x3041..=0x33FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xA000..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F900..=0x1F9FF
+        | 0x20000..=0x3FFFD)
+}
+
+/// How many columns `s` takes on screen.
+pub fn display_width(s: &str) -> usize {
+    s.chars().map(|c| if is_wide(c) { 2 } else { 1 }).sum()
+}
+
 const BLANK: Cell = Cell {
     ch: ' ',
     style: Style::fg(INK),
@@ -142,15 +171,46 @@ impl Canvas {
                 break;
             }
             let ch = if ch.is_control() { ' ' } else { ch };
-            self.cells[y as usize * self.w as usize + cx as usize] = Cell { ch, style };
-            cx += 1;
+            if is_wide(ch) {
+                if cx + 1 >= self.w {
+                    self.put(cx, y, Cell { ch: ' ', style });
+                    cx += 1;
+                    break;
+                }
+                self.put(cx, y, Cell { ch, style });
+                self.put(
+                    cx + 1,
+                    y,
+                    Cell {
+                        ch: WIDE_PAD,
+                        style,
+                    },
+                );
+                cx += 2;
+            } else {
+                self.put(cx, y, Cell { ch, style });
+                cx += 1;
+            }
         }
         cx
     }
 
+    /// Set one cell, blanking the other half of any wide character it cuts.
+    fn put(&mut self, x: u16, y: u16, cell: Cell) {
+        let row = y as usize * self.w as usize;
+        let i = row + x as usize;
+        if self.cells[i].ch == WIDE_PAD && cell.ch != WIDE_PAD && x > 0 {
+            self.cells[i - 1].ch = ' ';
+        }
+        if x + 1 < self.w && self.cells[i + 1].ch == WIDE_PAD && !is_wide(cell.ch) {
+            self.cells[i + 1].ch = ' ';
+        }
+        self.cells[i] = cell;
+    }
+
     /// Centre `text` on row `y`.
     pub fn center(&mut self, y: u16, text: &str, style: Style) {
-        let n = text.chars().count() as u16;
+        let n = display_width(text) as u16;
         self.text(self.w.saturating_sub(n) / 2, y, text, style);
     }
 
@@ -158,13 +218,19 @@ impl Canvas {
     /// Text wider than the columns is cut short with "…" rather than
     /// spilling over whatever frame surrounds them.
     pub fn center_in(&mut self, x: u16, w: u16, y: u16, text: &str, style: Style) {
-        let n = text.chars().count();
+        let n = display_width(text);
         if n > w as usize {
-            let cut: String = text
-                .chars()
-                .take((w as usize).saturating_sub(1))
-                .chain(std::iter::once('…'))
-                .collect();
+            let mut cut = String::new();
+            let mut used = 0;
+            for ch in text.chars() {
+                let cw = if is_wide(ch) { 2 } else { 1 };
+                if used + cw + 1 > w as usize {
+                    break;
+                }
+                cut.push(ch);
+                used += cw;
+            }
+            cut.push('…');
             self.text(x, y, &cut, style);
             return;
         }
@@ -365,7 +431,8 @@ impl Term {
                 let i = y as usize * c.w as usize + x as usize;
                 let cell = c.cells[i];
                 let changed = full || self.prev.as_ref().is_some_and(|p| p.cells[i] != cell);
-                if !changed {
+                // The right half of a wide character: drawn with its left half.
+                if !changed || cell.ch == WIDE_PAD {
                     x += 1;
                     continue;
                 }
@@ -759,6 +826,33 @@ mod tests {
         c.center_in(2, 10, 0, "short", Style::fg(INK));
         let row: String = c.cells.iter().map(|cell| cell.ch).collect();
         assert_eq!(row, "    short           ");
+    }
+
+    #[test]
+    fn wide_characters_take_two_cells_and_never_leave_halves() {
+        let mut c = Canvas::new(10, 1);
+        let end = c.text(1, 0, "名前ab", Style::fg(INK));
+        assert_eq!(end, 7);
+        let row: Vec<char> = c.cells.iter().map(|cell| cell.ch).collect();
+        assert_eq!(
+            row,
+            [' ', '名', WIDE_PAD, '前', WIDE_PAD, 'a', 'b', ' ', ' ', ' ']
+        );
+        // Writing over half of a wide character blanks the other half.
+        c.text(2, 0, "x", Style::fg(INK));
+        c.text(3, 0, "y", Style::fg(INK));
+        let row: String = c
+            .cells
+            .iter()
+            .map(|cell| if cell.ch == WIDE_PAD { '|' } else { cell.ch })
+            .collect();
+        assert_eq!(row, "  xy ab   ");
+        // No room for a wide character at the last column.
+        let mut c = Canvas::new(3, 1);
+        assert_eq!(c.text(0, 0, "ab名", Style::fg(INK)), 3);
+        assert_eq!(c.cells[2].ch, ' ');
+        assert_eq!(display_width("名前 ok"), 7);
+        assert!(!is_wide('✦') && !is_wide('●') && !is_wide('a'));
     }
 
     #[test]
