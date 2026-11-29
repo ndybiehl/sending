@@ -10,6 +10,19 @@ pub const KEY_LEN: usize = 32;
 /// One-time join secret carried in a join code (`...#<token>`).
 pub type JoinToken = [u8; JOIN_TOKEN_LEN];
 pub const JOIN_TOKEN_LEN: usize = 16;
+
+/// What a listener keeps of a join code it issued: a one-way digest, enough
+/// to recognise the code when someone presents it but useless to anyone who
+/// copies the listener's files.
+pub type JoinDigest = [u8; 32];
+
+pub fn join_digest(token: &JoinToken) -> JoinDigest {
+    let mut h = Blake2s256::new();
+    h.update(crate::APP_NAME.as_bytes());
+    h.update(b"/join-code/v1");
+    h.update(token);
+    h.finalize().into()
+}
 const CHECKSUM_LEN: usize = 2;
 
 /// Longest address list an invite may carry (several addresses plus a relay).

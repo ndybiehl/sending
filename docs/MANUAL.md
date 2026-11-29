@@ -776,7 +776,9 @@ into UDP packets.
    days, are deleted the moment they're used, and are compared in constant
    time. A code is used up by whoever presents it, even someone already in
    your party. Callers with a wrong or missing code get the same silence as
-   any stranger. Codes are stored in `join-codes.txt`, readable only by you.
+   any stranger. Only a one-way digest of each unused code is kept (in
+   `join-codes.txt`, readable only by you), so a copy of your config folder
+   can't be used to join you.
 4. **Bound to this app and version.** Every handshake mixes in the app name
    and protocol version, so messages from another program (or another
    version of this one) can never be confused with a Sending call.

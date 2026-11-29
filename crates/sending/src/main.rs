@@ -346,7 +346,7 @@ fn main() -> Result<()> {
             let token = if plain {
                 None
             } else {
-                Some(home.new_join_token()?)
+                Some(home.new_join_token(&me.public)?)
             };
             let invite = Invite {
                 id: me.public,

@@ -46,7 +46,9 @@ follows it.
 ### Join codes
 
 `#<code>` on an invite is 16 random bytes in lowercase base32. The issuer
-stores unused codes for 7 days; a caller presenting one in HS1 is admitted
+stores unused codes for 7 days, but only as `BLAKE2s("<app>" || "/join-code/v1"
+|| code)` plus the code's relay room (both one-way), so its files can't be used
+to join; a caller presenting one in HS1 is admitted
 once even if not on the allow-list, after which the app adds them as a contact
 and deletes the code. Contacts are always saved without the code.
 

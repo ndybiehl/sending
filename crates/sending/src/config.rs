@@ -2,7 +2,8 @@
 //! sheet. Nothing else is stored (no call history, no logs).
 
 use anyhow::{bail, Context, Result};
-use sending_proto::identity::{Identity, Invite, JoinToken};
+use sending_proto::identity::{join_digest, Identity, Invite, JoinDigest, JoinToken, PublicId};
+use sending_proto::relay::join_room;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,15 +19,29 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn decode_hex16(s: &str) -> Option<JoinToken> {
-    if s.len() != 32 {
+fn decode_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != 2 * N {
         return None;
     }
-    let mut t = [0u8; 16];
+    let mut t = [0u8; N];
     for (i, b) in t.iter_mut().enumerate() {
         *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
     }
     Some(t)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// What we keep of a join code we issued. Never the code itself: a digest
+/// to recognise it by, and the relay room to wait for its holder in (a
+/// one-way hash of it too). Someone who copies `join-codes.txt` can't use
+/// an unspent code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JoinCode {
+    pub digest: JoinDigest,
+    pub room: [u8; 32],
 }
 
 pub struct Home {
@@ -37,6 +52,14 @@ pub struct Home {
 pub struct Contact {
     pub name: String,
     pub invite: Invite,
+}
+
+/// What to store for join code `t` issued by `me`.
+fn stored_code(me: &PublicId, t: &JoinToken) -> JoinCode {
+    JoinCode {
+        digest: join_digest(t),
+        room: join_room(me, t),
+    }
 }
 
 /// Write a file only you can read (mode 600 on Unix), atomically: the new
@@ -291,62 +314,80 @@ impl Home {
         self.dir.join("join-codes.txt")
     }
 
-    /// Issue a one-time join code. It stays valid until used or
-    /// `JOIN_CODE_TTL` passes. Stored mode 600 next to your identity.
-    pub fn new_join_token(&self) -> Result<JoinToken> {
+    /// Issue a one-time join code for an invite from `me`. It stays valid
+    /// until used or `JOIN_CODE_TTL` passes. Only its digest and relay room
+    /// are stored (mode 600); the code itself exists only in the invite.
+    pub fn new_join_token(&self, me: &PublicId) -> Result<JoinToken> {
         let mut t = [0u8; 16];
         getrandom::fill(&mut t).map_err(|e| anyhow::anyhow!("random: {e}"))?;
-        let mut all = self.join_token_entries()?;
-        all.push((t, now_secs()));
-        self.write_join_tokens(&all)?;
+        let mut all = self.join_code_entries(me)?;
+        all.push((stored_code(me, &t), now_secs()));
+        self.write_join_codes(&all)?;
         Ok(t)
     }
 
-    /// Join codes that are still valid.
-    pub fn join_tokens(&self) -> Result<Vec<JoinToken>> {
+    /// Join codes (as stored) that are still valid.
+    pub fn join_codes(&self, me: &PublicId) -> Result<Vec<JoinCode>> {
         Ok(self
-            .join_token_entries()?
+            .join_code_entries(me)?
             .into_iter()
-            .map(|(t, _)| t)
+            .map(|(c, _)| c)
             .collect())
     }
 
-    /// Mark a join code as used: it never works again.
-    pub fn use_join_token(&self, t: &JoinToken) -> Result<()> {
-        let mut all = self.join_token_entries()?;
-        all.retain(|(k, _)| k != t);
-        self.write_join_tokens(&all)
+    /// Mark the join code someone presented as used: it never works again.
+    pub fn use_join_token(&self, me: &PublicId, t: &JoinToken) -> Result<()> {
+        let d = join_digest(t);
+        let mut all = self.join_code_entries(me)?;
+        all.retain(|(c, _)| c.digest != d);
+        self.write_join_codes(&all)
     }
 
-    fn join_token_entries(&self) -> Result<Vec<(JoinToken, u64)>> {
+    /// Valid entries, upgrading files from before digests (which held the
+    /// codes themselves) the first time they are read.
+    fn join_code_entries(&self, me: &PublicId) -> Result<Vec<(JoinCode, u64)>> {
         let p = self.join_codes_path();
         if !p.exists() {
             return Ok(Vec::new());
         }
         let now = now_secs();
         let mut out = Vec::new();
+        let mut had_raw = false;
         for line in fs::read_to_string(&p)?.lines() {
-            let mut it = line.split_whitespace();
-            let (Some(hex), Some(at)) = (it.next(), it.next()) else {
-                continue;
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let entry = match f.as_slice() {
+                [d, r, at] => match (decode_hex::<32>(d), decode_hex::<32>(r), at.parse()) {
+                    (Some(digest), Some(room), Ok(at)) => Some((JoinCode { digest, room }, at)),
+                    _ => None,
+                },
+                // Older format: the code itself, then the time.
+                [t, at] => match (decode_hex::<16>(t), at.parse()) {
+                    (Some(t), Ok(at)) => {
+                        had_raw = true;
+                        Some((stored_code(me, &t), at))
+                    }
+                    _ => None,
+                },
+                _ => None,
             };
-            let (Some(t), Ok(at)) = (decode_hex16(hex), at.parse::<u64>()) else {
-                continue;
-            };
-            if now.saturating_sub(at) < JOIN_CODE_TTL.as_secs() {
-                out.push((t, at));
+            if let Some((c, at)) = entry {
+                if now.saturating_sub(at) < JOIN_CODE_TTL.as_secs() {
+                    out.push((c, at));
+                }
             }
+        }
+        if had_raw {
+            self.write_join_codes(&out)?;
         }
         Ok(out)
     }
 
-    fn write_join_tokens(&self, all: &[(JoinToken, u64)]) -> Result<()> {
-        let mut s = String::from("# one-time join codes you have issued: code unix-time\n");
-        for (t, at) in all {
-            for b in t {
-                s.push_str(&format!("{b:02x}"));
-            }
-            s.push_str(&format!(" {at}\n"));
+    fn write_join_codes(&self, all: &[(JoinCode, u64)]) -> Result<()> {
+        let mut s = String::from(
+            "# one-time join codes you have issued (digests only): digest relay-room unix-time\n",
+        );
+        for (c, at) in all {
+            s.push_str(&format!("{} {} {at}\n", hex(&c.digest), hex(&c.room)));
         }
         write_private(&self.join_codes_path(), &s)
     }
@@ -450,13 +491,61 @@ mod tests {
         assert_eq!(h.resolve("bob").unwrap().1.token, None);
 
         // Join codes: issued, listed, used once.
-        let t = h.new_join_token().unwrap();
-        assert_eq!(h.join_tokens().unwrap(), vec![t]);
-        h.use_join_token(&t).unwrap();
-        assert!(h.join_tokens().unwrap().is_empty());
+        let me = a.public;
+        let t = h.new_join_token(&me).unwrap();
+        assert_eq!(
+            h.join_codes(&me).unwrap(),
+            vec![JoinCode {
+                digest: join_digest(&t),
+                room: join_room(&me, &t),
+            }]
+        );
+        // The code itself is never written down.
+        let file = fs::read_to_string(dir.join("join-codes.txt")).unwrap();
+        assert!(!file.contains(&hex(&t)), "raw join code on disk");
+        h.use_join_token(&me, &t).unwrap();
+        assert!(h.join_codes(&me).unwrap().is_empty());
         assert_eq!(h.unique_contact_name("bob").unwrap(), "bob-2");
         assert_eq!(h.unique_contact_name("Sir Scott!").unwrap(), "SirScott");
         assert_eq!(h.unique_contact_name("!!!").unwrap(), "friend");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn old_join_code_files_are_upgraded_to_digests() {
+        let dir = std::env::temp_dir().join(format!(
+            "{}-test-joincodes-{}",
+            crate::APP_NAME,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let h = Home::new(Some(dir.clone())).unwrap();
+        let me = Identity::generate().public;
+        let (t1, t2) = ([1u8; 16], [2u8; 16]);
+        let stale = now_secs() - JOIN_CODE_TTL.as_secs() - 10;
+        fs::write(
+            dir.join("join-codes.txt"),
+            format!(
+                "# one-time join codes you have issued: code unix-time\n{} {}\n{} {}\n",
+                hex(&t1),
+                now_secs(),
+                hex(&t2),
+                stale
+            ),
+        )
+        .unwrap();
+        let codes = h.join_codes(&me).unwrap();
+        assert_eq!(codes.len(), 1, "the expired one is dropped");
+        assert_eq!(codes[0].digest, join_digest(&t1));
+        assert_eq!(codes[0].room, join_room(&me, &t1));
+        let file = fs::read_to_string(dir.join("join-codes.txt")).unwrap();
+        assert!(
+            !file.contains(&hex(&t1)),
+            "upgraded file still has the code"
+        );
+        // Spending still works after the upgrade.
+        h.use_join_token(&me, &t1).unwrap();
+        assert!(h.join_codes(&me).unwrap().is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 

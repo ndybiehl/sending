@@ -11,7 +11,9 @@
 //!   authenticated transport packet, which a replayer cannot produce.
 
 use crate::file::FileMsg;
-use crate::identity::{is_weak_key, Identity, JoinToken, PublicId, JOIN_TOKEN_LEN, KEY_LEN};
+use crate::identity::{
+    is_weak_key, join_digest, Identity, JoinDigest, JoinToken, PublicId, JOIN_TOKEN_LEN, KEY_LEN,
+};
 use crate::packet::{self, inner, MAX_PACKET, NONCE_LEN, TAG_LEN};
 use crate::relay::{COOKIE_LEN, SEEN_TAG_LEN};
 use crate::replay::ReplayWindow;
@@ -565,8 +567,9 @@ impl Connection {
     }
 
     /// Like [`Connection::accept_cancellable`], and also lets in a caller who
-    /// is not on `allow` if they present one of `tokens` (one-time join
-    /// codes). The caller learns nothing unless their code matches: wrong or
+    /// is not on `allow` if they present one of the join codes whose
+    /// digests ([`join_digest`]) are in `tokens`. The caller learns nothing
+    /// unless their code matches: wrong or
     /// missing codes get the same silence as any stranger. Check
     /// `joined_with` on the result to see which code was used.
     #[allow(clippy::too_many_arguments)]
@@ -574,7 +577,7 @@ impl Connection {
         socket: Arc<UdpSocket>,
         me: &Identity,
         allow: &[PublicId],
-        tokens: &[JoinToken],
+        tokens: &[JoinDigest],
         route: Option<Route>,
         punch: &[SocketAddr],
         timeout: Option<Duration>,
@@ -599,7 +602,7 @@ impl Connection {
         socket: Arc<UdpSocket>,
         me: &Identity,
         allow: &[PublicId],
-        tokens: &[JoinToken],
+        tokens: &[JoinDigest],
         relay: Option<RelayRooms>,
         punch: &[SocketAddr],
         timeout: Option<Duration>,
@@ -627,7 +630,7 @@ impl Connection {
         inbox: &Handshakes,
         me: &Identity,
         allow: &[PublicId],
-        tokens: &[JoinToken],
+        tokens: &[JoinDigest],
         relay: Option<RelayRooms>,
         timeout: Option<Duration>,
         cancel: &AtomicBool,
@@ -654,7 +657,7 @@ impl Connection {
         inbox: &Handshakes,
         me: &Identity,
         allow: &dyn Fn(&PublicId) -> bool,
-        tokens: &[JoinToken],
+        tokens: &[JoinDigest],
         relay: Option<RelayRooms>,
         timeout: Option<Duration>,
         cancel: &AtomicBool,
@@ -678,7 +681,7 @@ impl Connection {
         inbox: Option<&Handshakes>,
         me: &Identity,
         allow: &dyn Fn(&PublicId) -> bool,
-        tokens: &[JoinToken],
+        tokens: &[JoinDigest],
         relay: Option<RelayRooms>,
         punch: &[SocketAddr],
         timeout: Option<Duration>,
@@ -816,7 +819,9 @@ impl Connection {
                     let joined_with = if pn == 8 + JOIN_TOKEN_LEN {
                         let mut t = [0u8; JOIN_TOKEN_LEN];
                         t.copy_from_slice(&payload[8..8 + JOIN_TOKEN_LEN]);
-                        tokens.iter().find(|k| ct_eq(k.as_slice(), &t)).copied()
+                        // Only digests are kept; compare in constant time.
+                        let d = join_digest(&t);
+                        tokens.iter().any(|k| ct_eq(k, &d)).then_some(t)
                     } else if pn == 8 {
                         None
                     } else {

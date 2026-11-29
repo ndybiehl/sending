@@ -10,7 +10,7 @@
 
 use crate::call::{Call, CallEvent, Controls};
 use crate::codec::DEFAULT_BITRATE;
-use crate::config::{Contact, Home};
+use crate::config::{Contact, Home, JoinCode};
 use crate::creation::{draw_backdrop, panel, show_sheet};
 use crate::hero::{self, runes, Dice, Hero, OsDice, PeerCard};
 use crate::portmap;
@@ -18,7 +18,7 @@ use crate::tui::*;
 use crate::{audio, APP_NAME};
 use anyhow::{bail, Context, Result};
 use crossterm::event::{KeyCode, KeyEventKind};
-use sending_proto::identity::{safety_number, Identity, Invite, PublicId};
+use sending_proto::identity::{join_digest, safety_number, Identity, Invite, PublicId};
 use sending_proto::relay::{join_room, room_id};
 use sending_proto::session::{Connection, RelayRooms, Route};
 use sending_proto::DEFAULT_PORT;
@@ -440,7 +440,7 @@ fn draw_tavern(
 /// The "invite a friend" screen. Issues a one-time join code and shows the
 /// two lines to send. Returns true if the user wants to start waiting now.
 fn invite_friend(term: &mut Term, home: &Home, me: &Identity) -> Result<bool> {
-    let token = home.new_join_token()?;
+    let token = home.new_join_token(&me.public)?;
     // Ask the router to open the port while this screen is up, to learn
     // whether a public address can go in the code.
     let router = portmap::open_in_background(DEFAULT_PORT);
@@ -948,10 +948,11 @@ pub fn attune(
     // One-time join codes you've handed out also get in (only when listening
     // for everyone, not for a chosen few).
     let tokens = if from.is_empty() {
-        home.join_tokens()?
+        home.join_codes(&me.public)?
     } else {
         Vec::new()
     };
+    let digests = digests_of(&tokens);
     if allowed.is_empty() && tokens.is_empty() {
         bail!("your party is empty; invite a friend first (press i in the tavern)");
     }
@@ -1053,7 +1054,7 @@ pub fn attune(
         ],
         &extra,
         Some(cancel),
-        move || Connection::accept_multi(sock, &me2, &ids, &tokens, rooms, &punch, None, &cancel2),
+        move || Connection::accept_multi(sock, &me2, &ids, &digests, rooms, &punch, None, &cancel2),
     )?;
     let mut res = res;
     let mut link = Link::from(settings);
@@ -1067,7 +1068,7 @@ pub fn attune(
         // A join code works once, whoever presents it: even a friend who is
         // already in your party spends it, so nobody else can use it later.
         if let Some(t) = &conn.joined_with {
-            home.use_join_token(t)?;
+            home.use_join_token(&me.public, t)?;
         }
         let known = home
             .contacts()?
@@ -1088,9 +1089,10 @@ pub fn attune(
         let peer = conn.remote;
         let mut host = host_base.clone();
         // The code this person used is spent; others still work.
-        host.tokens.retain(|t| Some(*t) != conn.joined_with);
-        host.tokens
-            .retain(|t| home.join_tokens().unwrap_or_default().contains(t));
+        let spent = conn.joined_with.as_ref().map(join_digest);
+        host.tokens.retain(|c| Some(c.digest) != spent);
+        let valid = home.join_codes(&me.public).unwrap_or_default();
+        host.tokens.retain(|c| valid.contains(c));
         match call_screen(
             term,
             home,
@@ -1120,12 +1122,14 @@ pub fn attune(
         let cancel2 = cancel.clone();
         let me2 = Arc::clone(me);
         let back = host_base.clone();
-        let tokens_now: Vec<_> = back
+        let valid = home.join_codes(&me.public).unwrap_or_default();
+        let tokens_now: Vec<JoinCode> = back
             .tokens
             .iter()
-            .filter(|t| home.join_tokens().unwrap_or_default().contains(t))
+            .filter(|c| valid.contains(c))
             .copied()
             .collect();
+        let digests_now = digests_of(&tokens_now);
         let allow_now = back.allowed_now();
         for id in &allow_now {
             back.remember(*id);
@@ -1146,7 +1150,7 @@ pub fn attune(
                     sock,
                     &me2,
                     &allow_now,
-                    &tokens_now,
+                    &digests_now,
                     rooms_now,
                     &[],
                     None,
@@ -1212,6 +1216,11 @@ impl Missive {
     }
 }
 
+/// The digests a listener compares presented join codes against.
+fn digests_of(codes: &[JoinCode]) -> Vec<sending_proto::identity::JoinDigest> {
+    codes.iter().map(|c| c.digest).collect()
+}
+
 /// What a host needs to keep letting people into an ongoing call, and back
 /// in after a drop.
 #[derive(Clone)]
@@ -1222,7 +1231,7 @@ pub struct HostSetup {
     /// able to come back after a drop). Shared by every clone.
     pub allow: Arc<std::sync::Mutex<Vec<PublicId>>>,
     /// Unused join codes (each works once).
-    pub tokens: Vec<sending_proto::identity::JoinToken>,
+    pub tokens: Vec<JoinCode>,
     /// The relay to wait on, if any.
     pub relay: Option<SocketAddr>,
     /// Listening for the whole party (not `--from` a few): the config
@@ -1269,7 +1278,7 @@ impl HostSetup {
     }
 
     /// Relay rooms to wait in: one per allowed person, one per join code.
-    pub fn rooms(&self, tokens: &[sending_proto::identity::JoinToken]) -> Option<RelayRooms> {
+    pub fn rooms(&self, tokens: &[JoinCode]) -> Option<RelayRooms> {
         let relay = self.relay?;
         let me = self.me.public;
         Some(RelayRooms {
@@ -1278,7 +1287,7 @@ impl HostSetup {
                 .allowed()
                 .iter()
                 .map(|id| room_id(&me, id))
-                .chain(tokens.iter().map(|t| join_room(&me, t)))
+                .chain(tokens.iter().map(|c| c.room))
                 .take(sending_proto::relay::MAX_ROOMS_PER_ADDR)
                 .collect(),
         })
@@ -1380,7 +1389,7 @@ fn call_screen(
                         &joins,
                         &h.me,
                         &|k| h.may_join(k),
-                        &tokens,
+                        &digests_of(&tokens),
                         h.rooms(&tokens),
                         None,
                         &ctl.stop,
@@ -1388,7 +1397,8 @@ fn call_screen(
                         Ok(c) => {
                             // A join code works once, even within one call.
                             if let Some(t) = c.joined_with {
-                                tokens.retain(|k| *k != t);
+                                let d = join_digest(&t);
+                                tokens.retain(|k| k.digest != d);
                             }
                             let who = c.remote;
                             if door.admit(c).is_ok() {
@@ -1498,7 +1508,9 @@ fn call_screen(
                 CallEvent::Joined { id, remote, code } => {
                     // Spent whoever used it (see `attune`).
                     if let Some(t) = code {
-                        let _ = home.use_join_token(&t);
+                        if let Some(h) = &host {
+                            let _ = home.use_join_token(&h.me.public, &t);
+                        }
                     }
                     let known = home
                         .contacts()
@@ -2417,7 +2429,11 @@ mod tests {
         let me = Arc::new(Identity::generate());
         let friend = Identity::generate().public;
         let joiner = Identity::generate().public;
-        let code = [7u8; 16];
+        let raw = [7u8; 16];
+        let code = JoinCode {
+            digest: join_digest(&raw),
+            room: join_room(&me.public, &raw),
+        };
         let relay: SocketAddr = "198.51.100.1:7601".parse().unwrap();
         let h = HostSetup {
             me: me.clone(),
@@ -2429,7 +2445,7 @@ mod tests {
         let rooms = h.rooms(&h.tokens).unwrap();
         assert_eq!(rooms.relay, relay);
         assert!(rooms.rooms.contains(&room_id(&me.public, &friend)));
-        assert!(rooms.rooms.contains(&join_room(&me.public, &code)));
+        assert!(rooms.rooms.contains(&join_room(&me.public, &raw)));
         // Someone who joined with the code (now spent) can come back: they're
         // allowed, and the host waits in their pair room on the relay.
         let later = h.clone();
@@ -2442,7 +2458,7 @@ mod tests {
         );
         let rooms = later.rooms(&[]).unwrap();
         assert!(rooms.rooms.contains(&room_id(&me.public, &joiner)));
-        assert!(!rooms.rooms.contains(&join_room(&me.public, &code)));
+        assert!(!rooms.rooms.contains(&join_room(&me.public, &raw)));
         // Never more rooms than the relay keeps per address.
         for _ in 0..100 {
             h.remember(Identity::generate().public);

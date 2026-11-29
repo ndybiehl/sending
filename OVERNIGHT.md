@@ -71,10 +71,9 @@ ignore tagged/cookie JOINs). Only a `--strict` relay requires new clients.
    X25519 operation. A MAC keyed by your public key would let the listener drop packets from
    anyone who doesn't know your key without DH, but it's an incompatible handshake change.
    The README already lists DoS as out of scope; I only removed the replay cost.
-3. **Join codes are stored raw** in `join-codes.txt` (mode 600). With a passphrase-sealed
-   identity, that file is the softest thing in the folder: a stolen copy lets someone use an
-   unspent code within 7 days. Storing only a hash would need the relay join room derived
-   from the hash too (incompatible with current clients for relayed joins).
+3. ~~Join codes stored raw~~: done after all (05:30). The host now keeps only a digest of
+   each code plus its relay room (both one-way), which needed no protocol change; old files
+   are upgraded on first read.
 4. **Safety numbers depend only on the static keys**, so they can be ground offline; the fix
    tonight is guidance (six groups). A stronger design would make the comparison string
    depend on each call's handshake (ZRTP-style short authentication string) or use a
@@ -318,3 +317,14 @@ which older guests ignore.
   answered meanwhile, they got a call with nobody on it (connected, then silent, then a
   reconnect loop). The caller's handshake is now cancellable and stops within a poll
   interval; RECONNECTING no longer freezes for 3 s on Esc. Test included.
+
+### 05:25 — Reconnect XP, join codes at rest
+
+- A reconnect now continues the same casting: same opening d20 (no second tumble), and later
+  segments earn time XP only. Before, every reconnect counted as a new cast with a fresh
+  natural-20 chance, so a flaky line farmed XP.
+- **Join codes are no longer stored in the clear**: `join-codes.txt` keeps
+  `BLAKE2s(app || "/join-code/v1" || code)` and the code's relay room; the listener compares
+  digests in constant time. Old files are upgraded on first read (test), and an end-to-end
+  join with a code works and spends it. No protocol change.
+- Threat model / manual: relay answer authentication and strict mode.
