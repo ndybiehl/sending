@@ -525,6 +525,14 @@ fn doctor(
 ) -> Result<()> {
     use std::io::Write;
     let line = |what: &str, mark: &str, text: &str| println!("{what:<10} {mark} {text}");
+    line(
+        "Version",
+        "✓",
+        &format!(
+            "{APP_NAME} {VERSION}: friends need protocol {} too",
+            sending_proto::PROTOCOL_VERSION
+        ),
+    );
     let sealed = home.identity_is_sealed().unwrap_or(false);
     line(
         "Identity",
