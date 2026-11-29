@@ -19,8 +19,8 @@ use crate::{audio, APP_NAME};
 use anyhow::{bail, Context, Result};
 use crossterm::event::{KeyCode, KeyEventKind};
 use sending_proto::identity::{safety_number, Identity, Invite, PublicId};
-use sending_proto::relay::room_id;
-use sending_proto::session::{Connection, Route};
+use sending_proto::relay::{join_room, room_id};
+use sending_proto::session::{Connection, RelayRooms, Route};
 use sending_proto::DEFAULT_PORT;
 use std::collections::VecDeque;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
@@ -33,6 +33,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 pub struct CallSettings {
     pub ptt: bool,
+    /// The key you hold to talk in push-to-talk mode.
+    pub ptt_key: KeyCode,
     pub input: Option<String>,
     pub output: Option<String>,
     pub denoise: bool,
@@ -56,7 +58,8 @@ pub struct CallSettings {
 impl Default for CallSettings {
     fn default() -> Self {
         CallSettings {
-            ptt: false,
+            ptt: true,
+            ptt_key: KeyCode::Char(' '),
             input: None,
             output: None,
             denoise: true,
@@ -142,6 +145,47 @@ pub fn my_addresses(port: u16, public: Option<std::net::SocketAddrV4>) -> Vec<St
         }
     }
     out
+}
+
+/// Fill in preferences saved in your config folder (push-to-talk key).
+pub fn apply_prefs(home: &Home, settings: &mut CallSettings) {
+    if let Some(k) = home.ptt_key().as_deref().and_then(parse_key) {
+        settings.ptt_key = k;
+    }
+}
+
+/// Which relay to use: the one given for this call, else the one in their
+/// invite, else your own default (`sending relay host:port`).
+fn relay_for(settings: &CallSettings, home: &Home, invite: Option<&Invite>) -> Option<String> {
+    settings
+        .relay
+        .clone()
+        .or_else(|| invite.and_then(Invite::relay))
+        .or_else(|| home.default_relay().ok().flatten())
+}
+
+/// Addresses for an invite, plus `relay=host:port` if you have a relay.
+pub fn invite_addresses(
+    home: &Home,
+    port: u16,
+    public: Option<std::net::SocketAddrV4>,
+) -> Vec<String> {
+    let mut a = my_addresses(port, public);
+    if let Ok(Some(r)) = home.default_relay() {
+        a.push(format!("relay={r}"));
+    }
+    a
+}
+
+/// How the call is travelling, for the header line.
+fn route_label(conn: &Connection) -> String {
+    if conn.is_punched() {
+        "direct (punched through the relay)".into()
+    } else if conn.is_relayed() {
+        "via your relay (trying for direct)".into()
+    } else {
+        format!("direct {}", conn.peer_addr())
+    }
 }
 
 /// The one line a friend runs to install Sending (Mac or Linux).
@@ -381,7 +425,7 @@ fn invite_friend(term: &mut Term, home: &Home, me: &Identity) -> Result<bool> {
             portmap::Status::Open(o) if !o.behind_cgnat() => o.public,
             _ => None,
         };
-        let addrs = my_addresses(DEFAULT_PORT, public);
+        let addrs = invite_addresses(home, DEFAULT_PORT, public);
         let code = Invite {
             id: me.public,
             addr: (!addrs.is_empty()).then(|| addrs.join(",")),
@@ -700,10 +744,15 @@ pub fn cast(
         .into_iter()
         .map(|a| map_for(&sock, a))
         .collect();
-    let relay = match &settings.relay {
+    let relay_host = relay_for(settings, home, Some(&invite));
+    let relay = match &relay_host {
         Some(r) => Some(Route::Relay {
             relay: map_for(&sock, resolve(r, 7601)?),
-            room: room_id(&me.public, &invite.id),
+            // A join code has its own relay room; friends share a pair room.
+            room: match &invite.token {
+                Some(t) => join_room(&invite.id, t),
+                None => room_id(&me.public, &invite.id),
+            },
         }),
         None if targets.is_empty() => bail!(
             "{name}'s invite has no address; ask them to make a new one (press i in their tavern), or use --relay"
@@ -723,13 +772,16 @@ pub fn cast(
         ],
         &|| None,
         None,
-        move || match relay {
-            Some(route) => {
-                Connection::connect_with(sock, &me2, id, route, Duration::from_secs(20), token)
-            }
-            None => {
-                Connection::connect_any(sock, &me2, id, targets, Duration::from_secs(20), token)
-            }
+        move || {
+            Connection::connect_paths(
+                sock,
+                &me2,
+                id,
+                targets,
+                relay,
+                Duration::from_secs(20),
+                token,
+            )
         },
     )?;
     let mut conn = match res {
@@ -771,13 +823,13 @@ pub fn cast(
         if !targets.contains(&last) {
             targets.push(last);
         }
-        let relay = settings.relay.as_ref().map(|_| Route::Relay {
-            relay: map_for(
-                &sock,
-                resolve(settings.relay.as_ref().unwrap(), 7601).unwrap_or(last),
-            ),
-            room: room_id(&me.public, &invite.id),
-        });
+        let relay = relay_host
+            .as_ref()
+            .and_then(|r| resolve(r, 7601).ok())
+            .map(|r| Route::Relay {
+                relay: map_for(&sock, r),
+                room: room_id(&me.public, &invite.id),
+            });
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel2 = cancel.clone();
         let me2 = Arc::clone(me);
@@ -793,24 +845,15 @@ pub fn cast(
             &|| None,
             Some(cancel),
             move || loop {
-                let r = match &relay {
-                    Some(route) => Connection::connect_with(
-                        sock.clone(),
-                        &me2,
-                        id,
-                        route.clone(),
-                        Duration::from_secs(3),
-                        None,
-                    ),
-                    None => Connection::connect_any(
-                        sock.clone(),
-                        &me2,
-                        id,
-                        targets.clone(),
-                        Duration::from_secs(3),
-                        None,
-                    ),
-                };
+                let r = Connection::connect_paths(
+                    sock.clone(),
+                    &me2,
+                    id,
+                    targets.clone(),
+                    relay.clone(),
+                    Duration::from_secs(3),
+                    None,
+                );
                 match r {
                     Err(sending_proto::session::SessionError::Timeout)
                         if !cancel2.load(Ordering::Relaxed) => {}
@@ -867,14 +910,21 @@ pub fn attune(
         .iter()
         .map(|p| resolve(p, DEFAULT_PORT).map(|a| map_for(&sock, a)))
         .collect::<Result<_>>()?;
-    let route = match &settings.relay {
-        Some(r) if ids.len() == 1 => Some(Route::Relay {
-            relay: map_for(&sock, resolve(r, 7601)?),
-            room: room_id(&me.public, &ids[0]),
-        }),
-        Some(_) => bail!("--relay needs exactly one --from contact"),
+    // With a relay, wait there too: one room per friend and per join code.
+    let relay_host = relay_for(settings, home, None);
+    let relay_addr = match &relay_host {
+        Some(r) => Some(map_for(&sock, resolve(r, 7601)?)),
         None => None,
     };
+    let rooms = relay_addr.map(|relay| RelayRooms {
+        relay,
+        rooms: ids
+            .iter()
+            .map(|id| room_id(&me.public, id))
+            .chain(tokens.iter().map(|t| join_room(&me.public, t)))
+            .take(sending_proto::relay::MAX_ROOMS_PER_ADDR)
+            .collect(),
+    });
     let local = sock.local_addr()?;
     let mut names = allowed
         .iter()
@@ -894,7 +944,8 @@ pub fn attune(
         };
     }
     // Ask the router to forward the port while we wait (and during the call).
-    let router = (settings.relay.is_none() && settings.open_router_port)
+    let router = settings
+        .open_router_port
         .then(|| portmap::open_in_background(local.port()));
     let router_status = router.as_ref().map(|r| r.status.clone());
     let extra = move || -> Option<String> {
@@ -934,7 +985,7 @@ pub fn attune(
         ],
         &extra,
         Some(cancel),
-        move || Connection::accept_with(sock, &me2, &ids, &tokens, route, &punch, None, &cancel2),
+        move || Connection::accept_multi(sock, &me2, &ids, &tokens, rooms, &punch, None, &cancel2),
     )?;
     let mut res = res;
     let mut link = Link::from(settings);
@@ -994,7 +1045,13 @@ pub fn attune(
             ],
             &extra,
             Some(cancel),
-            move || Connection::accept_with(sock, &me2, &[peer], &[], None, &[], None, &cancel2),
+            move || {
+                let rooms = relay_addr.map(|relay| RelayRooms {
+                    relay,
+                    rooms: vec![room_id(&me2.public, &peer)],
+                });
+                Connection::accept_multi(sock, &me2, &[peer], &[], rooms, &[], None, &cancel2)
+            },
         )?;
     };
     drop(router); // closes the router port again
@@ -1014,7 +1071,9 @@ pub struct Link {
 impl Link {
     pub fn from(settings: &CallSettings) -> Self {
         Link {
-            muted: settings.start_muted,
+            // Push-to-talk already keeps the mic off until you hold the key,
+            // so a second "mute" would only get in the way.
+            muted: settings.start_muted && !settings.ptt,
             deafened: settings.start_deafened,
         }
     }
@@ -1116,15 +1175,6 @@ fn call_screen(
     let started = Instant::now();
     let sn = call.conn.safety_number();
     let seal = runes(&sn);
-    let route = format!(
-        "{} {}",
-        if call.conn.is_relayed() {
-            "via a courier (relay)"
-        } else {
-            "direct"
-        },
-        call.conn.peer_addr()
-    );
     let mut peer: Option<PeerCard> = None;
     let mut log: VecDeque<Missive> = VecDeque::new();
     let mut typing: Option<Field> = None;
@@ -1213,6 +1263,7 @@ fn call_screen(
             break Some("The spell ends.".into());
         }
 
+        let route = route_label(&call.conn);
         let mut c = term.canvas();
         draw_call(
             &mut c,
@@ -1232,6 +1283,8 @@ fn call_screen(
                 picking: picking.as_ref(),
                 devices: &devices,
                 hold_ptt: term.key_release,
+                ptt_key: key_name(settings.ptt_key),
+                ptt_code: settings.ptt_key,
                 tick,
             },
         );
@@ -1301,13 +1354,13 @@ fn call_screen(
         }
         let Input::Key(k) = input else { continue };
         match (k.code, k.kind) {
-            (KeyCode::Char(' '), KeyEventKind::Press) if term.key_release => {
+            (k, KeyEventKind::Press) if k == settings.ptt_key && term.key_release => {
                 controls.talk.store(true, Ordering::Relaxed)
             }
-            (KeyCode::Char(' '), KeyEventKind::Release) if term.key_release => {
+            (k, KeyEventKind::Release) if k == settings.ptt_key && term.key_release => {
                 controls.talk.store(false, Ordering::Relaxed)
             }
-            (KeyCode::Char(' '), KeyEventKind::Press) => Controls::toggle(&controls.talk),
+            (k, KeyEventKind::Press) if k == settings.ptt_key => Controls::toggle(&controls.talk),
             (_, KeyEventKind::Release) | (_, KeyEventKind::Repeat) => {}
             (KeyCode::Char('m'), _) => Controls::toggle(&controls.muted),
             (KeyCode::Char('v'), _) => Controls::toggle(&controls.ptt_mode),
@@ -1395,9 +1448,9 @@ fn draw_status_bars(c: &mut Canvas, x0: u16, y: u16, w: u16, v: &CallView) {
             Style::bold(Color::AnsiValue(16)).on(Color::AnsiValue(214)),
             "MIC READY".to_string(),
             if v.hold_ptt {
-                "hold space to talk · m to turn off".to_string()
+                format!("hold {} to talk · m to turn off", v.ptt_key)
             } else {
-                "tap space to talk · m to turn off".to_string()
+                format!("tap {} to talk · m to turn off", v.ptt_key)
             },
         )
     } else if talking || (v.tick / 4) % 2 == 0 {
@@ -1471,6 +1524,8 @@ struct CallView<'a> {
     picking: Option<&'a Field>,
     devices: &'a str,
     hold_ptt: bool,
+    ptt_key: String,
+    ptt_code: KeyCode,
     tick: u64,
 }
 
@@ -1785,7 +1840,7 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
         ];
         // A click can't be "held", so offer space as a button only where it toggles.
         if !v.hold_ptt {
-            items.push(("space", "talk on/off", KeyCode::Char(' ')));
+            items.push((v.ptt_key.as_str(), "talk on/off", v.ptt_code));
         }
         items.extend([
             ("e", "echo", KeyCode::Char('e')),

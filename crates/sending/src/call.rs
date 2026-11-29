@@ -146,13 +146,10 @@ impl Call {
                 let mut aec = crate::echo::EchoCanceller::new().ok();
                 let mut gate = VoiceGate::default();
                 let mut last_send = Instant::now();
-                let mut last_route = Instant::now();
                 let mut frames: u64 = 0;
                 while !ctl.stop.load(Ordering::Relaxed) {
-                    if conn.is_relayed() && last_route.elapsed() > Duration::from_secs(5) {
-                        let _ = conn.refresh_route();
-                        last_route = Instant::now();
-                    }
+                    // Relay upkeep and hole punching (no-op on direct calls).
+                    conn.tick();
                     let mut frame = match capture.recv_timeout(Duration::from_millis(100)) {
                         Ok(f) if f.len() == FRAME => f,
                         Ok(_) => continue,

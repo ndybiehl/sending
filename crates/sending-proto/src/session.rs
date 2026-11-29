@@ -61,7 +61,33 @@ impl Route {
         }
         Ok(())
     }
+    /// Frame a packet for this route (relayed packets carry their room).
+    fn frame(&self, pkt: &[u8]) -> Vec<u8> {
+        match self {
+            Route::Direct(_) => pkt.to_vec(),
+            Route::Relay { room, .. } => crate::relay::wrap(room, pkt),
+        }
+    }
 }
+
+/// Relay rooms to wait in while listening (one per friend or join code).
+#[derive(Clone, Debug)]
+pub struct RelayRooms {
+    pub relay: SocketAddr,
+    pub rooms: Vec<[u8; 32]>,
+}
+
+/// Hole-punching bookkeeping for a relayed connection.
+struct Punch {
+    last_join: Option<Instant>,
+    last_announce: Option<Instant>,
+    announced: u32,
+    last_probe: Option<Instant>,
+    fast_until: Instant,
+}
+
+/// How long the direct path may stay silent before we fall back to the relay.
+const DIRECT_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Things that arrive on an established connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +145,14 @@ pub struct Connection {
     /// by one instead of by the party list.
     pub joined_with: Option<JoinToken>,
     audio_seq: AtomicU64,
+    /// Relayed calls: a direct path that hole punching found, if any.
+    direct: Mutex<Option<SocketAddr>>,
+    last_direct_rx: Mutex<Option<Instant>>,
+    /// Our own public address, as the relay saw it.
+    seen_self: Mutex<Option<SocketAddr>>,
+    /// Where the peer says it can be reached directly (sent encrypted).
+    candidates: Mutex<Vec<SocketAddr>>,
+    punch: Mutex<Punch>,
 }
 
 impl Connection {
@@ -144,8 +178,29 @@ impl Connection {
         timeout: Duration,
         token: Option<JoinToken>,
     ) -> Result<Connection, SessionError> {
-        let targets = vec![route.target()];
-        Self::connect_inner(socket, me, remote, targets, Some(route), timeout, token)
+        match route {
+            Route::Direct(a) => {
+                Self::connect_inner(socket, me, remote, vec![a], None, timeout, token)
+            }
+            r @ Route::Relay { .. } => {
+                Self::connect_inner(socket, me, remote, Vec::new(), Some(r), timeout, token)
+            }
+        }
+    }
+
+    /// Try every direct address *and* (optionally) a relay at once; the
+    /// first path to answer wins. A relayed call then tries to punch through
+    /// to a direct path on its own (see [`Connection::tick`]).
+    pub fn connect_paths(
+        socket: Arc<UdpSocket>,
+        me: &Identity,
+        remote: PublicId,
+        targets: Vec<SocketAddr>,
+        relay: Option<Route>,
+        timeout: Duration,
+        token: Option<JoinToken>,
+    ) -> Result<Connection, SessionError> {
+        Self::connect_inner(socket, me, remote, targets, relay, timeout, token)
     }
 
     /// Call someone who may be reachable at any of several addresses (home
@@ -196,7 +251,8 @@ impl Connection {
             }
             if now >= next_send {
                 if let Some(r) = &route {
-                    r.send_join(&socket)?;
+                    let _ = r.send_join(&socket);
+                    let _ = socket.send_to(&r.frame(&msg), r.target());
                 }
                 for t in &targets {
                     // One unreachable address (wrong network family, no route)
@@ -219,15 +275,33 @@ impl Connection {
                 }
                 Err(e) => return Err(e.into()),
             };
-            if !targets.contains(&from) || len < 2 || buf[0] != packet::HS2 {
+            // Which path did this come in on?
+            let via_relay = match &route {
+                Some(Route::Relay { relay, room }) if from == *relay => {
+                    match crate::relay::unwrap(&buf[..len]) {
+                        Some((r, inner)) if r == *room => Some(inner.to_vec()),
+                        _ => continue, // SEEN, or another room
+                    }
+                }
+                _ => None,
+            };
+            let pkt: &[u8] = match &via_relay {
+                Some(inner) => inner,
+                None if targets.contains(&from) => &buf[..len],
+                None => continue,
+            };
+            if pkt.len() < 2 || pkt[0] != packet::HS2 {
                 continue;
             }
             let mut payload = [0u8; 64];
-            if hs.read_message(&buf[1..len], &mut payload).is_err() {
+            if hs.read_message(&pkt[1..], &mut payload).is_err() {
                 continue; // forged or corrupted; keep waiting
             }
             let transport = hs.into_stateless_transport_mode()?;
-            let route = route.unwrap_or(Route::Direct(from));
+            let route = match (via_relay.is_some(), route) {
+                (true, Some(r)) => r,
+                _ => Route::Direct(from),
+            };
             let conn = Connection::new(socket, from, route, transport, None, me.public, remote);
             // Prove liveness immediately so the callee can confirm the call.
             conn.send_inner(&[inner::KEEPALIVE])?;
@@ -281,6 +355,31 @@ impl Connection {
         timeout: Option<Duration>,
         cancel: &AtomicBool,
     ) -> Result<Connection, SessionError> {
+        let relay = match route {
+            Some(Route::Relay { relay, room }) => Some(RelayRooms {
+                relay,
+                rooms: vec![room],
+            }),
+            _ => None,
+        };
+        Self::accept_multi(socket, me, allow, tokens, relay, punch, timeout, cancel)
+    }
+
+    /// Wait for a call directly *and* through a relay at once, in every
+    /// room listed (one per friend, plus one per unused join code), all on
+    /// one socket. The relay tags packets with their room so replies go to
+    /// the right person.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_multi(
+        socket: Arc<UdpSocket>,
+        me: &Identity,
+        allow: &[PublicId],
+        tokens: &[JoinToken],
+        relay: Option<RelayRooms>,
+        punch: &[SocketAddr],
+        timeout: Option<Duration>,
+        cancel: &AtomicBool,
+    ) -> Result<Connection, SessionError> {
         let params: snow::params::NoiseParams = crate::NOISE_PARAMS.parse().expect("params");
         let prologue = crate::prologue();
         socket.set_read_timeout(Some(POLL))?;
@@ -296,8 +395,10 @@ impl Connection {
                 return Err(SessionError::Timeout);
             }
             if now >= next_tick {
-                if let Some(r) = &route {
-                    r.send_join(&socket)?;
+                if let Some(r) = &relay {
+                    for room in &r.rooms {
+                        let _ = socket.send_to(&crate::relay::join_packet(room), r.relay);
+                    }
                 }
                 for p in punch {
                     let mut filler = [0u8; 17];
@@ -326,16 +427,31 @@ impl Connection {
                 }
                 Err(e) => return Err(e.into()),
             };
-            if let Some(r) = &route {
-                if from != r.target() {
-                    continue;
+            // Relayed packets arrive tagged with their room; unwrap them.
+            let mut via: Option<[u8; 32]> = None;
+            let mut pkt: &[u8] = &buf[..len];
+            if let Some(r) = &relay {
+                if from == r.relay {
+                    match crate::relay::unwrap(pkt) {
+                        Some((room, inner)) if r.rooms.contains(&room) => {
+                            via = Some(room);
+                            pkt = inner;
+                        }
+                        _ => continue, // SEEN replies, unknown rooms
+                    }
                 }
             }
-            let pkt = &buf[..len];
+            let route_for = |via: Option<[u8; 32]>| match (via, &relay) {
+                (Some(room), Some(r)) => Route::Relay {
+                    relay: r.relay,
+                    room,
+                },
+                _ => Route::Direct(from),
+            };
             match pkt.first() {
                 Some(&packet::HS1) => {
                     if let Some((c, _)) = &pending {
-                        if c.handle_duplicate_hs1(pkt, from) {
+                        if c.handle_duplicate_hs1(pkt, from, &route_for(via)) {
                             continue;
                         }
                     }
@@ -370,9 +486,9 @@ impl Connection {
                     out[0] = packet::HS2;
                     let n = hs.write_message(&[], &mut out[1..])?;
                     out.truncate(1 + n);
-                    socket.send_to(&out, from)?;
+                    let r = route_for(via);
+                    let _ = socket.send_to(&r.frame(&out), from);
                     let transport = hs.into_stateless_transport_mode()?;
-                    let r = route.clone().unwrap_or(Route::Direct(from));
                     let mut c = Connection::new(
                         socket.clone(),
                         from,
@@ -388,17 +504,12 @@ impl Connection {
                 Some(&packet::DATA) => {
                     if let Some((c, _)) = &pending {
                         // Authenticated DATA proves the caller, whichever path
-                        // it took (a caller trying several addresses may get
-                        // through on more than one).
-                        let path_ok = match &c.route {
-                            Route::Relay { relay, .. } => from == *relay,
-                            Route::Direct(_) => true,
-                        };
-                        if path_ok && c.open(pkt).is_some() {
-                            let (c, _) = pending.take().unwrap();
-                            if matches!(c.route, Route::Direct(_)) {
-                                *c.peer_addr.lock().unwrap() = from;
-                            }
+                        // it took (a caller trying several paths may get
+                        // through on more than one); that path becomes the route.
+                        if c.open(pkt).is_some() {
+                            let (mut c, _) = pending.take().unwrap();
+                            c.route = route_for(via);
+                            *c.peer_addr.lock().unwrap() = from;
                             return Ok(c);
                         }
                     }
@@ -430,13 +541,25 @@ impl Connection {
             remote,
             joined_with: None,
             audio_seq: AtomicU64::new(0),
+            direct: Mutex::new(None),
+            last_direct_rx: Mutex::new(None),
+            seen_self: Mutex::new(None),
+            candidates: Mutex::new(Vec::new()),
+            punch: Mutex::new(Punch {
+                last_join: None,
+                last_announce: None,
+                announced: 0,
+                last_probe: None,
+                fast_until: Instant::now(),
+            }),
         }
     }
 
-    fn handle_duplicate_hs1(&self, pkt: &[u8], from: SocketAddr) -> bool {
+    /// Answer a retransmitted HS1 (on whichever path it came in).
+    fn handle_duplicate_hs1(&self, pkt: &[u8], from: SocketAddr, path: &Route) -> bool {
         if let Some((hs1, hs2)) = &self.hs_cache {
             if hs1.as_slice() == pkt {
-                let _ = self.socket.send_to(hs2, from);
+                let _ = self.socket.send_to(&path.frame(hs2), from);
                 return true;
             }
         }
@@ -465,8 +588,10 @@ impl Connection {
         Some(out)
     }
 
-    fn send_inner(&self, plaintext: &[u8]) -> Result<(), SessionError> {
-        if plaintext.len() + 1 + NONCE_LEN + TAG_LEN > MAX_PACKET {
+    /// Encrypt one inner message into a DATA packet.
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SessionError> {
+        // Room for the relay's 33-byte tag, too.
+        if plaintext.len() + 1 + NONCE_LEN + TAG_LEN + 33 > MAX_PACKET {
             return Err(SessionError::TooLarge);
         }
         let nonce = self.send_nonce.fetch_add(1, Ordering::Relaxed);
@@ -477,8 +602,19 @@ impl Connection {
             .transport
             .write_message(nonce, plaintext, &mut out[1 + NONCE_LEN..])?;
         out.truncate(1 + NONCE_LEN + n);
-        let to = *self.peer_addr.lock().unwrap();
-        match self.socket.send_to(&out, to) {
+        Ok(out)
+    }
+
+    fn send_inner(&self, plaintext: &[u8]) -> Result<(), SessionError> {
+        let out = self.seal(plaintext)?;
+        let direct = *self.direct.lock().unwrap();
+        let (bytes, to) = match (direct, &self.route) {
+            // Hole punching worked: skip the relay.
+            (Some(d), _) => (out, d),
+            (None, Route::Relay { relay, .. }) => (self.route.frame(&out), *relay),
+            (None, Route::Direct(_)) => (out, *self.peer_addr.lock().unwrap()),
+        };
+        match self.socket.send_to(&bytes, to) {
             Ok(_) => Ok(()),
             // Transient (peer not up yet / ICMP) — UDP is lossy anyway.
             Err(e)
@@ -566,29 +702,114 @@ impl Connection {
             }
             Err(e) => return Err(e.into()),
         };
-        let pkt = &buf[..len];
+        let mut pkt: &[u8] = &buf[..len];
+        let mut via_relay = false;
+        if let Route::Relay { relay, room } = &self.route {
+            if from == *relay {
+                if let Some(me) = crate::relay::parse_seen(pkt) {
+                    *self.seen_self.lock().unwrap() = Some(me);
+                    return Ok(None);
+                }
+                match crate::relay::unwrap(pkt) {
+                    Some((r, inner)) if r == *room => {
+                        pkt = inner;
+                        via_relay = true;
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        }
         match pkt.first() {
             Some(&packet::HS1) => {
-                self.handle_duplicate_hs1(pkt, from);
+                self.handle_duplicate_hs1(pkt, from, &self.route);
                 return Ok(None);
             }
             Some(&packet::DATA) => {}
             _ => return Ok(None),
         }
-        if let Route::Relay { relay, .. } = &self.route {
-            if from != *relay {
-                return Ok(None);
-            }
-        }
         let Some(pt) = self.open(pkt) else {
             return Ok(None);
         };
-        // Authenticated: follow the peer if its address changed (NAT rebinding,
-        // Wi-Fi -> Ethernet). Only direct routes roam.
-        if matches!(self.route, Route::Direct(_)) {
-            *self.peer_addr.lock().unwrap() = from;
+        match &self.route {
+            // Authenticated: follow the peer if its address changed (NAT
+            // rebinding, Wi-Fi -> Ethernet).
+            Route::Direct(_) => *self.peer_addr.lock().unwrap() = from,
+            // A relayed call got an authenticated packet straight from the
+            // peer: the hole is punched; send directly from now on.
+            Route::Relay { .. } if !via_relay => {
+                *self.direct.lock().unwrap() = Some(from);
+                *self.last_direct_rx.lock().unwrap() = Some(Instant::now());
+            }
+            Route::Relay { .. } => {}
+        }
+        if pt.first() == Some(&inner::ADDR) {
+            let addrs = parse_addr_list(&pt);
+            if !addrs.is_empty() {
+                let mut c = self.candidates.lock().unwrap();
+                if *c != addrs {
+                    *c = addrs;
+                    self.punch.lock().unwrap().fast_until =
+                        Instant::now() + Duration::from_secs(20);
+                }
+            }
+            return Ok(Some(Event::Keepalive));
         }
         Ok(parse_inner(&pt))
+    }
+
+    /// Housekeeping for relayed calls; call every few tens of milliseconds.
+    /// Keeps the relay registration fresh, tells the peer (inside the
+    /// encrypted session) our public address, probes the peer's addresses to
+    /// punch a direct path, and falls back to the relay if that path dies.
+    /// Does nothing on direct calls.
+    pub fn tick(&self) {
+        let Route::Relay { .. } = &self.route else {
+            return;
+        };
+        let now = Instant::now();
+        let due =
+            |t: Option<Instant>, every: Duration| t.is_none_or(|t| now.duration_since(t) >= every);
+        let mut p = self.punch.lock().unwrap();
+        if due(p.last_join, Duration::from_secs(5)) {
+            let _ = self.route.send_join(&self.socket);
+            p.last_join = Some(now);
+        }
+        let me = *self.seen_self.lock().unwrap();
+        if let Some(me) = me {
+            if p.announced < 6 && due(p.last_announce, Duration::from_secs(5)) {
+                let _ = self.send_inner(&addr_list(&[me]));
+                p.announced += 1;
+                p.last_announce = Some(now);
+            }
+        }
+        let cands = self.candidates.lock().unwrap().clone();
+        let every = if now < p.fast_until {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(5)
+        };
+        if !cands.is_empty() && due(p.last_probe, every) {
+            for c in &cands {
+                let mut filler = [0u8; 17];
+                filler[0] = packet::PUNCH;
+                crate::stun::getrandom(&mut filler[1..]);
+                let _ = self.socket.send_to(&filler, c);
+                if let Ok(probe) = self.seal(&[inner::KEEPALIVE]) {
+                    let _ = self.socket.send_to(&probe, c);
+                }
+            }
+            p.last_probe = Some(now);
+        }
+        let mut direct = self.direct.lock().unwrap();
+        let stale = self
+            .last_direct_rx
+            .lock()
+            .unwrap()
+            .is_none_or(|t| now.duration_since(t) > DIRECT_TIMEOUT);
+        if direct.is_some() && stale {
+            *direct = None; // back to the relay, and keep trying
+            p.fast_until = now + Duration::from_secs(20);
+        }
     }
 
     /// Time since the last authenticated packet.
@@ -601,17 +822,50 @@ impl Connection {
         self.route.send_join(&self.socket)
     }
 
+    /// True if hole punching turned a relayed call into a direct one.
+    pub fn is_punched(&self) -> bool {
+        self.direct.lock().unwrap().is_some()
+    }
+
     pub fn peer_addr(&self) -> SocketAddr {
         *self.peer_addr.lock().unwrap()
     }
 
+    /// True while traffic goes through the relay.
     pub fn is_relayed(&self) -> bool {
-        matches!(self.route, Route::Relay { .. })
+        matches!(self.route, Route::Relay { .. }) && !self.is_punched()
     }
 
     pub fn safety_number(&self) -> String {
         crate::identity::safety_number(&self.local, &self.remote)
     }
+}
+
+/// `[ADDR][count][addr...]`, zero-padded to 64 bytes.
+fn addr_list(addrs: &[SocketAddr]) -> Vec<u8> {
+    let mut p = vec![inner::ADDR, 0];
+    for a in addrs.iter().take(3) {
+        p.extend_from_slice(&crate::relay::encode_addr(*a));
+        p[1] += 1;
+    }
+    p.resize(64, 0);
+    p
+}
+
+fn parse_addr_list(pt: &[u8]) -> Vec<SocketAddr> {
+    let n = pt.get(1).copied().unwrap_or(0).min(3) as usize;
+    let mut out = Vec::new();
+    let mut at = 2;
+    for _ in 0..n {
+        let Some((a, used)) = pt.get(at..).and_then(crate::relay::decode_addr) else {
+            break;
+        };
+        if a.port() != 0 && !a.ip().is_unspecified() && !a.ip().is_multicast() {
+            out.push(a);
+        }
+        at += used;
+    }
+    out
 }
 
 /// Constant-time comparison for join codes.

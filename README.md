@@ -93,14 +93,15 @@ On the call, compare the **safety number** out loud (both sides see the same
 60 digits; the runic seal is drawn from them). If it matches, you are talking
 to the key you saved, and nobody is in the middle.
 
-Calls start with mic **and** sound off, shown by two big bars (grey off,
-red/green on), and reconnect by themselves if the line drops. Keys during a
-call: `m` mic on/off · `s` sound on/off · `v` voice activation / push-to-talk ·
-`space` speak (held where the terminal reports key releases, otherwise tap on/off)
+Calls start in **push-to-talk** with sound off: your mic is live only while
+you hold the key (space by default; `sending ptt-key` to change it). Two big
+bars show MIC READY/LIVE/OFF and SOUND ON/OFF, and calls reconnect by
+themselves if the line drops. Keys during a call: hold `space` to talk · `m`
+mute · `s` sound on/off · `v` push-to-talk / voice activation
 · `n` noise ward · `t` write a missive · `f` send a file or photo (or drag one
 onto the window) · `y`/`x` accept/decline a file · `q` end the spell.
 
-Options: `--ptt`, `--input <device>`, `--output <device>` (see `sending devices`),
+Options: `--vox`, `--input <device>`, `--output <device>` (see `sending devices`),
 `--no-denoise`, `--bitrate`, `--jitter`, `--relay host:port`, `--no-card`,
 `--save-dir <dir>`, `--unmuted`, `--sound-on`, `--no-router`, `--home <dir>`.
 
@@ -266,8 +267,11 @@ libopus. Fully hermetic builds (e.g. Nix) are on the roadmap.
 - [ ] **M2:** richer graphics in the terminal, global push-to-talk hotkey.
 - [x] **Passphrase:** `sending passphrase` seals the identity key
       (Argon2id 64 MiB + ChaCha20-Poly1305).
-- [ ] **M3:** automatic hole punching via
-      the relay as a rendezvous, signed release binaries, Nix build.
+- [x] **Relay rendezvous:** run your own relay (one install line on a
+      Raspberry Pi, hardened systemd service); `sending relay host:port`.
+      Calls fall back to it and then punch through to direct by themselves.
+- [x] **Push-to-talk by default**, with your choice of key (`sending ptt-key`).
+- [ ] **M3:** signed release binaries, Nix build.
 
 Speakers work: echo cancellation is on by default (`e` toggles it during a
 call). Headphones still sound best.

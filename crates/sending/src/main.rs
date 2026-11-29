@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use sending::codec::DEFAULT_BITRATE;
 use sending::config::{Contact, Home};
@@ -65,6 +65,12 @@ enum Cmd {
     Contacts,
     /// List audio devices.
     Devices,
+    /// Choose your push-to-talk key: `sending ptt-key` (then press it) or
+    /// `sending ptt-key f13`.
+    PttKey { key: Option<String> },
+    /// Set your own relay (e.g. on a Raspberry Pi): `sending relay host:port`,
+    /// `sending relay off`, or just `sending relay` to show it.
+    Relay { target: Option<String> },
     /// Protect your identity key with a passphrase (or change or remove it).
     Passphrase,
     /// Show your character sheet.
@@ -97,8 +103,11 @@ enum Cmd {
 
 #[derive(Args, Clone)]
 struct CallOpts {
-    /// Push-to-talk ("concentration") instead of voice activation.
+    /// Voice activation (your voice opens the mic) instead of push-to-talk.
     #[arg(long)]
+    vox: bool,
+    /// Push-to-talk (the default; kept for older scripts).
+    #[arg(long, hide = true)]
     ptt: bool,
     /// Input device (substring match; see `devices`).
     #[arg(long)]
@@ -139,9 +148,10 @@ struct CallOpts {
 }
 
 impl CallOpts {
-    fn settings(&self) -> CallSettings {
-        CallSettings {
-            ptt: self.ptt,
+    fn settings(&self, home: &Home) -> CallSettings {
+        let mut s = CallSettings {
+            ptt: !self.vox,
+            ptt_key: crossterm::event::KeyCode::Char(' '),
             input: self.input.clone(),
             output: self.output.clone(),
             denoise: !self.no_denoise,
@@ -154,7 +164,9 @@ impl CallOpts {
             start_deafened: !self.sound_on,
             echo_cancel: !self.no_echo_cancel,
             open_router_port: !self.no_router,
-        }
+        };
+        table::apply_prefs(home, &mut s);
+        s
     }
 }
 
@@ -185,6 +197,47 @@ fn main() -> Result<()> {
     }
     match cmd {
         Cmd::Id => println!("Your ID: {}", me.public),
+        Cmd::PttKey { key } => {
+            let code = match key {
+                Some(k) => tui::parse_key(&k).with_context(|| {
+                    format!("`{k}` can't be the push-to-talk key (try space, tab, f13, or a symbol like `); m s v e n t f q y x are taken")
+                })?,
+                None => {
+                    let now = home.ptt_key().unwrap_or_else(|| "space".into());
+                    println!("Push-to-talk key is now: {now}");
+                    println!("Press the key you want to hold to talk (Esc to keep it):");
+                    match tui::read_one_key()? {
+                        None => return Ok(()),
+                        Some(k) if tui::ptt_key_allowed(k) => k,
+                        Some(k) => bail!(
+                            "{} is already used on the call screen; pick another",
+                            tui::key_name(k)
+                        ),
+                    }
+                }
+            };
+            home.set_ptt_key(&tui::key_name(code))?;
+            println!("Push-to-talk key set to {}.", tui::key_name(code));
+            println!("Holding works in terminals that report key releases (Ghostty, kitty, WezTerm); elsewhere a tap turns talking on and off.");
+        }
+        Cmd::Relay { target } => match target.as_deref() {
+            None => match home.default_relay()? {
+                Some(r) => println!("Your relay: {r}"),
+                None => println!("No relay set. Set one with `{APP_NAME} relay host:port`."),
+            },
+            Some("off") | Some("none") => {
+                home.set_default_relay(None)?;
+                println!("Relay removed. Calls go direct only (home network, Tailscale, open ports).");
+            }
+            Some(r) => {
+                let r = if r.contains(':') { r.to_string() } else { format!("{r}:7601") };
+                table::resolve(&r, 7601)
+                    .with_context(|| format!("can't find {r}; check the name and that it resolves"))?;
+                home.set_default_relay(Some(&r))?;
+                println!("Relay set to {r}.");
+                println!("New invites include it, and calls fall back to it (then try to punch through to direct) when no direct path works.");
+            }
+        },
         Cmd::Passphrase => {
             let sealed = home.identity_is_sealed()?;
             println!(
@@ -239,7 +292,7 @@ fn main() -> Result<()> {
                 (None, None) => {
                     let public = sending::portmap::public_ip()
                         .map(|ip| std::net::SocketAddrV4::new(ip, port));
-                    let all = table::my_addresses(port, public);
+                    let all = table::invite_addresses(&home, port, public);
                     (!all.is_empty()).then(|| all.join(","))
                 }
             };
@@ -326,7 +379,7 @@ fn main() -> Result<()> {
                     &from,
                     port,
                     &punch,
-                    &opts.settings(),
+                    &opts.settings(&home),
                 )?
             };
             println!("{msg}");
@@ -343,7 +396,7 @@ fn main() -> Result<()> {
                 let Some(mut hero) = table::ensure_hero(&mut term, &home)? else {
                     return Ok(());
                 };
-                table::cast(&mut term, &home, &me, &mut hero, &code, 0, &opts.settings())?
+                table::cast(&mut term, &home, &me, &mut hero, &code, 0, &opts.settings(&home))?
             };
             println!("{msg}");
         }
@@ -354,7 +407,7 @@ fn main() -> Result<()> {
                 let Some(mut hero) = table::ensure_hero(&mut term, &home)? else {
                     return Ok(());
                 };
-                table::cast(&mut term, &home, &me, &mut hero, &who, port, &opts.settings())?
+                table::cast(&mut term, &home, &me, &mut hero, &who, port, &opts.settings(&home))?
             };
             println!("{msg}");
         }
@@ -367,7 +420,8 @@ fn run_tavern(home: &Home, me: &Arc<Identity>, mut flash: Option<String>) -> Res
     let Some(mut hero) = table::ensure_hero(&mut term, home)? else {
         return Ok(());
     };
-    let settings = CallSettings::default();
+    let mut settings = CallSettings::default();
+    table::apply_prefs(home, &mut settings);
     loop {
         let action = table::tavern(&mut term, home, me, &hero, &mut flash)?;
         let result = match action {

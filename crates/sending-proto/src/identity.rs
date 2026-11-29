@@ -241,6 +241,16 @@ impl Invite {
         self.socket_addrs().into_iter().next()
     }
 
+    /// The relay this person waits on, if their invite names one
+    /// (`...,relay=host:port`).
+    pub fn relay(&self) -> Option<String> {
+        self.addr
+            .as_ref()?
+            .split(',')
+            .find_map(|a| a.trim().strip_prefix("relay="))
+            .map(str::to_string)
+    }
+
     /// Every address in the invite. An invite may list several, separated
     /// by commas (home network, Tailscale, public); a caller tries them all
     /// at once and keeps whichever answers.
@@ -250,7 +260,11 @@ impl Invite {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for a in list.split(',').map(str::trim).filter(|a| !a.is_empty()) {
+        for a in list
+            .split(',')
+            .map(str::trim)
+            .filter(|a| !a.is_empty() && !a.starts_with("relay="))
+        {
             let found = a
                 .to_socket_addrs()
                 .ok()
@@ -334,6 +348,13 @@ mod tests {
             token: None,
         };
         assert_eq!(many.socket_addrs().len(), 2);
+        let with_relay = Invite {
+            id,
+            addr: Some("127.0.0.1:7600,relay=relay.example:7601".into()),
+            token: None,
+        };
+        assert_eq!(with_relay.socket_addrs().len(), 1);
+        assert_eq!(with_relay.relay().as_deref(), Some("relay.example:7601"));
         assert_eq!(Invite::parse(&many.encode()).unwrap(), many);
     }
 

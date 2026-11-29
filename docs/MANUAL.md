@@ -300,12 +300,15 @@ casting or attuning early.
 
 ## During a call
 
-**Every call starts with your mic OFF and sound OFF.** You're connected,
-but nobody hears anything until they choose to. Two big bars at the top of
-the screen always show where you stand:
+**Every call starts in push-to-talk with sound OFF.** You're connected,
+but nobody hears anything until they choose to: your mic is live only while
+you hold the push-to-talk key (space unless you change it), and you hear
+your friend once you turn sound on. Two big bars at the top of the screen
+always show where you stand:
 
-- **MIC OFF** (grey) / **MIC LIVE** (red, pulsing) / **MIC READY** (amber,
-  push-to-talk: hold space to talk). Press `m` to turn your mic on or off.
+- **MIC READY** (amber: hold your key to talk) / **MIC LIVE** (red, pulsing)
+  / **MIC OFF** (grey: muted even when you hold the key). Press `m` to mute
+  or unmute.
 - **SOUND OFF** (grey) / **SOUND ON** (green). Press `s` to turn sound on
   or off. With sound off you still see when your friend is talking.
 
@@ -339,8 +342,8 @@ Keys:
 | `m` | Mic on or off. Every call starts with the mic off |
 | `s` | Sound on or off. Every call starts with sound off |
 | `e` | Echo cancellation on or off (on by default, so speakers work) |
-| `v` | Switch between open voice (voice activation) and concentration (push-to-talk) |
-| `space` | Speak. Held while space is down if your terminal reports key releases; otherwise tap to toggle |
+| `v` | Switch between push-to-talk (the default) and voice activation |
+| `space` (or your key) | Push-to-talk: hold to talk if your terminal reports key releases (Ghostty, kitty, WezTerm); otherwise tap to turn talking on and off |
 | `n` | Raise or lower the noise ward (noise suppression) |
 | `t` | Write a missive (Enter sends, Esc cancels) |
 | `f` | Send a file or photo (type its path, or drag the file onto the window; Enter sends, Esc cancels) |
@@ -382,7 +385,7 @@ These work on both `cast` and `attune` from the command line:
 
 | Option | Meaning |
 | --- | --- |
-| `--ptt` | Start in concentration (push-to-talk) |
+| `--vox` | Start in voice activation instead of push-to-talk |
 | `--input <name>` | Input device, substring match (see `sending devices`) |
 | `--output <name>` | Output device, substring match |
 | `--no-denoise` | Start with the noise ward down |
@@ -473,32 +476,48 @@ symmetric or carrier-grade NAT. `--stun` contacts a STUN server, which
 therefore sees your IP; it is opt-in. With no value it uses
 `stun.l.google.com:19302`; pass `--stun host:port` for another server.
 
-### Courier (blind relay)
+### Your own relay (for example on a Raspberry Pi)
 
-If neither port forwarding nor hole punching works, run the optional relay
-on any machine you both can reach (a VPS you control, for example). The
-relay only forwards ciphertext. It cannot decrypt the call, keeps no
-traffic logs, and stores nothing on disk.
+A relay is a small program on a machine both of you can reach from the
+internet. Calls that can't connect directly go through it, and then
+Sending tries to **punch through to a direct connection** on its own,
+switching over when that works (the call screen says "direct (punched
+through the relay)") and falling back to the relay if the direct path dies.
 
-On the relay host:
+What the relay can and can't see: it forwards only end-to-end encrypted
+packets. It cannot decrypt anything, keeps no traffic logs, stores nothing
+on disk, and limits how much each sender can push through it (about 1.5
+MB/s), so nobody can use it as a free bulk pipe. It sees both people's IP
+addresses and when the same pair talks. It tells each person only their
+*own* public address; the two of you then trade addresses inside the
+encrypted call, so the relay never hands anyone else's IP to a stranger.
+
+**Set it up on the Pi** (Raspberry Pi OS or any Linux; this builds only the
+relay, without audio libraries, and installs a locked-down systemd service
+that runs as a throwaway unprivileged user):
 
 ```sh
-sending-relay
+curl -fsSL https://raw.githubusercontent.com/ndybiehl/sending/main/install.sh | SENDING_RELAY=1 SENDING_RELAY_SERVICE=1 sh
 ```
 
-By default it listens on `0.0.0.0:7601`. Use `--listen host:port` to change
-that. `--stats` prints room and member counts every minute, never addresses
-or contents.
+Then forward **UDP port 7601** on your router to the Pi (only that port).
+A stable hostname (dynamic DNS) is easier than a home IP that changes.
 
-Both sides then pass the relay, and the one attuning must accept exactly
-one contact:
+**Tell Sending about it**, on each of your computers:
 
 ```sh
-sending attune --from alice --relay relay.example.com:7601
-sending cast alice --relay relay.example.com:7601
+sending relay your.hostname.example:7601
 ```
 
-If you omit the port, Sending assumes **7601** for a relay.
+From then on your invites include the relay, so friends you invite reach
+you through it automatically, and your calls use it whenever a direct path
+doesn't answer. `sending relay` shows the current one; `sending relay off`
+removes it. For a single call you can also pass `--relay host:port`. If you
+omit the port, Sending assumes **7601**.
+
+Run it by hand instead with `sending-relay` (listens on `0.0.0.0:7601`;
+`--listen host:port` to change; `--stats` prints room counts every minute,
+never addresses or contents).
 
 ## Speakers or headphones
 
@@ -540,6 +559,22 @@ chat logs, no other logs.
 
 `--home <dir>` (available on every command) uses a different folder. That
 is how you run two separate identities and characters on one machine.
+
+### Push-to-talk and choosing its key
+
+Calls start in **push-to-talk**: your mic is live only while you hold the
+key (space, unless you change it). The MIC bar shows **MIC READY** (amber)
+while you're not holding it and **MIC LIVE** (red) while you are. To use a
+different key:
+
+```sh
+sending ptt-key          # then press the key you want
+sending ptt-key f13      # or name it: space, tab, f1-f24, or a symbol like `
+```
+
+Keys the call screen already uses (m s v e n t f q y x) can't be chosen.
+Press `v` during a call for voice activation instead, or start that way
+with `--vox`.
 
 ### Protecting your key with a passphrase
 

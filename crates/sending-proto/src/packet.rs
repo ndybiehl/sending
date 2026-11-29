@@ -10,6 +10,10 @@ pub const HS2: u8 = 0x82;
 pub const DATA: u8 = 0x90;
 /// Relay registration: `[JOIN][room: 32 bytes]`. Never forwarded.
 pub const JOIN: u8 = 0xA0;
+/// Relay to client: `[SEEN][addr]`, the client's own public address.
+pub const SEEN: u8 = 0xA1;
+/// Client to relay to client: `[FWD][room: 32][HS1|HS2|DATA packet]`.
+pub const FWD: u8 = 0xA2;
 /// NAT hole-punch filler: `[PUNCH][16 random bytes]`. Ignored on receipt.
 pub const PUNCH: u8 = 0xB0;
 
@@ -41,6 +45,9 @@ pub mod inner {
     pub const FILE_CHUNK: u8 = 9;
     pub const FILE_ACK: u8 = 10;
     pub const FILE_DONE: u8 = 11;
+    /// `[ADDR][count][addr...]` zero-padded to 64 bytes: "you can also reach
+    /// me directly here" (sent over a relayed call, to try hole punching).
+    pub const ADDR: u8 = 12;
 }
 
 /// Max text message length in bytes (keeps one message in one datagram).

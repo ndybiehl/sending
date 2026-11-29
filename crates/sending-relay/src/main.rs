@@ -3,7 +3,7 @@
 //! logs of traffic, stores nothing on disk, and cannot decrypt anything.
 
 use clap::Parser;
-use sending_proto::relay::RelayState;
+use sending_proto::relay::{Action, RelayState};
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
@@ -39,8 +39,14 @@ fn main() -> std::io::Result<()> {
         match sock.recv_from(&mut buf) {
             Ok((n, from)) => {
                 if n <= sending_proto::packet::MAX_PACKET {
-                    if let Some(to) = state.handle(from, &buf[..n], Instant::now()) {
-                        let _ = sock.send_to(&buf[..n], to);
+                    match state.handle(from, &buf[..n], Instant::now()) {
+                        Action::Forward(to) => {
+                            let _ = sock.send_to(&buf[..n], to);
+                        }
+                        Action::Reply(r) => {
+                            let _ = sock.send_to(&r, from);
+                        }
+                        Action::Nothing => {}
                     }
                 }
             }

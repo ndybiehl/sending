@@ -1,0 +1,49 @@
+# systemd unit for the Sending relay (e.g. on a Raspberry Pi).
+# install.sh writes this for you with SENDING_RELAY=1 SENDING_RELAY_SERVICE=1.
+#
+# The relay only forwards end-to-end encrypted packets between two people
+# who both know the room tag. It cannot decrypt anything, keeps no logs of
+# traffic, stores nothing on disk, and rate-limits each sender.
+# Expose UDP port 7601 to the internet (router port forward) and nothing else.
+
+[Unit]
+Description=Sending blind relay (forwards encrypted call packets; sees no content)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/sending-relay --listen 0.0.0.0:7601
+Restart=on-failure
+RestartSec=2
+
+# Run as a throwaway unprivileged user with almost nothing allowed.
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+MemoryMax=64M
+TasksMax=8
+
+[Install]
+WantedBy=multi-user.target

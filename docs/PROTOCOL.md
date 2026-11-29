@@ -9,6 +9,8 @@ have the top bit set so they never collide with STUN (top two bits zero).
 | `0x82` | HS2 | Noise IK message 2 (callee → caller). Empty payload. |
 | `0x90` | DATA | `nonce: u64 BE` then ChaCha20-Poly1305 ciphertext of an inner message. |
 | `0xA0` | JOIN | `room: [u8; 32]` — relay registration, never forwarded. |
+| `0xA1` | SEEN | Relay → client reply to JOIN: the client's own public address (`4|6`, IP, port BE). |
+| `0xA2` | FWD | `room: [u8; 32]` then an HS1, HS2 or DATA packet, for the other member of that room. |
 | `0xB0` | PUNCH | 16 random bytes — NAT hole-punch filler, ignored. |
 
 ## Handshake
@@ -123,6 +125,30 @@ authenticated packet, so a call survives a NAT rebinding or network change.
 
 ## Relay
 
-`room = BLAKE2s("<app>" || "/relay-room/v1" || min(pkA, pkB) || max(pkA, pkB))`.
-Peers send JOIN every few seconds; the relay pairs the (at most) two addresses in a room and
-forwards only HS1/HS2/DATA between them. Members expire after 30 s of silence.
+`room = BLAKE2s("<app>" || "/relay-room/v1" || min(pkA, pkB) || max(pkA, pkB))`
+for two friends, and `BLAKE2s("<app>" || "/relay-join/v1" || pk_host || join_code)`
+for someone joining with a one-time code (only the host and the code holder can
+compute it).
+
+Peers send JOIN every few seconds; the relay answers with SEEN (the sender's
+own address, never anyone else's) and pairs the (at most) two addresses in each
+room. One address may be in up to 64 rooms (a listener waits in one per friend
+and per unused join code, on one socket), so packets are tagged: clients send
+`FWD room packet`, and the relay forwards the whole FWD datagram to the other
+member of that room, only for HS1/HS2/DATA inside, only from a member, within a
+per-sender budget (1.5 MB/s, 3 MB burst). Untagged HS1/HS2/DATA from a member of
+exactly one room are still forwarded for older clients. Members expire after
+30 s of silence.
+
+### Hole punching through the relay
+
+On a relayed call each side sends inner message `12` ADDR (`count`, then up to
+three addresses, zero-padded to 64 bytes) carrying the public address the relay
+reported in SEEN, inside the encrypted session, a few times. On receiving ADDR a
+peer probes those addresses with PUNCH filler plus an authenticated DATA
+keepalive, every 500 ms for 20 s and then every 5 s. The first authenticated
+DATA that arrives directly (not via the relay) switches sending to that address;
+if nothing authenticated arrives on it for 4 s, sending falls back to the relay
+and fast probing restarts. A caller may send HS1 over direct addresses and the
+relay at once; the callee answers on whichever path each copy came in on, and
+the path of the confirming DATA becomes the route.

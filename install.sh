@@ -12,6 +12,10 @@
 #   SENDING_BIN=/some/dir   where to put the programs (default ~/.local/bin)
 #   SENDING_SRC=/some/dir   where to keep the source (default ~/.local/share/sending/src)
 #   SENDING_REF=main        branch or tag to build
+#   SENDING_RELAY=1         build only the relay (for a Raspberry Pi or server;
+#                           no audio libraries needed)
+#   SENDING_RELAY_SERVICE=1 with SENDING_RELAY=1 on Linux: install it as a
+#                           locked-down systemd service on UDP port 7601
 
 set -eu
 
@@ -19,6 +23,8 @@ REPO="https://github.com/ndybiehl/sending.git"
 REF="${SENDING_REF:-main}"
 SRC="${SENDING_SRC:-$HOME/.local/share/sending/src}"
 BIN="${SENDING_BIN:-$HOME/.local/bin}"
+RELAY_ONLY="${SENDING_RELAY:-0}"
+RELAY_SERVICE="${SENDING_RELAY_SERVICE:-0}"
 
 say() { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m==>\033[0m %s\n' "$*"; }
@@ -42,7 +48,7 @@ if [ "$os" = Darwin ]; then
         xcode-select --install >/dev/null 2>&1 || true
         exit 1
     fi
-    if ! have cmake; then
+    if [ "$RELAY_ONLY" != 1 ] && ! have cmake; then
         if have brew; then
             say "Installing CMake with Homebrew..."
             brew install cmake
@@ -56,11 +62,14 @@ if [ "$os" = Darwin ]; then
 else
     missing=""
     have cc || missing="$missing compiler"
-    have cmake || missing="$missing cmake"
     have git || missing="$missing git"
-    have pkg-config || missing="$missing pkg-config"
-    if have pkg-config && ! pkg-config --exists alsa 2>/dev/null; then
-        missing="$missing alsa-headers"
+    if [ "$RELAY_ONLY" != 1 ]; then
+        # The relay needs no audio; only the full app needs these.
+        have cmake || missing="$missing cmake"
+        have pkg-config || missing="$missing pkg-config"
+        if have pkg-config && ! pkg-config --exists alsa 2>/dev/null; then
+            missing="$missing alsa-headers"
+        fi
     fi
     if [ -n "$missing" ]; then
         say "Installing build tools:$missing"
@@ -116,12 +125,18 @@ else
 fi
 
 # ---------------------------------------------------------------- build ---
-say "Building (a few minutes the first time)..."
+say "Building (a few minutes the first time; longer on a Raspberry Pi)..."
 cd "$SRC"
-cargo build --release --locked --quiet
+if [ "$RELAY_ONLY" = 1 ]; then
+    cargo build --release --locked --quiet -p sending-relay
+    progs="sending-relay"
+else
+    cargo build --release --locked --quiet
+    progs="sending sending-relay"
+fi
 mkdir -p "$BIN"
 # Replace (not overwrite) so macOS never runs a binary with a stale signature.
-for f in sending sending-relay; do
+for f in $progs; do
     rm -f "$BIN/$f"
     cp "target/release/$f" "$BIN/$f"
 done
@@ -141,6 +156,28 @@ if [ "$on_path" = no ]; then
         esac
         grep -qsF "$line" "$rc" || printf '\n# Sending\n%s\n' "$line" >>"$rc"
     done
+fi
+
+if [ "$RELAY_ONLY" = 1 ]; then
+    echo
+    say "sending-relay $("$BIN/sending-relay" --version | awk '{print $2}') is installed in $BIN."
+    if [ "$RELAY_SERVICE" = 1 ] && [ "$os" = Linux ] && have systemctl; then
+        SUDO=""
+        [ "$(id -u)" -ne 0 ] && SUDO="sudo"
+        say "Installing the systemd service (sending-relay, UDP port 7601)..."
+        $SUDO install -m 0755 "$BIN/sending-relay" /usr/local/bin/sending-relay
+        $SUDO install -m 0644 "$SRC/scripts/sending-relay.service" /etc/systemd/system/sending-relay.service
+        $SUDO systemctl daemon-reload
+        $SUDO systemctl enable --now sending-relay
+        $SUDO systemctl restart sending-relay
+        say "Running. Check it with: systemctl status sending-relay"
+    else
+        echo "    Run it with: $BIN/sending-relay   (listens on UDP 0.0.0.0:7601)"
+        echo "    Or as a service: curl -fsSL .../install.sh | SENDING_RELAY=1 SENDING_RELAY_SERVICE=1 sh"
+    fi
+    echo "    Forward UDP port 7601 on your router to this machine, then on each computer run:"
+    echo "        sending relay <your public hostname or IP>:7601"
+    exit 0
 fi
 
 echo

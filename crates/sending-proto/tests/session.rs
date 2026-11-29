@@ -2,7 +2,7 @@
 
 use sending_proto::identity::Identity;
 use sending_proto::packet;
-use sending_proto::relay::{room_id, RelayState};
+use sending_proto::relay::{room_id, Action, RelayState};
 use sending_proto::session::{Connection, Event, Route, SessionError};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -263,8 +263,14 @@ fn call_through_relay() {
             .set_read_timeout(Some(Duration::from_secs(6)))
             .unwrap();
         while let Ok((n, from)) = relay.recv_from(&mut buf) {
-            if let Some(to) = st.handle(from, &buf[..n], Instant::now()) {
-                relay.send_to(&buf[..n], to).unwrap();
+            match st.handle(from, &buf[..n], Instant::now()) {
+                Action::Forward(to) => {
+                    relay.send_to(&buf[..n], to).unwrap();
+                }
+                Action::Reply(r) => {
+                    relay.send_to(&r, from).unwrap();
+                }
+                Action::Nothing => {}
             }
         }
     });
@@ -420,4 +426,145 @@ fn caller_tries_every_address_and_keeps_the_one_that_answers() {
     assert_eq!(c.peer_addr(), baddr);
     let callee = t.join().unwrap();
     assert_eq!(callee.remote, a_pub);
+}
+
+fn spawn_relay(secs: u64) -> SocketAddr {
+    let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let raddr = relay.local_addr().unwrap();
+    thread::spawn(move || {
+        let mut st = RelayState::new();
+        let mut buf = [0u8; 2048];
+        relay
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            let Ok((n, from)) = relay.recv_from(&mut buf) else {
+                continue;
+            };
+            match st.handle(from, &buf[..n], Instant::now()) {
+                Action::Forward(to) => {
+                    let _ = relay.send_to(&buf[..n], to);
+                }
+                Action::Reply(r) => {
+                    let _ = relay.send_to(&r, from);
+                }
+                Action::Nothing => {}
+            }
+        }
+    });
+    raddr
+}
+
+#[test]
+fn relayed_call_punches_through_to_direct() {
+    use sending_proto::session::RelayRooms;
+    use std::sync::atomic::AtomicBool;
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+    let (a_pub, b_pub) = (alice.public, bob.public);
+    let raddr = spawn_relay(15);
+    let room = room_id(&a_pub, &b_pub);
+    let callee = thread::spawn(move || {
+        let never = AtomicBool::new(false);
+        let c = Connection::accept_multi(
+            sock(),
+            &bob,
+            &[a_pub],
+            &[],
+            Some(RelayRooms {
+                relay: raddr,
+                rooms: vec![room],
+            }),
+            &[],
+            Some(Duration::from_secs(5)),
+            &never,
+        )
+        .unwrap();
+        assert!(c.is_relayed(), "starts on the relay");
+        let end = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < end && !c.is_punched() {
+            c.tick();
+            let _ = c.recv();
+        }
+        // Keep talking a moment so the other side punches too.
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end {
+            c.tick();
+            let _ = c.recv();
+            let _ = c.send_keepalive();
+        }
+        c.is_punched()
+    });
+    thread::sleep(Duration::from_millis(100));
+    // No direct address known: only the relay path is offered.
+    let c = Connection::connect_paths(
+        sock(),
+        &alice,
+        b_pub,
+        vec![],
+        Some(Route::Relay { relay: raddr, room }),
+        Duration::from_secs(5),
+        None,
+    )
+    .unwrap();
+    assert!(c.is_relayed());
+    let end = Instant::now() + Duration::from_secs(9);
+    while Instant::now() < end && !c.is_punched() {
+        c.tick();
+        let _ = c.recv();
+        let _ = c.send_keepalive();
+    }
+    assert!(c.is_punched(), "caller never got a direct path");
+    assert!(callee.join().unwrap(), "callee never got a direct path");
+}
+
+#[test]
+fn join_code_works_through_the_relay_alongside_party_rooms() {
+    use sending_proto::relay::join_room;
+    use sending_proto::session::RelayRooms;
+    use std::sync::atomic::AtomicBool;
+    let host = Identity::generate();
+    let friend = Identity::generate();
+    let guest = Identity::generate();
+    let (h_pub, f_pub) = (host.public, friend.public);
+    let code = [5u8; 16];
+    let raddr = spawn_relay(10);
+    let rooms = vec![room_id(&h_pub, &f_pub), join_room(&h_pub, &code)];
+    let t = thread::spawn(move || {
+        let never = AtomicBool::new(false);
+        Connection::accept_multi(
+            sock(),
+            &host,
+            &[f_pub],
+            &[code],
+            Some(RelayRooms {
+                relay: raddr,
+                rooms,
+            }),
+            &[],
+            Some(Duration::from_secs(6)),
+            &never,
+        )
+        .map(|c| (c.remote, c.joined_with, c.is_relayed()))
+    });
+    thread::sleep(Duration::from_millis(150));
+    let c = Connection::connect_paths(
+        sock(),
+        &guest,
+        h_pub,
+        vec![],
+        Some(Route::Relay {
+            relay: raddr,
+            room: join_room(&h_pub, &code),
+        }),
+        Duration::from_secs(5),
+        Some(code),
+    )
+    .unwrap();
+    assert!(c.is_relayed());
+    let (remote, used, relayed) = t.join().unwrap().unwrap();
+    assert_eq!(remote, guest.public);
+    assert_eq!(used, Some(code));
+    assert!(relayed);
 }

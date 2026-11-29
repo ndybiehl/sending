@@ -496,6 +496,91 @@ pub fn read_secret(prompt: &str) -> io::Result<zeroize::Zeroizing<String>> {
     result.map(|_| s)
 }
 
+/// Keys the call screen already uses, which can't be the push-to-talk key.
+pub const RESERVED_KEYS: &[char] = &['m', 's', 'v', 'e', 'n', 't', 'f', 'q', 'y', 'x'];
+
+/// Human name for a key, also the form stored in `ptt-key.txt`.
+pub fn key_name(k: KeyCode) -> String {
+    match k {
+        KeyCode::Char(' ') => "space".into(),
+        KeyCode::Char(c) => c.to_string(),
+        KeyCode::Tab => "tab".into(),
+        KeyCode::F(n) => format!("f{n}"),
+        KeyCode::Insert => "insert".into(),
+        KeyCode::Home => "home".into(),
+        KeyCode::End => "end".into(),
+        KeyCode::PageUp => "pageup".into(),
+        KeyCode::PageDown => "pagedown".into(),
+        KeyCode::Up => "up".into(),
+        KeyCode::Down => "down".into(),
+        KeyCode::Left => "left".into(),
+        KeyCode::Right => "right".into(),
+        other => format!("{other:?}").to_lowercase(),
+    }
+}
+
+/// Parse a key name (`space`, `f13`, `` ` ``, `tab`, ...). Refuses keys the
+/// call screen already uses, and Esc/Enter.
+pub fn parse_key(s: &str) -> Option<KeyCode> {
+    let s = s.trim();
+    let k = match s.to_lowercase().as_str() {
+        "space" | " " => KeyCode::Char(' '),
+        "tab" => KeyCode::Tab,
+        "insert" => KeyCode::Insert,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "pageup" => KeyCode::PageUp,
+        "pagedown" => KeyCode::PageDown,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        l if l.len() > 1 && l.starts_with('f') => {
+            KeyCode::F(l[1..].parse().ok().filter(|n| (1..=24).contains(n))?)
+        }
+        _ => {
+            let mut it = s.chars();
+            let c = it.next()?;
+            if it.next().is_some() || c.is_control() {
+                return None;
+            }
+            KeyCode::Char(c)
+        }
+    };
+    ptt_key_allowed(k).then_some(k)
+}
+
+pub fn ptt_key_allowed(k: KeyCode) -> bool {
+    match k {
+        KeyCode::Char(c) => !RESERVED_KEYS.contains(&c.to_ascii_lowercase()),
+        KeyCode::Esc | KeyCode::Enter | KeyCode::Backspace | KeyCode::Null => false,
+        _ => true,
+    }
+}
+
+/// Wait for one key press outside full-screen mode (for choosing a key).
+pub fn read_one_key() -> io::Result<Option<KeyCode>> {
+    terminal::enable_raw_mode()?;
+    let r = loop {
+        match event::read() {
+            Ok(Event::Key(k))
+                if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat =>
+            {
+                if k.code == KeyCode::Esc
+                    || (k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c'))
+                {
+                    break Ok(None);
+                }
+                break Ok(Some(k.code));
+            }
+            Ok(_) => {}
+            Err(e) => break Err(e),
+        }
+    };
+    let _ = terminal::disable_raw_mode();
+    r
+}
+
 /// A key press (not a release), as a plain code.
 pub fn pressed(i: &Input) -> Option<KeyCode> {
     match i {
@@ -590,6 +675,24 @@ mod tests {
         assert_eq!(c.hit_at(40, 3), Some(Hit::Row(4)));
         // A click on empty space still counts as "any key".
         assert_eq!(pressed(&Input::Click { x: 1, y: 1 }), Some(KeyCode::Null));
+    }
+
+    #[test]
+    fn ptt_keys_parse_and_reserved_ones_are_refused() {
+        assert_eq!(parse_key("space"), Some(KeyCode::Char(' ')));
+        assert_eq!(parse_key("F13"), Some(KeyCode::F(13)));
+        assert_eq!(parse_key("`"), Some(KeyCode::Char('`')));
+        assert_eq!(parse_key("m"), None, "m is mute");
+        assert_eq!(parse_key("Q"), None);
+        assert_eq!(parse_key("f99"), None);
+        for k in [
+            KeyCode::Char(' '),
+            KeyCode::F(5),
+            KeyCode::Char('g'),
+            KeyCode::Tab,
+        ] {
+            assert_eq!(parse_key(&key_name(k)), Some(k));
+        }
     }
 
     #[test]

@@ -184,6 +184,55 @@ impl Home {
         write_private(&self.contacts_path(), &s)
     }
 
+    fn relay_path(&self) -> PathBuf {
+        self.dir.join("relay.txt")
+    }
+
+    /// Your own relay (`host:port`), used for every call and put in your
+    /// invites so friends can reach you through it.
+    pub fn default_relay(&self) -> Result<Option<String>> {
+        let p = self.relay_path();
+        if !p.exists() {
+            return Ok(None);
+        }
+        Ok(fs::read_to_string(p)?
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_string))
+    }
+
+    pub fn set_default_relay(&self, relay: Option<&str>) -> Result<()> {
+        match relay {
+            Some(r) => {
+                if r.contains(char::is_whitespace) || r.contains(',') || r.contains('#') {
+                    bail!("a relay is written host:port, e.g. relay.example.com:7601");
+                }
+                write_private(&self.relay_path(), &format!("{r}\n"))
+            }
+            None => {
+                let _ = fs::remove_file(self.relay_path());
+                Ok(())
+            }
+        }
+    }
+
+    fn ptt_key_path(&self) -> PathBuf {
+        self.dir.join("ptt-key.txt")
+    }
+
+    /// Your push-to-talk key name (see `tui::parse_key`), if you chose one.
+    pub fn ptt_key(&self) -> Option<String> {
+        fs::read_to_string(self.ptt_key_path())
+            .ok()
+            .map(|s| s.trim_end_matches(['\n', '\r']).to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_ptt_key(&self, name: &str) -> Result<()> {
+        write_private(&self.ptt_key_path(), &format!("{name}\n"))
+    }
+
     fn join_codes_path(&self) -> PathBuf {
         self.dir.join("join-codes.txt")
     }
