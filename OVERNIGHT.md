@@ -8,16 +8,57 @@ microphone, or the Keychain. Builds and tests ran only in this worktree.
 
 ## Morning summary (kept up to date)
 
-_Filled in as passes complete; see the log below for details._
+27 commits on `claude/overnight-2026-11-29`, tests 70 → 106, clippy clean (current
+toolchain), `cargo fmt` clean. Not merged anywhere; nothing installed.
+
+**Security fixes (pass 1)**
+- Crafted invites could add a line (another key) to `contacts.txt`, i.e. to your allow-list:
+  invite addresses are now strictly validated.
+- A replayed handshake could knock out the real caller's pending handshake; replays of an
+  answered handshake are now ignored outright (cache of answered ephemerals), and several
+  pending handshakes are kept apart.
+- Forged relay answers (SEEN) could reveal your friend's IP to whoever forged them: SEEN
+  is now tagged/proven. Plus an **opt-in `sending-relay --strict`** mode with
+  return-routability cookies so the relay can't be used as a reflector.
+- Join codes are spent by whoever presents them; small-order keys refused; private files
+  written atomically at mode 600; received files quarantined on macOS and never
+  clobbered; a hidden-file bypass in received names (`". .bashrc"`); bidi characters
+  stripped; group-roster impersonation blocked; per-guest safety numbers for hosts;
+  the "read the first digits" guidance raised to six groups (shorter prefixes can be
+  ground offline).
+
+**Bugs that affected real use (passes 2–3)**
+- **Hole punching never worked in the real app on macOS** (IPv4 probes on a dual-stack
+  socket → `EINVAL`). Fixed and verified in the real binary.
+- **Dropped hosted calls often failed to reconnect** ("Address already in use"): fixed.
+- Joiners and group guests couldn't always get back in after a drop: fixed (including a
+  regression of my own from earlier in the night, caught by the end-to-end runs).
+- A lock-order inversion could deadlock a relayed call silently: fixed.
+- Transient network errors ended calls instead of reconnecting: fixed.
+- Jitter buffer kept extra delay forever after each network stall (e.g. 60 → 180 ms):
+  now trimmed in speech pauses, and the buffer adapts to measured jitter.
+- Push-to-talk cut the last syllable, and stayed live if you switched windows while
+  holding the key: fixed.
+- Plus: friend's wrong clock is now explained on the attune screen, long non-ASCII
+  messages no longer fail, idle calls no longer wake the CPU 500×/s, UI glitches fixed.
+
+**For you to do**
+1. Update the relay on the Pi (`SENDING_RELAY=1 ... install.sh` once this is merged). When
+   all friends are updated, consider `--strict` (see manual).
+2. Signing: `scripts/build-macos-local.sh --dry-run`, then without `--dry-run` (may ask
+   once for Keychain access to the GrokBar Local Dev key), `--install` to replace
+   `~/.local/bin` safely. I did not run it.
+3. Read "Open questions" below.
+4. Try `SENDING_FAKE_AUDIO=1` with two `--home` folders to see calls without audio devices.
+
+**Compatibility**: new clients ↔ old relay, old clients ↔ new (non-strict) relay, and
+old ↔ new clients all keep working (old guests ignore the new roster trailer; old relays
+ignore tagged/cookie JOINs). Only a `--strict` relay requires new clients.
 
 ## Open questions for Randy
 
-1. **Relay as a source-hiding reflector.** Anyone can spoof JOINs for a victim's address
-   into a made-up room, join it themselves (also spoofed), and have your relay forward up to
-   1.5 MB/s per spoofed sender to the victim. Not an amplifier (1:1), but it hides the
-   attacker and could get your home IP flagged. The real fix is a return-routability cookie
-   in SEEN that clients echo in JOIN (a protocol change, old clients would need a
-   compatibility mode). Want it? I left it out tonight because it changes the relay contract.
+1. **Strict relay by default?** `--strict` is opt-in tonight so nobody gets locked out.
+   Once everyone is updated it could become the default (and the service file's).
 2. **DoS hardening of HS1 (WireGuard-style MAC1).** A stranger's garbage HS1 still costs one
    X25519 operation. A MAC keyed by your public key would let the listener drop packets from
    anyone who doesn't know your key without DH, but it's an incompatible handshake change.
@@ -26,6 +67,12 @@ _Filled in as passes complete; see the log below for details._
    identity, that file is the softest thing in the folder: a stolen copy lets someone use an
    unspent code within 7 days. Storing only a hash would need the relay join room derived
    from the hash too (incompatible with current clients for relayed joins).
+4. **Safety numbers depend only on the static keys**, so they can be ground offline; the fix
+   tonight is guidance (six groups). A stronger design would make the comparison string
+   depend on each call's handshake (ZRTP-style short authentication string) or use a
+   memory-hard derivation; both change what users see. Worth discussing.
+5. `SENDING_FAKE_AUDIO=1` is a developer switch I added for testing; keep it, or hide it
+   behind a build feature?
 
 ## Log
 
