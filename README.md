@@ -7,13 +7,13 @@ accounts, no servers you have to trust, no telemetry. Mac and Linux.
 to no one else.*
 
 ```
-$ sending call scott
-Calling scott...
-Connected to scott (192.168.1.20:7600, direct).
+$ sending call alice
+Calling alice...
+Connected to alice (192.168.1.20:7600, direct).
 Safety number: 40417 88213 09256 61190 37702 15548 92031 77460 21985 63307 48122 05519
 Read the first few digits to each other. If they differ, hang up.
 
-● TALKING VOX you ▮▮▮▮▮    scott ▮▮       loss 0.0%  ns on
+● TALKING VOX you ▮▮▮▮▮    alice ▮▮       loss 0.0%  ns on
 ```
 
 Status: **milestone 1** — working two-person encrypted calls on a LAN (or any
@@ -48,11 +48,11 @@ sending id                      # creates your identity, shows your ID
 sending invite --addr 192.168.1.20:7600   # an invite with where to reach you
 
 # swap invites out of band (in person, Signal, ...) and save each other
-sending add scott 'sending:abcd...@192.168.1.20:7600'
+sending add alice 'sending:abcd...@192.168.1.20:7600'
 
 # one of you listens, the other calls
 sending listen                  # accepts calls from saved contacts only
-sending call scott
+sending call alice
 ```
 
 On the call, compare the **safety number** out loud (both sides see the same

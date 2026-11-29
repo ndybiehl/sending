@@ -153,12 +153,12 @@ mod tests {
             addr: Some("10.0.0.5:7600".into()),
         };
         h.save_contact(Contact {
-            name: "scott".into(),
+            name: "alice".into(),
             invite: inv.clone(),
         })
         .unwrap();
-        let (name, got) = h.resolve("scott").unwrap();
-        assert_eq!(name.as_deref(), Some("scott"));
+        let (name, got) = h.resolve("alice").unwrap();
+        assert_eq!(name.as_deref(), Some("alice"));
         assert_eq!(got, inv);
         assert!(h.resolve("nobody").is_err());
         fs::remove_dir_all(&dir).unwrap();

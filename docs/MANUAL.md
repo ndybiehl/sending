@@ -143,10 +143,10 @@ appeared from a stranger.
 ### 3. Save each other's invites
 
 ```sh
-sending add scott 'sending:abcd...@192.168.1.20:7600'
+sending add alice 'sending:abcd...@192.168.1.20:7600'
 ```
 
-The name (`scott` in the example) cannot contain spaces. Sending will
+The name (`alice` in the example) cannot contain spaces. Sending will
 print a **safety number** for the two of you. Compare it with your friend
 in person or by voice so you know the invite was not swapped. You can
 list saved contacts later with:
@@ -172,13 +172,13 @@ By default this waits on UDP port 7600 and accepts a call from any saved
 contact. To accept only certain people, repeat `--from`:
 
 ```sh
-sending listen --from scott
+sending listen --from alice
 ```
 
 On the caller's machine:
 
 ```sh
-sending call scott
+sending call alice
 ```
 
 You can also call an invite string directly instead of a saved name.
@@ -295,8 +295,8 @@ Both sides of the call then pass the relay, and the listener must accept
 exactly one contact:
 
 ```sh
-sending listen --from scott --relay relay.example.com:7601
-sending call scott --relay relay.example.com:7601
+sending listen --from alice --relay relay.example.com:7601
+sending call alice --relay relay.example.com:7601
 ```
 
 If you omit the port, Sending assumes **7601** for a relay. On `listen`,
