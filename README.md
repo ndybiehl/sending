@@ -215,8 +215,10 @@ Code layout:
 
 ## How to verify
 
-* **Read it.** The security-relevant code is `crates/sending-proto/src/session.rs`
-  (handshake + transport, ~400 lines) and `replay.rs`. Everything else is audio.
+* **Read it.** The security-relevant code is in `crates/sending-proto`:
+  `session.rs` (handshake, listener, encrypted transport), `handshake.rs` (the
+  handshake MACs and cookies), `replay.rs`, `identity.rs` (keys, invites) and
+  `relay.rs`. The app crate is mostly audio and the game.
 * **Run the tests:** `cargo test --all`. They make real UDP calls on
   localhost: a tone must cross the call; strangers, wrong keys, replayed
   handshakes, replayed or tampered packets must all fail; calls through the
