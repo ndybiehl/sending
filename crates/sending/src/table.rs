@@ -1025,7 +1025,6 @@ pub fn attune(
                 "your new friend".to_string()
             }
         };
-        let peer = conn.remote;
         let mut host = host_base.clone();
         // The code this person used is spent; others still work.
         host.tokens.retain(|t| Some(*t) != conn.joined_with);
@@ -1046,10 +1045,19 @@ pub fn attune(
             CallEnd::Lost => {}
         }
         // Dropped: wait for them to call back (they do so automatically).
+        // Anyone who could join before can come back (in a group call that
+        // is everyone, not just whoever called first).
         let sock = bind(port)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel2 = cancel.clone();
         let me2 = Arc::clone(me);
+        let back = host_base.clone();
+        let tokens_now: Vec<_> = back
+            .tokens
+            .iter()
+            .filter(|t| home.join_tokens().unwrap_or_default().contains(t))
+            .copied()
+            .collect();
         res = wait_screen(
             term,
             "RECONNECTING",
@@ -1061,11 +1069,16 @@ pub fn attune(
             &extra,
             Some(cancel),
             move || {
-                let rooms = relay_addr.map(|relay| RelayRooms {
-                    relay,
-                    rooms: vec![room_id(&me2.public, &peer)],
-                });
-                Connection::accept_multi(sock, &me2, &[peer], &[], rooms, &[], None, &cancel2)
+                Connection::accept_multi(
+                    sock,
+                    &me2,
+                    &back.allow,
+                    &tokens_now,
+                    back.relay,
+                    &[],
+                    None,
+                    &cancel2,
+                )
             },
         )?;
     };
@@ -1192,6 +1205,9 @@ fn call_screen(
         .save_dir
         .clone()
         .unwrap_or_else(crate::transfer::default_save_dir);
+    // The thread letting more people in (hosting only); joined after hanging
+    // up, so the port is free again for an immediate reconnect.
+    let mut door_thread: Option<thread::JoinHandle<()>> = None;
     let call = match &host {
         // Hosting: share the port, and keep the door open for more people.
         Some(h) => {
@@ -1207,8 +1223,8 @@ fn call_screen(
                 hero.name.clone(),
             )?;
             let door = call.door().expect("hosted");
-            let (ctl, h) = (controls.clone(), h.clone());
-            thread::Builder::new().name("door".into()).spawn(move || {
+            let (ctl, h, sock) = (controls.clone(), h.clone(), sock.clone());
+            door_thread = Some(thread::Builder::new().name("door".into()).spawn(move || {
                 let mut tokens = h.tokens;
                 while !ctl.stop.load(Ordering::Relaxed) {
                     // No timeout: restarting the listener would forget a
@@ -1234,7 +1250,7 @@ fn call_screen(
                         Err(_) => thread::sleep(Duration::from_millis(50)),
                     }
                 }
-            })?;
+            })?);
             call
         }
         None => Call::start(
@@ -1541,6 +1557,10 @@ fn call_screen(
     drop(mic);
     drop(spk);
     call.hang_up();
+    if let Some(t) = door_thread {
+        let _ = t.join();
+    }
+    drop(sock);
     term.title("");
     // Joined with a code but their card never arrived: still keep them.
     let _ = save_new(home, "friend", &mut log);

@@ -165,6 +165,9 @@ struct Seen {
 /// it is an older relay that never tags them.
 const OLD_RELAY_GRACE: Duration = Duration::from_secs(3);
 
+/// How often a waiting listener re-registers in its relay rooms.
+const RELAY_REJOIN: Duration = Duration::from_secs(5);
+
 /// How long the direct path may stay silent before we fall back to the relay.
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -559,6 +562,8 @@ impl Connection {
         let deadline = timeout.map(|t| Instant::now() + t);
         let mut buf = vec![0u8; MAX_PACKET + 64];
         let mut next_tick = Instant::now();
+        let mut next_join = Instant::now();
+        let started = Instant::now();
         // Handshakes we answered that have not yet been confirmed by an
         // authenticated transport packet, oldest first. Several at once, so a
         // stray HS1 (say, a replay we had never seen) can't push out the
@@ -570,9 +575,20 @@ impl Connection {
                 return Err(SessionError::Timeout);
             }
             if now >= next_tick {
+                // Stay registered in every room (the relay forgets members
+                // after 30 s; this also keeps our NAT mapping to it open).
                 if let Some(r) = &relay {
-                    for room in &r.rooms {
-                        let _ = socket.send_to(&crate::relay::join_packet(room), r.relay);
+                    if now >= next_join {
+                        for room in &r.rooms {
+                            let _ = socket.send_to(&crate::relay::join_packet(room), r.relay);
+                        }
+                        // Quickly at first, in case a JOIN is lost.
+                        next_join = now
+                            + if now.duration_since(started) < RELAY_REJOIN {
+                                Duration::from_secs(1)
+                            } else {
+                                RELAY_REJOIN
+                            };
                     }
                 }
                 for p in punch {
@@ -1234,6 +1250,7 @@ pub struct Hub {
     socket: Arc<UdpSocket>,
     legs: Mutex<Vec<(Arc<Connection>, Sender<Event>)>>,
     stop: AtomicBool,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Hub {
@@ -1243,12 +1260,14 @@ impl Hub {
             socket,
             legs: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
+            thread: Mutex::new(None),
         });
         let (hs_tx, hs_rx) = mpsc::sync_channel(HANDSHAKE_QUEUE);
         let h = hub.clone();
-        std::thread::Builder::new()
+        let t = std::thread::Builder::new()
             .name("hub".into())
             .spawn(move || h.run(hs_tx))?;
+        *hub.thread.lock().unwrap() = Some(t);
         Ok((hub, hs_rx))
     }
 
@@ -1270,8 +1289,16 @@ impl Hub {
             .retain(|(c, _)| !Arc::ptr_eq(c, conn));
     }
 
+    /// Stop reading the socket, and wait (one poll interval at most) until
+    /// the reading thread is gone, so the caller can bind the port again.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        let t = self.thread.lock().unwrap().take();
+        if let Some(t) = t {
+            if t.thread().id() != std::thread::current().id() {
+                let _ = t.join();
+            }
+        }
     }
 
     fn run(&self, handshakes: SyncSender<(Vec<u8>, SocketAddr)>) {

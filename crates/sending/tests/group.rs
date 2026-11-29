@@ -299,3 +299,66 @@ fn guest_calling_back_from_the_same_address_gets_straight_back_in() {
     host.hang_up();
     door_thread.join().unwrap();
 }
+
+#[test]
+fn hosting_frees_the_port_as_soon_as_the_call_ends() {
+    // After a hosted call drops, `attune` binds the same port again at once
+    // to wait for the reconnect; nothing may still be holding the socket.
+    let host_id = Identity::generate();
+    let carol = Identity::generate();
+    let (h_pub, c_pub) = (host_id.public, carol.public);
+    let hs = sock();
+    let haddr = hs.local_addr().unwrap();
+    let hs2 = hs.clone();
+    let host_thread = thread::spawn(move || {
+        let first = Connection::accept(
+            hs2,
+            &host_id,
+            &[c_pub],
+            None,
+            &[],
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        (host_id, first)
+    });
+    let _carol_leg = guest(&carol, h_pub, haddr);
+    let (host_id, first) = host_thread.join().unwrap();
+    let (hub, joins) = Hub::start(hs.clone()).unwrap();
+    let (_h_mic, h_rx) = mpsc::sync_channel::<Vec<f32>>(16);
+    let h_ctl = Controls::new(false, false);
+    let host = Call::start_hosted(
+        hub,
+        Arc::new(first),
+        h_rx,
+        h_ctl.clone(),
+        DEFAULT_BITRATE,
+        3,
+        std::env::temp_dir(),
+        "Host".into(),
+    )
+    .unwrap();
+    let door = host.door().unwrap();
+    let (ctl, hs3) = (h_ctl.clone(), hs.clone());
+    let door_thread = thread::spawn(move || {
+        while !ctl.stop.load(Ordering::Relaxed) {
+            if let Ok(c) = Connection::accept_queued(
+                hs3.clone(),
+                &joins,
+                &host_id,
+                &[c_pub],
+                &[],
+                None,
+                None,
+                &ctl.stop,
+            ) {
+                let _ = door.admit(c);
+            }
+        }
+    });
+    drop(hs);
+    thread::sleep(Duration::from_millis(300));
+    host.hang_up();
+    door_thread.join().unwrap();
+    UdpSocket::bind(haddr).expect("the port must be free right after hanging up");
+}
