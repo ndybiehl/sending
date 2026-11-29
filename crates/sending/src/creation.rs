@@ -425,7 +425,7 @@ fn draw_rolling(c: &mut Canvas, h: &Hero, elapsed: Duration, tick: u64) {
             x,
             w,
             y + 11,
-            "The roll is sealed. Press any key to assign your scores.",
+            "Sealed. Press any key to assign your scores.",
             Style::fg(PARCHMENT),
         );
     }

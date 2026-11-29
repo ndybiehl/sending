@@ -155,20 +155,34 @@ impl Canvas {
     }
 
     /// Centre `text` within the columns `x..x+w`.
+    /// Text wider than the columns is cut short with "…" rather than
+    /// spilling over whatever frame surrounds them.
     pub fn center_in(&mut self, x: u16, w: u16, y: u16, text: &str, style: Style) {
-        let n = text.chars().count() as u16;
-        self.text(x + w.saturating_sub(n) / 2, y, text, style);
+        let n = text.chars().count();
+        if n > w as usize {
+            let cut: String = text
+                .chars()
+                .take((w as usize).saturating_sub(1))
+                .chain(std::iter::once('…'))
+                .collect();
+            self.text(x, y, &cut, style);
+            return;
+        }
+        self.text(x + (w - n as u16) / 2, y, text, style);
     }
 
-    /// A box with a title in its top edge.
+    /// A box with a title in its top edge. Its inside is cleared, so a
+    /// backdrop drawn earlier doesn't show through the text in it.
     pub fn frame(&mut self, x: u16, y: u16, w: u16, h: u16, title: &str, style: Style) {
         if w < 2 || h < 2 {
             return;
         }
         let inner = (w - 2) as usize;
         self.text(x, y, &format!("╔{}╗", "═".repeat(inner)), style);
+        let blank = " ".repeat(inner);
         for row in 1..h - 1 {
             self.text(x, y + row, "║", style);
+            self.text(x + 1, y + row, &blank, BLANK.style);
             self.text(x + w - 1, y + row, "║", style);
         }
         self.text(x, y + h - 1, &format!("╚{}╝", "═".repeat(inner)), style);
@@ -264,7 +278,10 @@ impl Canvas {
             .sum::<u16>()
             .saturating_sub(2);
         if total <= self.w {
-            self.buttons((self.w - total) / 2, y, total + 2, items)
+            // Clear the strip first so nothing behind shows between buttons.
+            let x = (self.w - total) / 2;
+            self.text(x, y, &" ".repeat(total as usize), BLANK.style);
+            self.buttons(x, y, total + 2, items)
         } else {
             self.buttons(1, y, self.w.saturating_sub(2), items)
         }
@@ -729,6 +746,18 @@ mod tests {
         ] {
             assert_eq!(parse_key(&key_name(k)), Some(k));
         }
+    }
+
+    #[test]
+    fn centred_text_never_spills_over_a_frame() {
+        let mut c = Canvas::new(20, 1);
+        c.center_in(2, 10, 0, "a sentence much longer than ten", Style::fg(INK));
+        let row: String = c.cells.iter().map(|cell| cell.ch).collect();
+        assert_eq!(row, "  a sentenc…        ");
+        let mut c = Canvas::new(20, 1);
+        c.center_in(2, 10, 0, "short", Style::fg(INK));
+        let row: String = c.cells.iter().map(|cell| cell.ch).collect();
+        assert_eq!(row, "    short           ");
     }
 
     #[test]

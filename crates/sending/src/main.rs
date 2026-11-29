@@ -53,13 +53,20 @@ enum Cmd {
     },
     /// Join a friend with the line they sent you: `sending join '<code>'`.
     Join {
+        /// The whole line your friend sent, e.g. 'sending:abcd...@192.168.1.20:7600#k3x...'
+        /// (keep the quotes).
         code: String,
         #[command(flatten)]
         opts: CallOpts,
     },
     /// Add a friend to your party from their sigil.
     #[command(visible_alias = "recruit")]
-    Add { name: String, invite: String },
+    Add {
+        /// What you'll call them: one word (letters, digits, - _ . ').
+        name: String,
+        /// Their sigil, `sending:<id>@<addresses>` (from `sending invite --plain`).
+        invite: String,
+    },
     /// List your party.
     #[command(visible_alias = "party")]
     Contacts,
@@ -67,10 +74,17 @@ enum Cmd {
     Devices,
     /// Choose your push-to-talk key: `sending ptt-key` (then press it) or
     /// `sending ptt-key f13`.
-    PttKey { key: Option<String> },
+    PttKey {
+        /// A key name: space, tab, f1-f24, insert, home, end, pageup, pagedown,
+        /// arrows, or one character (not m s v e n t f q y x).
+        key: Option<String>,
+    },
     /// Set your own relay (e.g. on a Raspberry Pi): `sending relay host:port`,
     /// `sending relay off`, or just `sending relay` to show it.
-    Relay { target: Option<String> },
+    Relay {
+        /// host:port of your relay (port 7601 if left out), or `off`.
+        target: Option<String>,
+    },
     /// Protect your identity key with a passphrase (or change or remove it).
     Passphrase,
     /// Show your character sheet.
@@ -81,6 +95,7 @@ enum Cmd {
         /// Only accept these contacts (default: your whole party).
         #[arg(long = "from")]
         from: Vec<String>,
+        /// UDP port to listen on (friends' invites name it).
         #[arg(long, default_value_t = DEFAULT_PORT)]
         port: u16,
         /// Send hole-punching packets to the caller's public address.
@@ -92,6 +107,7 @@ enum Cmd {
     /// Cast Sending: call a party member (by name) or a sigil.
     #[command(visible_alias = "cast")]
     Call {
+        /// A name from `sending party`, or a sigil.
         who: String,
         /// Local UDP port (0 = any).
         #[arg(long, default_value_t = 0)]
@@ -118,12 +134,15 @@ struct CallOpts {
     /// Disable noise suppression.
     #[arg(long)]
     no_denoise: bool,
-    /// Opus bitrate in bits/s (constant bitrate).
-    #[arg(long, default_value_t = DEFAULT_BITRATE)]
+    /// Opus bitrate in bits/s, 8000-128000 (constant bitrate).
+    #[arg(long, default_value_t = DEFAULT_BITRATE,
+          value_parser = clap::value_parser!(i32).range(8_000..=128_000))]
     bitrate: i32,
-    /// Jitter buffer in 20 ms frames (higher = smoother on bad networks, more delay).
-    #[arg(long, default_value_t = 3)]
-    jitter: usize,
+    /// Smallest jitter buffer, in 20 ms frames (1-12). It grows by itself
+    /// when packets arrive unevenly and shrinks back when they don't.
+    #[arg(long, default_value_t = 3,
+          value_parser = clap::value_parser!(u8).range(1..=12))]
+    jitter: u8,
     /// Use a relay (only when a direct connection is impossible). It sees ciphertext only.
     #[arg(long, value_name = "HOST:PORT")]
     relay: Option<String>,
@@ -156,7 +175,7 @@ impl CallOpts {
             output: self.output.clone(),
             denoise: !self.no_denoise,
             bitrate: self.bitrate,
-            jitter: self.jitter,
+            jitter: self.jitter as usize,
             relay: self.relay.clone(),
             share_card: !self.no_card,
             save_dir: self.save_dir.clone(),
@@ -183,10 +202,12 @@ fn main() -> Result<()> {
     let (me, created) = home.identity_with(&mut |prompt| Ok(tui::read_secret(prompt)?))?;
     let me = Arc::new(me);
     let welcome = created.then(|| {
-        format!(
-            "A new identity was forged for you. Its private key never leaves {}.",
-            home.dir.display()
-        )
+        let dir = home.dir.display().to_string();
+        let dir = match dirs::home_dir().map(|h| h.display().to_string()) {
+            Some(h) if dir.starts_with(&h) => format!("~{}", &dir[h.len()..]),
+            _ => dir,
+        };
+        format!("A new identity was forged for you. Its private key stays in {dir}.")
     });
     let Some(cmd) = cli.cmd else {
         need_terminal()?;
@@ -328,7 +349,12 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Add { name, invite } => {
-            let invite = Invite::parse(&invite).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if !sending::config::valid_contact_name(&name) {
+                bail!("`{name}` can't be a name: use one word of letters, digits, - _ . or ' (at most 32)");
+            }
+            let invite = Invite::parse(&invite).map_err(|e| {
+                anyhow::anyhow!("that sigil didn't come through intact ({e}); ask your friend to send it again (it looks like `{APP_NAME}:<55 letters and digits>@<address>`)")
+            })?;
             if invite.id == me.public {
                 bail!("that's your own sigil");
             }
