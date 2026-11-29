@@ -1167,6 +1167,9 @@ pub fn attune(
 pub struct Link {
     pub muted: bool,
     pub deafened: bool,
+    /// The opening d20, once rolled: a reconnect continues the same casting
+    /// (same roll, no second cast or natural-20 bonus, only time XP).
+    pub roll: Option<u32>,
 }
 
 impl Link {
@@ -1176,6 +1179,7 @@ impl Link {
             // so a second "mute" would only get in the way.
             muted: settings.start_muted && !settings.ptt,
             deafened: settings.start_deafened,
+            roll: None,
         }
     }
 }
@@ -1319,7 +1323,8 @@ fn call_screen(
             }
         }
     };
-    let my_roll = OsDice.roll(20);
+    let rejoined = link.roll.is_some();
+    let my_roll = *link.roll.get_or_insert_with(|| OsDice.roll(20));
     let controls = Controls::new(settings.ptt, settings.denoise);
     // Calls open with mic and sound off (or as they were before a dropped
     // connection). Silent frames still flow while muted, so the traffic
@@ -1617,6 +1622,7 @@ fn call_screen(
                 sn_who: &sn_who,
                 seal: &seal,
                 my_roll,
+                rejoined,
                 since: started.elapsed(),
                 call: &call,
                 controls: &controls,
@@ -1766,7 +1772,11 @@ fn call_screen(
     }
 
     let secs = started.elapsed().as_secs();
-    let reward = hero.award(secs, my_roll);
+    let reward = if rejoined {
+        hero.award_more(secs)
+    } else {
+        hero.award(secs, my_roll)
+    };
     // A failed save costs XP, not the call; report it rather than crash.
     let saved = crate::config::write_private(&home.sheet_path(), &hero.to_file_string());
     if lost {
@@ -1928,6 +1938,8 @@ struct CallView<'a> {
     sn_who: &'a str,
     seal: &'a str,
     my_roll: u32,
+    /// A reconnect of the same casting: the roll is already known.
+    rejoined: bool,
     since: Duration,
     call: &'a Call,
     controls: &'a Controls,
@@ -2051,7 +2063,7 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
     }
     // Opening rolls.
     let ry = top + 10;
-    let tumbling = v.since < Duration::from_millis(1200);
+    let tumbling = !v.rejoined && v.since < Duration::from_millis(1200);
     if tumbling {
         let f = (v.tick * 7 % 20) + 1;
         c.text(

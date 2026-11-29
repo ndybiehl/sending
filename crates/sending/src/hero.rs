@@ -602,6 +602,19 @@ impl Hero {
         }
     }
 
+    /// More time on a casting that reconnected after a drop: time XP only
+    /// (the cast, its roll and any natural-20 bonus were counted already).
+    pub fn award_more(&mut self, call_secs: u64) -> Reward {
+        let old_level = self.level();
+        let xp = (call_secs / 6).min(10_000) as u32;
+        self.xp = self.xp.saturating_add(xp);
+        Reward {
+            xp,
+            old_level,
+            new_level: self.level(),
+        }
+    }
+
     // ----- persistence: a small key=value file next to identity.key -----
 
     pub fn to_file_string(&self) -> String {
@@ -1020,6 +1033,18 @@ mod tests {
                 assert!(back.scores().iter().all(|v| (1..=30).contains(v)), "{s}");
             }
         }
+    }
+
+    #[test]
+    fn a_reconnect_earns_time_but_not_another_cast() {
+        let mut h = rolled_hero();
+        h.assign(h.suggested_order()).unwrap();
+        let first = h.award(60, 20);
+        assert_eq!(first.xp, 10 + 5 + 25);
+        let (casts, nat20s, xp) = (h.casts, h.natural_20s, h.xp);
+        let more = h.award_more(60);
+        assert_eq!(more.xp, 10, "only the time");
+        assert_eq!((h.casts, h.natural_20s, h.xp), (casts, nat20s, xp + 10));
     }
 
     #[test]
