@@ -50,9 +50,18 @@ toolchain), `cargo fmt` clean. Not merged anywhere; nothing installed.
 - `sending-relay --strict` (opt-in) and `scripts/build-macos-local.sh` (stable signing).
 - `SENDING_FAKE_AUDIO=1`: run real calls without audio devices (testing).
 
+**Protocol v2 (this morning, approved)**: WireGuard-style MAC1 on HS1/HS2 (strangers who
+don't know your key can't make Sending do any DH work) and cookies when flooded (forged
+sources cost nothing). Incompatible with v1: a current caller says "their Sending is an
+older version... ask them to update"; a current listener names the friend who tried with an
+old version. Verified end to end against the previous release built from source, and
+through the previous release's relay.
+
 **For you to do**
-1. Update the relay on the Pi (`SENDING_RELAY=1 ... install.sh` once this is merged). When
-   all friends are updated, consider `--strict` (see manual).
+1. **Everyone must update** (protocol v2), including you on every machine. Update the relay
+   on the Pi too (`SENDING_RELAY=1 ... install.sh` once this is merged); v2 calls do work
+   through an old relay, but cookies and authenticated punching need the new one. `--strict`
+   stays opt-in as you decided.
 2. Signing: `scripts/build-macos-local.sh --dry-run`, then without `--dry-run` (may ask
    once for Keychain access to the GrokBar Local Dev key), `--install` to replace
    `~/.local/bin` safely. I did not run it.
@@ -67,10 +76,9 @@ ignore tagged/cookie JOINs). Only a `--strict` relay requires new clients.
 
 1. **Strict relay by default?** `--strict` is opt-in tonight so nobody gets locked out.
    Once everyone is updated it could become the default (and the service file's).
-2. **DoS hardening of HS1 (WireGuard-style MAC1).** A stranger's garbage HS1 still costs one
-   X25519 operation. A MAC keyed by your public key would let the listener drop packets from
-   anyone who doesn't know your key without DH, but it's an incompatible handshake change.
-   The README already lists DoS as out of scope; I only removed the replay cost.
+2. ~~DoS hardening of HS1~~: **done this morning on your go-ahead** (protocol v2, see the
+   09:45 entry). Everyone, including the relay, needs to update; current builds explain
+   version mismatches.
 3. ~~Join codes stored raw~~: done after all (05:30). The host now keeps only a digest of
    each code plus its relay room (both one-way), which needed no protocol change; old files
    are upgraded on first read.
@@ -334,3 +342,40 @@ which older guests ignore.
 - **YES to HS1 DoS hardening (open question 2, WireGuard-style MAC1 / cookie for HS1).** Randy approved the backward-incompatible handshake change. Implement it with tests, update docs/PROTOCOL.md, README/threat model, and note the compatibility break clearly (bump protocol version so old clients fail with a clear message, not a silent hang). Keep it on branch `claude/overnight-2026-11-29` only: no merge to main, no install, do not replace ~/.local/bin/sending, do not touch ~/Projects/sending or the live `sending` tmux session.
 - **Strict relay: keep `--strict` opt-in (NOT default).** Randy is undecided; leave the default as is. No further work needed on making it default.
 - Everything in RULES.md still applies (never /usage-credits, no spending, push only to the branch).
+
+### 09:45 — Protocol v2: HS1 DoS hardening (Randy approved open question 2)
+
+Randy's decisions arrived via the brief (~08:55): yes to the incompatible MAC1/cookie change
+with a version bump and clear messages; keep `--strict` opt-in.
+
+- New module `sending-proto/src/handshake.rs`: `mac1` (keyed BLAKE2s-128, key =
+  BLAKE2s(app || "/mac1/v2" || receiver's static public key)) on HS1 and HS2; `mac2` on HS1
+  keyed by a cookie; COOKIE reply (0x83, 57 bytes) sealing the cookie with ChaCha20-Poly1305
+  under a per-reply key derived from the listener's public key and a random 24-byte nonce,
+  bound to the HS1's mac1. No new dependencies (blake2's `Blake2sMac`, snow's cipher).
+- Listener: HS1 without a valid mac1 → dropped after one hash (no DH). More than 20 DH-costing
+  HS1s/s → busy for 5 s: HS1s without a valid mac2 get a COOKIE and nothing else, proven
+  sources are paced (2/s, burst 4). Cookie = MAC(secret rotated every 2 min, address || relay
+  room). Retransmissions are matched without their MACs.
+- Caller: echoes a cookie at once; checks HS2's mac1 before DH.
+- `PROTOCOL_VERSION` 2 (prologue `sending/voice/v2`). HS1/HS2 keep their type bytes so old
+  relays still forward them (relays now also forward COOKIE).
+- Version messages: a v2 caller also sends a marked v1 HS1 once a second; only an old
+  listener answers, and the caller then fails with `PeerTooOld` → "bea answered, but their
+  Sending is an older version that can't talk to yours... Ask them to update". A v2 listener
+  reads v1 HS1s at most once a second (never answering) and shows "testa tried to cast with
+  an older version of Sending..." on the attune screen (or as a note in a hosted call).
+  Probes are marked (`0xA5` in the timestamp's low byte) so they aren't mistaken for old
+  clients. Old builds themselves can only time out; that can't be fixed from this side.
+- Tests (each fails with its mechanism removed): junk and wrong-key HS1s cost no DH
+  (per-thread work counter); a flood triggers cookies while a friend still gets in; a v2
+  caller is told about an emulated v1 listener; a v2 listener notices a v1 caller and ignores
+  a probe. 119 tests total.
+- End to end with the previous release built from source in the scratchpad (never Randy's
+  installed binary; no call can connect across versions, so no audio device was opened):
+  old caller → new listener shows the notice; new caller → old listener gets the message;
+  v2 relayed call through the old relay works and punches through.
+- Docs: PROTOCOL.md (v2 layouts, MACs/cookies, versions), README (version note, threat
+  model), manual (updating, troubleshooting, security precautions).
+- Wait screens now size themselves to their text (the notice pushed the rune ring onto the
+  button row).
