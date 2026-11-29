@@ -1922,6 +1922,7 @@ mod tests {
         let mut relay = crate::relay::RelayState::new();
         let t = Instant::now();
         let txid = [3u8; 12];
+        let key = Identity::generate().public;
         for i in 0..200_000u32 {
             let mut p = r.bytes(1500);
             if !p.is_empty() {
@@ -1930,9 +1931,11 @@ mod tests {
                     packet::SEEN,
                     packet::FWD,
                     packet::HS1,
+                    packet::HS2,
+                    packet::COOKIE,
                     packet::DATA,
                     0x01,
-                ][(r.next() as usize) % 6];
+                ][(r.next() as usize) % 8];
             }
             if p.len() >= 20 && p[0] == 0x01 {
                 // Plausible STUN header, to get past the first checks.
@@ -1947,6 +1950,17 @@ mod tests {
             let _ = crate::relay::decode_addr(&p);
             let _ = crate::stun::parse_response(&p, &txid);
             let _ = crate::file::FileMsg::parse(&p);
+            let _ = (
+                handshake::hs1_body(&p),
+                handshake::hs1_mac1(&p),
+                handshake::hs2_body(&p),
+            );
+            if i % 10 == 0 {
+                let _ = handshake::hs1_mac1_ok(&p, &key);
+                let _ = handshake::hs1_mac2_ok(&p, &[1; HS_COOKIE_LEN]);
+                let _ = handshake::hs2_mac1_ok(&p, &key);
+                let _ = handshake::open_cookie_reply(&p, &key, &[2; 16]);
+            }
         }
         relay.expire(t + Duration::from_secs(3600));
         assert_eq!(relay.room_count(), 0);
