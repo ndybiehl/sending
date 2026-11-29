@@ -546,7 +546,7 @@ pub fn read_secret(prompt: &str) -> io::Result<zeroize::Zeroizing<String>> {
 }
 
 /// Keys the call screen already uses, which can't be the push-to-talk key.
-pub const RESERVED_KEYS: &[char] = &['m', 's', 'v', 'e', 'n', 't', 'f', 'q', 'y', 'x'];
+pub const RESERVED_KEYS: &[char] = &['m', 's', 'v', 'e', 'n', 't', 'f', 'q', 'y', 'x', 'w'];
 
 /// Human name for a key, also the form stored in `ptt-key.txt`.
 pub fn key_name(k: KeyCode) -> String {
@@ -736,6 +736,7 @@ mod tests {
         assert_eq!(parse_key("F13"), Some(KeyCode::F(13)));
         assert_eq!(parse_key("`"), Some(KeyCode::Char('`')));
         assert_eq!(parse_key("m"), None, "m is mute");
+        assert_eq!(parse_key("w"), None, "w shows the next safety number");
         assert_eq!(parse_key("Q"), None);
         assert_eq!(parse_key("f99"), None);
         for k in [

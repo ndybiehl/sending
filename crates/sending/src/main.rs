@@ -76,7 +76,7 @@ enum Cmd {
     /// `sending ptt-key f13`.
     PttKey {
         /// A key name: space, tab, f1-f24, insert, home, end, pageup, pagedown,
-        /// arrows, or one character (not m s v e n t f q y x).
+        /// arrows, or one character (not m s v e n t f q y x w).
         key: Option<String>,
     },
     /// Set your own relay (e.g. on a Raspberry Pi): `sending relay host:port`,
@@ -221,7 +221,7 @@ fn main() -> Result<()> {
         Cmd::PttKey { key } => {
             let code = match key {
                 Some(k) => tui::parse_key(&k).with_context(|| {
-                    format!("`{k}` can't be the push-to-talk key (try space, tab, f13, or a symbol like `); m s v e n t f q y x are taken")
+                    format!("`{k}` can't be the push-to-talk key (try space, tab, f13, or a symbol like `); m s v e n t f q y x w are taken")
                 })?,
                 None => {
                     let now = home.ptt_key().unwrap_or_else(|| "space".into());

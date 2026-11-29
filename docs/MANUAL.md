@@ -350,6 +350,7 @@ Keys:
 | `f` | Send a file or photo (type its path, or drag the file onto the window; Enter sends, Esc cancels) |
 | `y` | Accept the file your friend is offering |
 | `x` | Decline the file your friend is offering |
+| `w` | Group call (host): show the next person's safety number |
 | `q` or Esc | End the spell (hang up) |
 | Ctrl-C | End the spell |
 
@@ -372,6 +373,10 @@ nothing extra to set up: everyone just calls the host.
 - When a guest leaves, the call goes on for everyone else. When the host
   leaves, the call ends (guests reconnect if the host's connection only
   dropped).
+- **Safety numbers are per person.** Each guest checks theirs with the host.
+  The host has a different number with every guest: it appears in a note
+  when they join, and `w` (or clicking the number) steps through everyone's.
+  Read at least six groups with each of them.
 
 **How it works, and what it means for privacy.** Each guest has its own
 end-to-end encrypted link to the host, exactly like a two-person call. The

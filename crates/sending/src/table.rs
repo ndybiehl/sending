@@ -1290,8 +1290,8 @@ fn call_screen(
     let devices = format!("Mic: {}   Speaker: {}", clean(&mic.name), clean(&spk.name));
 
     let started = Instant::now();
-    let sn = call.conn.safety_number();
-    let seal = runes(&sn);
+    // Whose safety number is shown (a host checks each guest's in turn).
+    let mut sn_pick = 0usize;
     let mut peer: Option<PeerCard> = None;
     let mut log: VecDeque<Missive> = VecDeque::new();
     let mut typing: Option<Field> = None;
@@ -1372,16 +1372,26 @@ fn call_screen(
                         .into_iter()
                         .find(|c| c.invite.id == remote)
                         .map(|c| c.name);
+                    let sn = call
+                        .safety_numbers()
+                        .into_iter()
+                        .find(|(i, _, _)| *i == id)
+                        .map(|(_, _, sn)| sn)
+                        .unwrap_or_default();
                     match known {
                         Some(n) => {
                             call.set_leg_name(id, &n);
-                            log.push_back(Missive::note(format!("{n} joined the call.")));
+                            log.push_back(Missive::note(format!(
+                                "{n} joined the call. Your safety number with {n}: {sn} \
+                                 (read at least six groups with them; w shows it again)."
+                            )));
                         }
                         None => {
                             pending_saves.push((id, remote));
-                            log.push_back(Missive::note(
-                                "Someone joined with one of your join codes.".into(),
-                            ));
+                            log.push_back(Missive::note(format!(
+                                "Someone joined with one of your join codes. Your safety number \
+                                 with them: {sn} (w shows it again)."
+                            )));
                         }
                     }
                 }
@@ -1446,6 +1456,16 @@ fn call_screen(
         }
 
         let route = route_label(&call.conn);
+        let numbers = call.safety_numbers();
+        let (sn_who, sn) = match numbers.len() {
+            0 => (String::new(), String::new()),
+            1 => (String::new(), numbers[0].2.clone()),
+            n => {
+                let (_, who, sn) = &numbers[sn_pick % n];
+                (who.clone(), sn.clone())
+            }
+        };
+        let seal = runes(&sn);
         let mut c = term.canvas();
         draw_call(
             &mut c,
@@ -1455,6 +1475,7 @@ fn call_screen(
                 name: &name,
                 route: &route,
                 sn: &sn,
+                sn_who: &sn_who,
                 seal: &seal,
                 my_roll,
                 since: started.elapsed(),
@@ -1561,6 +1582,7 @@ fn call_screen(
             (KeyCode::Char('n'), _) => Controls::toggle(&controls.denoise),
             (KeyCode::Char('s'), _) => Controls::toggle(&controls.deafened),
             (KeyCode::Char('e'), _) => Controls::toggle(&controls.echo_cancel),
+            (KeyCode::Char('w'), _) => sn_pick = sn_pick.wrapping_add(1),
             (KeyCode::Char('t'), _) => typing = Some(Field::new(sending_proto::packet::MAX_TEXT)),
             (KeyCode::Char('f'), _) => picking = Some(Field::new(4096)),
             (KeyCode::Char('y'), _) => {
@@ -1763,6 +1785,8 @@ struct CallView<'a> {
     name: &'a str,
     route: &'a str,
     sn: &'a str,
+    /// In a group call, whose safety number `sn` is (empty in 1:1).
+    sn_who: &'a str,
     seal: &'a str,
     my_roll: u32,
     since: Duration,
@@ -1921,13 +1945,30 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
     c.text(x0, sy, "Runic seal ", Style::fg(DIM));
     c.text(x0 + 11, sy, v.seal, Style::bold(ARCANE));
     c.text(x0, sy + 1, "Safety no. ", Style::fg(DIM));
-    c.text(x0 + 11, sy + 1, v.sn, Style::bold(INK));
-    c.text(
-        x0,
-        sy + 2,
-        "Read the first six groups aloud together. If any differ, an impostor walks among you: hang up.",
-        Style::fg(DIM),
-    );
+    let end = c.text(x0 + 11, sy + 1, v.sn, Style::bold(INK));
+    if v.sn_who.is_empty() {
+        c.text(
+            x0,
+            sy + 2,
+            "Read the first six groups aloud together. If any differ, an impostor walks among you: hang up.",
+            Style::fg(DIM),
+        );
+    } else {
+        // Group call: one number per person; check each with that person.
+        c.text(
+            end + 1,
+            sy + 1,
+            &format!("({})", clean(v.sn_who)),
+            Style::fg(GOLD),
+        );
+        c.hit(x0, sy, w, 2, Hit::Key(KeyCode::Char('w')));
+        c.text(
+            x0,
+            sy + 2,
+            "Each person has their own number: read six groups with them. w: next person.",
+            Style::fg(DIM),
+        );
+    }
 
     // Meters.
     let my = sy + 4;

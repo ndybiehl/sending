@@ -138,6 +138,9 @@ pub struct Leg {
     pub conn: Arc<Connection>,
     pub files: Arc<Transfers>,
     pub name: Mutex<String>,
+    /// The safety number with this participant (computed once; it is a few
+    /// thousand hash rounds).
+    pub safety_number: String,
     /// The host named this guest from its own party list; their character
     /// card can't rename them after that.
     pinned: AtomicBool,
@@ -204,6 +207,8 @@ fn add_leg(
     conn: Arc<Connection>,
     inbound: Option<Receiver<Event>>,
 ) -> anyhow::Result<Arc<Leg>> {
+    // A few thousand hash rounds: done before taking the lock.
+    let safety_number = conn.safety_number();
     let mut legs = shared.legs.lock().unwrap();
     let id = if shared.host() {
         // Guests are numbered 1, 2, ... round and round, skipping numbers in
@@ -222,6 +227,7 @@ fn add_leg(
         conn: conn.clone(),
         files: Transfers::for_leg(id, conn, shared.save_dir.clone(), ev_tx),
         name: Mutex::new(format!("guest {id}")),
+        safety_number,
         pinned: AtomicBool::new(false),
         frames: AtomicU64::new(0),
         gone: AtomicBool::new(false),
@@ -401,6 +407,23 @@ impl Call {
         } else {
             self.shared.roster.lock().unwrap().clone()
         }
+    }
+
+    /// The safety number with each person you're directly connected to, as
+    /// (speaker number, name as shown, safety number): the host gets one per
+    /// guest (each must be checked on its own), a guest or 1:1 caller one.
+    pub fn safety_numbers(&self) -> Vec<(u8, String, String)> {
+        let legs = self.shared.legs();
+        legs.iter()
+            .map(|l| {
+                let name = if self.shared.host() {
+                    self.shared.shown_name(l.id)
+                } else {
+                    l.name.lock().unwrap().clone()
+                };
+                (l.id, name, l.safety_number.clone())
+            })
+            .collect()
     }
 
     /// Host: how many guests are connected.

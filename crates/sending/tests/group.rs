@@ -171,6 +171,21 @@ fn three_people_hear_each_other_through_the_host() {
     assert_eq!(names.len(), 3, "roster: {names:?}");
     assert_eq!(names[0], "Host");
 
+    // The host can check each guest's safety number on its own, and each
+    // matches what that guest sees for the host.
+    let at_host: Vec<String> = host
+        .safety_numbers()
+        .into_iter()
+        .map(|(_, _, sn)| sn)
+        .collect();
+    assert_eq!(at_host.len(), 2, "one number per guest");
+    assert_ne!(at_host[0], at_host[1]);
+    for guest in [&alice_call, &carol_call] {
+        let mine = guest.safety_numbers();
+        assert_eq!(mine.len(), 1);
+        assert!(at_host.contains(&mine[0].2));
+    }
+
     // A message from Carol reaches Alice with Carol's name on it.
     carol_call.send_text("hello party").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
