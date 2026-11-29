@@ -146,7 +146,14 @@ cargo install --locked --path crates/sending
 ```
 
 Your identity, party, and character live in your config folder, not in the
-program, so updating never touches them.
+program, so updating never touches them. (If you installed with the one-line
+install command, just run it again.)
+
+**Everyone needs the same protocol version.** The current version (2) protects
+its handshakes in a way older releases don't understand: a current Sending and
+an older one can't call each other. When that happens, the current one says so
+("their Sending is an older version... ask them to update"); the older one just
+never connects. Update your relay too (see below).
 
 ## Your first session
 
@@ -715,6 +722,12 @@ one and stays silent to them. Fix the clock that's wrong (turn on automatic
 time; a Raspberry Pi without internet time is a common culprit) and cast
 again.
 
+**"Their Sending is an older version that can't talk to yours"** (when
+casting), or **"... tried to cast with an older version of Sending"** (while
+attuned).
+Your friend needs to update: they run the install line again. Your identity
+and party are unaffected; nothing needs to be redone after updating.
+
 **"UDP port 7600 is already in use".**
 Another Sending is attuned (in another window or tab). Use that one, close
 it, or attune on another port with `--port` (your friend's invite must name
@@ -806,6 +819,12 @@ into UDP packets.
 9. **Size limits.** Packets are capped at 1,400 bytes, text messages at
    1,000 bytes, and character cards at 253 bytes; anything larger is
    refused.
+9a. **No work for strangers.** Every handshake message carries a MAC keyed by
+   the receiver's public key (as in WireGuard), so someone who doesn't know
+   your key can't make Sending do any cryptographic work at all, and a
+   listener flooded with handshakes first hands out a cookie bound to the
+   sender's address and only works for handshakes that echo it, so a flood
+   from forged addresses costs it nothing.
 9b. **The relay can't be tricked or borrowed.** Its answers carry a random
    tag from your request, and your friend is only told an address the relay
    itself confirmed, so someone forging packets from the relay can't learn

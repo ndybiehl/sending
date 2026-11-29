@@ -1,25 +1,32 @@
-# Wire protocol (v1)
+# Wire protocol (v2)
+
+Version 2 (this document) can't complete a handshake with version 1, the
+protocol of releases before handshake MACs. Both sides must run a current
+build; see [Versions](#versions) for what each side is told when they don't.
 
 All traffic is UDP. The first byte of every datagram is a type; all our types
 have the top bit set so they never collide with STUN (top two bits zero).
 
 | Type | Name | Body |
 | --- | --- | --- |
-| `0x81` | HS1 | Noise IK message 1 (caller → callee). Encrypted payload: 8-byte big-endian Unix time, optionally followed by a 16-byte join code. |
-| `0x82` | HS2 | Noise IK message 2 (callee → caller). Empty payload. |
+| `0x81` | HS1 | Noise IK message 1 (caller → callee; 104 bytes, or 120 with a join code), then `mac1: [u8; 16]` and `mac2: [u8; 16]`. Encrypted payload: 8-byte big-endian Unix time, optionally followed by a 16-byte join code. |
+| `0x82` | HS2 | Noise IK message 2 (callee → caller; 48 bytes), then `mac1: [u8; 16]`. Empty payload. |
+| `0x83` | COOKIE | Busy callee → caller: `nonce: [u8; 24]`, then the 16-byte cookie sealed with ChaCha20-Poly1305 (32 bytes). |
 | `0x90` | DATA | `nonce: u64 BE` then ChaCha20-Poly1305 ciphertext of an inner message. |
 | `0xA0` | JOIN | `room: [u8; 32]`, optionally followed by an 8-byte random `tag`, optionally followed by a 16-byte `cookie` (zeros until the relay has given one) — relay registration, never forwarded. |
 | `0xA1` | SEEN | Relay → client reply to JOIN: the client's own public address (`4|6`, IP, port BE), followed by the JOIN's `tag` if it had one, followed by a fresh `cookie` if the JOIN had a cookie field. |
-| `0xA2` | FWD | `room: [u8; 32]` then an HS1, HS2 or DATA packet, for the other member of that room. |
+| `0xA2` | FWD | `room: [u8; 32]` then an HS1, HS2, COOKIE or DATA packet, for the other member of that room. |
 | `0xB0` | PUNCH | 16 random bytes — NAT hole-punch filler, ignored. |
 
 ## Handshake
 
-`Noise_IK_25519_ChaChaPoly_BLAKE2s`, prologue `"<app>/voice/v1"`.
+`Noise_IK_25519_ChaChaPoly_BLAKE2s`, prologue `"<app>/voice/v2"`.
 
 1. The caller knows the callee's static key from the invite and sends HS1,
    retransmitting every 400 ms until HS2 arrives.
-2. The callee decrypts HS1, learns the caller's static key, and **drops it
+2. The callee first checks `mac1` (below), which costs one keyed hash; an HS1
+   without a valid one is dropped before any Diffie-Hellman work. It then
+   decrypts HS1, learns the caller's static key, and **drops it
    silently** unless that key is on its allow-list (or the payload carries one
    of the callee's unused join codes, compared in constant time) and the
    timestamp is within 15 minutes of its clock. Payloads of any length other
@@ -33,9 +40,52 @@ have the top bit set so they never collide with STUN (top two bits zero).
    * Up to 8 answered handshakes wait for confirmation at once (20 s each,
      oldest dropped first), so a stray HS1 can't displace the caller who is
      really there.
-3. The caller immediately sends an authenticated DATA keepalive. The callee only
+3. The caller checks HS2's `mac1` before any Diffie-Hellman work, reads it,
+   and immediately sends an authenticated DATA keepalive. The callee only
    considers the call connected once a DATA packet authenticates, so a replayed
    HS1 never results in a connected call (and a join code is only spent then).
+
+### MACs and cookies
+
+As in WireGuard. With `HASH` = BLAKE2s-256 and `MAC(key, m)` = keyed
+BLAKE2s-128:
+
+* `mac1 = MAC(HASH("<app>" || "/mac1/v2" || receiver_static_public), packet up to mac1)`.
+  Only someone who knows the receiver's public key can make it, so scanners and
+  strangers can't make a listener do any expensive work. On HS2 the receiver is
+  the caller.
+* `mac2 = MAC(cookie, packet up to mac2)`, or 16 zero bytes without a cookie.
+* A callee that does Diffie-Hellman work for more than 20 HS1s in a second is
+  *busy* for the next 5 s. While busy, an HS1 with a valid `mac1` but no valid
+  `mac2` gets a COOKIE reply and nothing else, and each source that does present
+  one may start at most 2 handshakes a second (burst 4).
+* `cookie = MAC(secret, sender address || relay room, if relayed)`, where
+  `secret` is random and replaced every 2 minutes (a cookie made with the
+  previous secret still counts). Only someone who receives packets at the
+  sender address can echo it, so forged source addresses cost nothing.
+* The COOKIE reply seals the cookie with ChaCha20-Poly1305 under
+  `HASH(HASH("<app>" || "/cookie/v2" || callee_static_public) || nonce)` (a
+  fresh random 24-byte nonce per reply, so no key encrypts twice), with the
+  triggering HS1's `mac1` as associated data: only the caller who sent that HS1,
+  and knows the callee's key, can open it. 57 bytes, smaller than any HS1.
+* A caller that opens a COOKIE re-sends its HS1 at once with `mac2` set. The
+  callee recognises a retransmission by the HS1 without its MACs.
+
+### Versions
+
+HS1 and HS2 keep their type bytes, so relays that predate version 2 still
+forward its handshakes (only COOKIE replies need a current relay).
+
+* A current **caller** also sends, once a second, a version-1 HS1 (the
+  `v1` prologue, no MACs, 105 or 121 bytes) whose timestamp's lowest byte is
+  `0xA5`. Only an older callee answers it; a 49-byte version-1 HS2 that
+  decrypts tells the caller the friend must update (it never confirms that
+  session).
+* A current **callee** never answers a version-1 HS1. At most once a second it
+  reads one (two Diffie-Hellman operations) and, if it comes from someone
+  allowed to call and isn't marked `0xA5`, tells its user which friend tried
+  with an older version.
+* Older builds can't be told anything: they just time out.
 
 An invite may list several addresses separated by commas
 (`<app>:<id>@a,b,c[#code]`). The caller sends HS1 to all of them each retry
@@ -182,7 +232,7 @@ send traffic to it. Without `--strict` every kind of JOIN enrols, as before.
 The answer is always smaller than the JOIN it answers. One address may be in up to 64 rooms (a listener waits in one per friend
 and per unused join code, on one socket), so packets are tagged: clients send
 `FWD room packet`, and the relay forwards the whole FWD datagram to the other
-member of that room, only for HS1/HS2/DATA inside, only from a member, within a
+member of that room, only for HS1/HS2/COOKIE/DATA inside, only from a member, within a
 per-sender budget (1.5 MB/s, 3 MB burst). Untagged HS1/HS2/DATA from a member of
 exactly one room are still forwarded for older clients. Members expire after
 30 s of silence.

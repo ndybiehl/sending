@@ -33,6 +33,11 @@ encryption is the same as ever. See the [security precautions](docs/MANUAL.md#se
 Status: **milestone 1** — working two-person encrypted calls on a LAN (or any
 reachable address), in a full-screen terminal app. See [Roadmap](#roadmap).
 
+**Protocol version 2.** This version protects its handshakes in a way older
+releases don't understand, so everyone you call needs to update (run the
+install line again). A current Sending tells you when the other side is too
+old; an old one just never connects.
+
 ## User manual
 
 A plain-language [user manual](docs/MANUAL.md) covers install, character
@@ -135,7 +140,8 @@ macOS will ask once for microphone access for your terminal app.
 | Someone on the network (Wi-Fi, ISP, relay operator) listening in | Every packet is ChaCha20-Poly1305 encrypted with keys from a Noise handshake only the two of you can complete. |
 | Recording now, breaking keys later | Fresh ephemeral X25519 keys per call (forward secrecy). Stealing your identity key later does not decrypt past calls. |
 | Impersonation / man in the middle | The caller must already know the callee's public key (from the invite); the handshake fails for anyone else. The safety number lets you check the invite wasn't swapped. |
-| Strangers calling you, port scanners | The listener answers only allow-listed keys. To anyone else (including someone who doesn't know your key) the port is silent. |
+| Strangers calling you, port scanners | The listener answers only allow-listed keys. To anyone else (including someone who doesn't know your key) the port is silent. Every handshake carries a MAC keyed by your public key, so someone who doesn't know it can't even make Sending do any cryptographic work. |
+| Handshake floods | Past 20 handshakes a second, the listener first hands out a cookie bound to the sender's address (as WireGuard does) and only works for handshakes that echo it, so floods from forged addresses cost nothing. |
 | Tampering, replay, injection | Authenticated encryption per packet, a 64-bit explicit nonce, and a sliding replay window. Replayed handshakes are never confirmed (a timestamp plus a required authenticated packet), one the listener already answered gets no reply at all, and a stray one can't push out the real caller. |
 | Inferring *what* you say from packet sizes | Opus runs at **constant bitrate**, so all voice packets are the same size. (Variable-bitrate encrypted VoIP has been shown to leak phrases.) |
 | Inferring *when* you talk | Silent frames keep flowing while you're muted or not talking, so traffic looks the same either way. |
@@ -161,7 +167,8 @@ macOS will ask once for microphone access for your terminal app.
   identity (stored with owner-only permissions). Anyone who copies it can pose
   as you in future calls, unless you protect it with `sending passphrase`
   (Argon2id + ChaCha20-Poly1305; asked once each time Sending starts).
-* **Denial of service.** Anyone can flood your UDP port.
+* **Denial of service.** Anyone can still fill up your connection with traffic;
+  Sending only makes sure that doing so costs your computer next to nothing.
 * **Post-quantum attackers.** X25519 is not quantum-resistant.
 
 ## Design and why this stack
