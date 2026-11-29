@@ -327,9 +327,9 @@ The call screen also shows:
 - **The opening roll.** Each side rolls a d20 as the call connects. A
   natural 20 is worth bonus XP; a natural 1 earns a joke. The call is
   already up by then, so the roll changes nothing but the text.
-- **The runic seal and the safety number.** Read the first few digit
-  groups aloud to each other. If they differ, hang up: an impostor may be
-  in the middle.
+- **The runic seal and the safety number.** Read at least the first six
+  digit groups aloud to each other. If any differ, hang up: an impostor may
+  be in the middle.
 - **Levels**: your voice level, theirs, and the "weave loss" (packet loss)
   percentage.
 - **Missives**: text messages for this call only.
@@ -455,17 +455,22 @@ gold).
 
 The safety number is 60 digits in 12 groups of 5. Both sides always see the
 same digits for the same pair of identities. You see it when you recruit
-someone, on every call, and a short prefix of it in `sending party`.
+someone, on every call, and its first six groups in `sending party`.
 
 The **runic seal** is 12 runes, one for each group of digits. It is there
 to look good and to make a mismatch jump out at a glance. **Always compare
 the digits**, not just the runes: the runes are a short summary, and only
 the digits are the full check.
 
-Read at least the first few groups out loud at the start of a call. If they
-match, you are talking to the key you recruited, and nobody is sitting in
-the middle. If they do not match, hang up and trade sigils again over a
-channel you trust.
+Read at least the first **six** groups out loud at the start of a call (all
+twelve is best). If they match, you are talking to the key you recruited,
+and nobody is sitting in the middle. If they do not match, hang up and trade
+sigils again over a channel you trust.
+
+Why six: someone who swaps the sigils you exchange can try billions of keys
+in advance until one gives the same *first few* digits as the real pair.
+One or two groups (or the runes alone) can be matched that way in minutes
+with a graphics card; six groups (30 digits) cannot be matched by anyone.
 
 ## Connecting over the internet
 

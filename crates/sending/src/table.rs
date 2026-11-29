@@ -1876,7 +1876,7 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
     c.text(
         x0,
         sy + 2,
-        "Read the first digits aloud to each other. If they differ, an impostor walks among you: hang up.",
+        "Read the first six groups aloud together. If any differ, an impostor walks among you: hang up.",
         Style::fg(DIM),
     );
 

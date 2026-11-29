@@ -334,7 +334,7 @@ fn main() -> Result<()> {
             println!("{name} joined your party.");
             println!("Runic seal:    {}", hero::runes(&sn));
             println!("Safety number: {sn}");
-            println!("Compare it with them (in person or by voice) to be sure the sigil wasn't swapped.");
+            println!("Compare it with them (in person or by voice), at least the first six groups, to be sure the sigil wasn't swapped.");
         }
         Cmd::Contacts => {
             for c in home.contacts()? {
@@ -342,7 +342,8 @@ fn main() -> Result<()> {
                     "{:<12} {}  safety {}",
                     c.name,
                     c.invite.encode(),
-                    &safety_number(&me.public, &c.invite.id)[..11]
+                    // The first six groups: what you compare on a call.
+                    &safety_number(&me.public, &c.invite.id)[..35]
                 );
             }
         }

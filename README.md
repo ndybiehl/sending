@@ -89,9 +89,10 @@ sending cast alice                              # aka: call
 sending hero                                    # your character sheet
 ```
 
-On the call, compare the **safety number** out loud (both sides see the same
-60 digits; the runic seal is drawn from them). If it matches, you are talking
-to the key you saved, and nobody is in the middle.
+On the call, compare the **safety number** out loud, at least the first six
+of its twelve groups (both sides see the same 60 digits; the runic seal is
+drawn from them, but is too short to rely on alone). If it matches, you are
+talking to the key you saved, and nobody is in the middle.
 
 Calls start in **push-to-talk** with sound off: your mic is live only while
 you hold the key (space by default; `sending ptt-key` to change it). Two big
