@@ -804,6 +804,12 @@ into UDP packets.
 9. **Size limits.** Packets are capped at 1,400 bytes, text messages at
    1,000 bytes, and character cards at 253 bytes; anything larger is
    refused.
+9b. **The relay can't be tricked or borrowed.** Its answers carry a random
+   tag from your request, and your friend is only told an address the relay
+   itself confirmed, so someone forging packets from the relay can't learn
+   your friend's IP. A relay run with `--strict` only accepts computers that
+   echo a cookie it sent them, so nobody can forge someone else's address
+   and use your relay to send them traffic.
 
 ### What the traffic gives away
 

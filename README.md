@@ -141,6 +141,8 @@ macOS will ask once for microphone access for your terminal app.
 | Inferring *when* you talk | Silent frames keep flowing while you're muted or not talking, so traffic looks the same either way. |
 | A friend's screen text attacking your terminal | Character cards are strictly validated and every received string is stripped of control and escape characters before it is drawn. |
 | Learning whether you share your character card | A fixed-size (256-byte) card packet is sent at the same moments in every call, empty with `--no-card`. |
+| Someone forging your relay's answers | The relay echoes a random tag from each request; your friend is only ever told an address the relay itself confirmed, so a forger can't learn your friend's IP by having them probe it. |
+| Your relay used to send traffic at someone else | With `--strict`, the relay only enrols addresses that echo a cookie it sent there, so a forged source address never becomes a forwarding target. |
 | Hidden code, telemetry, accounts | None. No accounts, no phone-home, no analytics, no auto-update. The only network traffic is to your peer (and to a STUN server or relay only if you ask). The source is all here. |
 
 **Not protected**
