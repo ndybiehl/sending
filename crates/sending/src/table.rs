@@ -788,6 +788,10 @@ pub fn cast(
     let me2 = Arc::clone(me);
     let id = invite.id;
     let token = invite.token;
+    // Esc stops the handshake too, so it can't connect after you gave up
+    // (which would leave them in a call with nobody).
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel2 = cancel.clone();
     let res = wait_screen(
         term,
         "CASTING SENDING",
@@ -797,9 +801,9 @@ pub fn cast(
             format!("(Is {name} attuned, waiting for a Sending? They press `a` in their tavern.)"),
         ],
         &|| None,
-        None,
+        Some(cancel),
         move || {
-            Connection::connect_paths(
+            Connection::connect_paths_cancellable(
                 sock,
                 &me2,
                 id,
@@ -807,6 +811,7 @@ pub fn cast(
                 relay,
                 Duration::from_secs(20),
                 token,
+                &cancel2,
             )
         },
     )?;
@@ -890,7 +895,7 @@ pub fn cast(
             &|| None,
             Some(cancel),
             move || loop {
-                let r = Connection::connect_paths(
+                let r = Connection::connect_paths_cancellable(
                     sock.clone(),
                     &me2,
                     id,
@@ -898,6 +903,7 @@ pub fn cast(
                     relay.clone(),
                     Duration::from_secs(3),
                     None,
+                    &cancel2,
                 );
                 match r {
                     Err(sending_proto::session::SessionError::Timeout)

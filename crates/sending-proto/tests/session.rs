@@ -1044,3 +1044,34 @@ fn relay_probe_tells_what_a_relay_supports() {
     let e = probe(&me, nowhere, Duration::from_millis(700)).unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
 }
+
+#[test]
+fn giving_up_on_a_call_stops_the_handshake_at_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let alice = Identity::generate();
+    let bob = Identity::generate().public;
+    let dead = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let nowhere = dead.local_addr().unwrap(); // bound but never answers
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c2 = cancel.clone();
+    let t = thread::spawn(move || {
+        let start = Instant::now();
+        let r = Connection::connect_paths_cancellable(
+            sock(),
+            &alice,
+            bob,
+            vec![nowhere],
+            None,
+            Duration::from_secs(20),
+            None,
+            &c2,
+        );
+        (r.map(|_| ()), start.elapsed())
+    });
+    thread::sleep(Duration::from_millis(200));
+    cancel.store(true, Ordering::Relaxed);
+    let (r, took) = t.join().unwrap();
+    assert!(matches!(r, Err(SessionError::Timeout)));
+    assert!(took < Duration::from_millis(600), "took {took:?}");
+    drop(dead);
+}

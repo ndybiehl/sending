@@ -356,11 +356,18 @@ impl Connection {
     ) -> Result<Connection, SessionError> {
         match route {
             Route::Direct(a) => {
-                Self::connect_inner(socket, me, remote, vec![a], None, timeout, token)
+                Self::connect_inner(socket, me, remote, vec![a], None, timeout, token, None)
             }
-            r @ Route::Relay { .. } => {
-                Self::connect_inner(socket, me, remote, Vec::new(), Some(r), timeout, token)
-            }
+            r @ Route::Relay { .. } => Self::connect_inner(
+                socket,
+                me,
+                remote,
+                Vec::new(),
+                Some(r),
+                timeout,
+                token,
+                None,
+            ),
         }
     }
 
@@ -376,7 +383,34 @@ impl Connection {
         timeout: Duration,
         token: Option<JoinToken>,
     ) -> Result<Connection, SessionError> {
-        Self::connect_inner(socket, me, remote, targets, relay, timeout, token)
+        Self::connect_inner(socket, me, remote, targets, relay, timeout, token, None)
+    }
+
+    /// Like [`Connection::connect_paths`], but gives up with `Timeout` soon
+    /// after `cancel` becomes true (within one socket poll interval), so a UI
+    /// can stop calling without leaving a handshake running that might
+    /// still connect (and leave the other side with a call nobody is on).
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_paths_cancellable(
+        socket: Arc<UdpSocket>,
+        me: &Identity,
+        remote: PublicId,
+        targets: Vec<SocketAddr>,
+        relay: Option<Route>,
+        timeout: Duration,
+        token: Option<JoinToken>,
+        cancel: &AtomicBool,
+    ) -> Result<Connection, SessionError> {
+        Self::connect_inner(
+            socket,
+            me,
+            remote,
+            targets,
+            relay,
+            timeout,
+            token,
+            Some(cancel),
+        )
     }
 
     /// Call someone who may be reachable at any of several addresses (home
@@ -390,9 +424,10 @@ impl Connection {
         timeout: Duration,
         token: Option<JoinToken>,
     ) -> Result<Connection, SessionError> {
-        Self::connect_inner(socket, me, remote, targets, None, timeout, token)
+        Self::connect_inner(socket, me, remote, targets, None, timeout, token, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn connect_inner(
         socket: Arc<UdpSocket>,
         me: &Identity,
@@ -401,6 +436,7 @@ impl Connection {
         route: Option<Route>,
         timeout: Duration,
         token: Option<JoinToken>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Connection, SessionError> {
         let params: snow::params::NoiseParams = crate::NOISE_PARAMS.parse().expect("params");
         let prologue = crate::prologue();
@@ -425,7 +461,7 @@ impl Connection {
         let mut cookie: Option<[u8; COOKIE_LEN]> = None;
         loop {
             let now = Instant::now();
-            if now >= deadline {
+            if now >= deadline || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(SessionError::Timeout);
             }
             if now >= next_send {
