@@ -149,7 +149,8 @@ macOS will ask once for microphone access for your terminal app.
   never compare safety numbers, you could be talking to them.
 * **Your identity file.** `identity.key` in your config folder is your
   identity (stored with owner-only permissions). Anyone who copies it can pose
-  as you in future calls. It is not passphrase-protected yet.
+  as you in future calls, unless you protect it with `sending passphrase`
+  (Argon2id + ChaCha20-Poly1305; asked once each time Sending starts).
 * **Denial of service.** Anyone can flood your UDP port.
 * **Post-quantum attackers.** X25519 is not quantum-resistant.
 
@@ -263,7 +264,9 @@ libopus. Fully hermetic builds (e.g. Nix) are on the roadmap.
 - [x] **Mouse:** every on-screen key is a clickable button; click the MIC/SOUND
       bars; click a friend to choose and call.
 - [ ] **M2:** richer graphics in the terminal, global push-to-talk hotkey.
-- [ ] **M3:** passphrase-encrypted identity file, automatic hole punching via
+- [x] **Passphrase:** `sending passphrase` seals the identity key
+      (Argon2id 64 MiB + ChaCha20-Poly1305).
+- [ ] **M3:** automatic hole punching via
       the relay as a rendezvous, signed release binaries, Nix build.
 
 Speakers work: echo cancellation is on by default (`e` toggles it during a

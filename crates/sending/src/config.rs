@@ -86,16 +86,60 @@ impl Home {
     }
 
     /// Load the identity, creating one on first run. Returns (identity, created).
+    /// Fails if the identity is passphrase-protected; use [`Home::identity_with`].
     pub fn identity(&self) -> Result<(Identity, bool)> {
+        self.identity_with(&mut |_| bail!("your identity is protected by a passphrase"))
+    }
+
+    /// Like [`Home::identity`], asking `ask` for the passphrase (up to three
+    /// tries) if the key file is sealed.
+    pub fn identity_with(
+        &self,
+        ask: &mut dyn FnMut(&str) -> Result<zeroize::Zeroizing<String>>,
+    ) -> Result<(Identity, bool)> {
         let p = self.identity_path();
         if p.exists() {
             let s = fs::read_to_string(&p)?;
+            if crate::keyfile::is_sealed(&s) {
+                let mut prompt = "Passphrase for your Sending identity: ";
+                for _ in 0..3 {
+                    let pass = ask(prompt)?;
+                    match crate::keyfile::open(&s, &pass) {
+                        Ok(id) => return Ok((id, false)),
+                        Err(crate::keyfile::OpenError::WrongPassphrase) => {
+                            prompt = "Wrong passphrase, try again: ";
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                bail!("wrong passphrase");
+            }
             let id = Identity::from_file_string(&s).context("identity.key is corrupt")?;
             return Ok((id, false));
         }
         let id = Identity::generate();
         write_private(&p, &format!("{}\n", id.to_file_string()))?;
         Ok((id, true))
+    }
+
+    /// Is `identity.key` protected by a passphrase?
+    pub fn identity_is_sealed(&self) -> Result<bool> {
+        let p = self.identity_path();
+        Ok(p.exists() && crate::keyfile::is_sealed(&fs::read_to_string(&p)?))
+    }
+
+    /// Rewrite `identity.key`, sealed with `pass`, or plain if `None`. The
+    /// new file replaces the old one atomically, so a crash can't lose it.
+    pub fn set_passphrase(&self, id: &Identity, pass: Option<&str>) -> Result<()> {
+        let body = match pass {
+            Some(p) => crate::keyfile::seal(id, p)?,
+            None => format!("{}\n", id.to_file_string()),
+        };
+        let p = self.identity_path();
+        let tmp = self.dir.join("identity.key.new");
+        write_private(&tmp, &body)?;
+        fs::rename(&tmp, &p).with_context(|| format!("replacing {}", p.display()))?;
+        Ok(())
     }
 
     pub fn contacts(&self) -> Result<Vec<Contact>> {

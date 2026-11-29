@@ -459,6 +459,43 @@ pub fn poll(timeout: Duration) -> io::Result<Option<Input>> {
     })
 }
 
+/// Read a secret from the terminal without echoing it (outside full-screen
+/// mode). Esc or Ctrl-C cancels.
+pub fn read_secret(prompt: &str) -> io::Result<zeroize::Zeroizing<String>> {
+    use std::io::IsTerminal;
+    if !io::stdin().is_terminal() {
+        return Err(io::Error::other(
+            "a passphrase is needed; run this in a terminal",
+        ));
+    }
+    eprint!("{prompt}");
+    io::stderr().flush()?;
+    terminal::enable_raw_mode()?;
+    let mut s = zeroize::Zeroizing::new(String::new());
+    let result = loop {
+        match event::read() {
+            Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => match k.code {
+                KeyCode::Enter => break Ok(()),
+                KeyCode::Backspace => {
+                    s.pop();
+                }
+                KeyCode::Esc => break Err(io::Error::other("cancelled")),
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    break Err(io::Error::other("cancelled"))
+                }
+                KeyCode::Char(c) => s.push(c),
+                _ => {}
+            },
+            Ok(Event::Paste(p)) => s.push_str(&p),
+            Ok(_) => {}
+            Err(e) => break Err(e),
+        }
+    };
+    let _ = terminal::disable_raw_mode();
+    eprintln!();
+    result.map(|_| s)
+}
+
 /// A key press (not a release), as a plain code.
 pub fn pressed(i: &Input) -> Option<KeyCode> {
     match i {

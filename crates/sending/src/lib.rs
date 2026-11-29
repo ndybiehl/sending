@@ -10,6 +10,7 @@ pub mod dsp;
 pub mod echo;
 pub mod hero;
 pub mod jitter;
+pub mod keyfile;
 pub mod portmap;
 pub mod table;
 pub mod transfer;

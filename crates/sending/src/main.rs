@@ -4,7 +4,7 @@ use sending::codec::DEFAULT_BITRATE;
 use sending::config::{Contact, Home};
 use sending::hero::{self, Hero};
 use sending::table::{self, CallSettings, TavernAction};
-use sending::tui::Term;
+use sending::tui::{self, Term};
 use sending::{audio, APP_NAME};
 use sending_proto::identity::{safety_number, Identity, Invite};
 use sending_proto::{stun, DEFAULT_PORT};
@@ -65,6 +65,8 @@ enum Cmd {
     Contacts,
     /// List audio devices.
     Devices,
+    /// Protect your identity key with a passphrase (or change or remove it).
+    Passphrase,
     /// Show your character sheet.
     Hero,
     /// Attune: wait for a Sending from your party.
@@ -166,7 +168,7 @@ fn need_terminal() -> Result<()> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let home = Home::new(cli.home)?;
-    let (me, created) = home.identity()?;
+    let (me, created) = home.identity_with(&mut |prompt| Ok(tui::read_secret(prompt)?))?;
     let me = Arc::new(me);
     let welcome = created.then(|| {
         format!(
@@ -183,6 +185,42 @@ fn main() -> Result<()> {
     }
     match cmd {
         Cmd::Id => println!("Your ID: {}", me.public),
+        Cmd::Passphrase => {
+            let sealed = home.identity_is_sealed()?;
+            println!(
+                "{}",
+                if sealed {
+                    "Your identity key is protected. Enter a new passphrase to change it, or \
+                     leave it empty to remove the protection."
+                } else {
+                    "Protect your identity key: anyone who copies it from this computer could \
+                     pose as you. With a passphrase, Sending asks for it each time it starts."
+                }
+            );
+            let new = tui::read_secret("New passphrase (empty = no passphrase): ")?;
+            if new.is_empty() {
+                if sealed {
+                    home.set_passphrase(&me, None)?;
+                    println!("Passphrase removed. Your key is stored unprotected again.");
+                } else {
+                    println!("No change.");
+                }
+            } else {
+                if new.chars().count() < 8 {
+                    bail!("use at least 8 characters (a few words is best)");
+                }
+                let again = tui::read_secret("Type it again: ")?;
+                if *again != *new {
+                    bail!("the two didn't match; nothing changed");
+                }
+                home.set_passphrase(&me, Some(&new))?;
+                println!(
+                    "Done. Sending will ask for this passphrase each time it starts. \
+                     If you forget it there is no way back: you'd make a new identity and \
+                     your friends would invite you again."
+                );
+            }
+        }
         Cmd::Invite {
             addr,
             plain,

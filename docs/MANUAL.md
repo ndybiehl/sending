@@ -527,8 +527,9 @@ folder named `sending`:
 That folder holds three files:
 
 - `identity.key`: your private identity. Anyone who copies this file can
-  pose as you in future calls. It is not passphrase-protected yet. Back it
-  up carefully and never share it.
+  pose as you in future calls, unless you protect it with a passphrase (see
+  below). Back it up carefully and never share it.
+- `join-codes.txt`: one-time join codes you've handed out and not yet used.
 - `contacts.txt`: your party (names and sigils).
 - `character.txt`: your character sheet (name, ancestry, class, the six
   dice rolls, assigned scores, XP, and a few counters). It holds no secrets.
@@ -539,6 +540,17 @@ chat logs, no other logs.
 
 `--home <dir>` (available on every command) uses a different folder. That
 is how you run two separate identities and characters on one machine.
+
+### Protecting your key with a passphrase
+
+```sh
+sending passphrase
+```
+
+Type a passphrase (a few words is best; at least 8 characters) twice.
+From then on Sending asks for it each time it starts. Run the same command
+again to change it, or enter nothing to remove it. If you forget it, there
+is no way to recover the key.
 
 ## Command reference
 
@@ -733,6 +745,14 @@ into UDP packets.
 
 20. **Private files.** Your identity key, party list, and character sheet
     are created readable only by you, in a folder only you can open.
+20b. **Optional passphrase.** `sending passphrase` seals your identity key:
+    the passphrase is stretched with Argon2id (64 MiB of memory, 3 passes,
+    so each guess is slow and expensive) into a key that encrypts the file
+    with ChaCha20-Poly1305. The cost settings are authenticated too, so a
+    tampered file can't quietly weaken them. The key file is replaced
+    atomically, so a crash can't leave you without one. Sending asks for
+    the passphrase once each time it starts. Forget it and there is no
+    recovery: make a new identity and have your friends invite you again.
 21. **Your private key stays put.** It never leaves your config folder.
     When background tasks need it to set up a call, they share the one
     copy in memory rather than duplicating it.
@@ -781,8 +801,8 @@ into UDP packets.
 - Anything on a compromised computer. Malware can still hear the
   microphone.
 - A swapped sigil, if you never compare safety numbers.
-- Your `identity.key` if someone copies it. It is not passphrase-protected
-  yet.
+- Your `identity.key` if someone copies it and you haven't set a
+  passphrase (`sending passphrase`), or if they also learn your passphrase.
 - Floods of traffic to your UDP port.
 - A future quantum attacker; X25519 is not quantum-resistant.
 
@@ -794,15 +814,14 @@ the threat model in the [README](../README.md).
 
 - There is no iPhone or iOS app. Sending runs on macOS and Linux only.
 - The app runs full-screen in a terminal; there is no separate window.
-- The identity file is not passphrase-protected.
 - Prebuilt, signed release binaries are not published yet.
 - Automatic hole punching via the relay is not built yet; you set
   `--punch` or `--relay` yourself.
 - Windows is not supported.
 
-Planned next: mouse support and richer graphics in the terminal, a global
-push-to-talk key, a passphrase on the identity file, automatic hole
-punching, and signed release binaries.
+Planned next: richer graphics in the terminal, a global push-to-talk key,
+automatic hole punching through your own relay, and signed release
+binaries.
 
 ## License
 
