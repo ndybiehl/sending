@@ -8,7 +8,7 @@ microphone, or the Keychain. Builds and tests ran only in this worktree.
 
 ## Morning summary (kept up to date)
 
-47 commits on `claude/overnight-2026-11-29`, tests 70 → 120, clippy clean (current
+49 commits on `claude/overnight-2026-11-29`, tests 70 → 121, clippy clean (current
 toolchain), `cargo fmt` clean. Not merged anywhere; nothing installed.
 
 **Security fixes (pass 1)**
@@ -54,8 +54,10 @@ toolchain), `cargo fmt` clean. Not merged anywhere; nothing installed.
 don't know your key can't make Sending do any DH work) and cookies when flooded (forged
 sources cost nothing). Incompatible with v1: a current caller says "their Sending is an
 older version... ask them to update"; a current listener names the friend who tried with an
-old version. Verified end to end against the previous release built from source, and
-through the previous release's relay.
+old version; and the old build itself gets a message on its call screen saying it is out of
+date, then the call ends (no silent hang on either side). Verified end to end against the
+previous release built from source (except the old side's call screen, which would open the
+microphone), and through the previous release's relay.
 
 **For you to do**
 1. **Everyone must update** (protocol v2), including you on every machine. Update the relay
