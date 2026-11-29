@@ -65,6 +65,29 @@ pub fn join_packet_tagged(room: &[u8; 32], tag: &[u8; SEEN_TAG_LEN]) -> Vec<u8> 
     p
 }
 
+/// Length of the relay's return-address cookie. A relay puts one in its
+/// answer to a cookie JOIN; it is bound to the address the answer went to,
+/// so only someone who really receives packets there can echo it. A relay
+/// run with `--strict` only lets in members whose JOIN echoes a valid
+/// cookie, so nobody can enrol someone else's address (and use the relay to
+/// send them traffic) by forging the source of a JOIN.
+pub const COOKIE_LEN: usize = 16;
+/// Cookies are good for one to two of these.
+const COOKIE_EPOCH: Duration = Duration::from_secs(120);
+
+/// `[JOIN][room][tag][cookie]`: a JOIN that asks for a cookie and echoes
+/// the last one received (all zeros before there is one). Always this size,
+/// so the answer (with a cookie) is still smaller than the request.
+pub fn join_packet_cookie(
+    room: &[u8; 32],
+    tag: &[u8; SEEN_TAG_LEN],
+    cookie: Option<&[u8; COOKIE_LEN]>,
+) -> Vec<u8> {
+    let mut p = join_packet_tagged(room, tag);
+    p.extend_from_slice(cookie.unwrap_or(&[0; COOKIE_LEN]));
+    p
+}
+
 /// `[FWD][room][packet]`: a packet for the other member of `room`.
 pub fn wrap(room: &[u8; 32], pkt: &[u8]) -> Vec<u8> {
     let mut p = Vec::with_capacity(33 + pkt.len());
@@ -103,12 +126,45 @@ pub fn parse_seen(pkt: &[u8]) -> Option<SocketAddr> {
 
 /// SEEN's address and, if the JOIN it answers was tagged, the tag.
 pub fn parse_seen_tagged(pkt: &[u8]) -> Option<(SocketAddr, Option<[u8; SEEN_TAG_LEN]>)> {
+    parse_seen_full(pkt).map(|(a, t, _)| (a, t))
+}
+
+/// `[SEEN][addr][tag][cookie]`: the answer to a cookie JOIN.
+pub fn seen_packet_cookie(
+    addr: SocketAddr,
+    tag: &[u8; SEEN_TAG_LEN],
+    cookie: &[u8; COOKIE_LEN],
+) -> Vec<u8> {
+    let mut p = seen_packet_tagged(addr, tag);
+    p.extend_from_slice(cookie);
+    p
+}
+
+/// What a SEEN says: our address, the JOIN's tag (if it had one) and a
+/// cookie (if the relay gave one).
+pub type Seen = (
+    SocketAddr,
+    Option<[u8; SEEN_TAG_LEN]>,
+    Option<[u8; COOKIE_LEN]>,
+);
+
+/// Parse a SEEN into its address, tag and cookie.
+pub fn parse_seen_full(pkt: &[u8]) -> Option<Seen> {
     if pkt.first() != Some(&packet::SEEN) {
         return None;
     }
     let (addr, used) = decode_addr(&pkt[1..])?;
-    let tag = pkt.get(1 + used..).and_then(|t| t.try_into().ok());
-    Some((addr, tag))
+    let rest = pkt.get(1 + used..).unwrap_or(&[]);
+    let tag = rest.get(..SEEN_TAG_LEN).and_then(|t| t.try_into().ok());
+    let cookie = match rest.len() {
+        n if n == SEEN_TAG_LEN + COOKIE_LEN => rest[SEEN_TAG_LEN..].try_into().ok(),
+        _ => None,
+    };
+    let tag = match rest.len() {
+        n if n == SEEN_TAG_LEN || n == SEEN_TAG_LEN + COOKIE_LEN => tag,
+        _ => None,
+    };
+    Some((addr, tag, cookie))
 }
 
 /// Compact address encoding: family byte (4 or 6), IP, port (big-endian).
@@ -151,6 +207,11 @@ pub fn decode_addr(b: &[u8]) -> Option<(SocketAddr, usize)> {
     }
 }
 
+/// Constant-time comparison (cookies).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 struct Member {
     addr: SocketAddr,
     seen: Instant,
@@ -172,16 +233,67 @@ pub enum Action {
 }
 
 /// Pure relay state machine (the binary wraps this in a socket loop).
-#[derive(Default)]
 pub struct RelayState {
     rooms: HashMap<[u8; 32], Vec<Member>>,
     by_addr: HashMap<SocketAddr, Vec<[u8; 32]>>,
     budgets: HashMap<SocketAddr, Budget>,
+    /// Keys the cookies; random per run, never stored.
+    secret: [u8; 32],
+    started: Instant,
+    /// Only JOINs that echo a valid cookie make someone a member.
+    strict: bool,
+}
+
+impl Default for RelayState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RelayState {
     pub fn new() -> Self {
-        Self::default()
+        let mut secret = [0u8; 32];
+        crate::stun::getrandom(&mut secret);
+        RelayState {
+            rooms: HashMap::new(),
+            by_addr: HashMap::new(),
+            budgets: HashMap::new(),
+            secret,
+            started: Instant::now(),
+            strict: false,
+        }
+    }
+
+    /// A relay that only enrols addresses that proved they receive its
+    /// packets (see [`COOKIE_LEN`]). Clients from before cookies can't use it.
+    pub fn strict() -> Self {
+        RelayState {
+            strict: true,
+            ..Self::new()
+        }
+    }
+
+    fn cookie(&self, addr: SocketAddr, epoch: u64) -> [u8; COOKIE_LEN] {
+        let mut h = Blake2s256::new();
+        h.update(b"relay-cookie/v1");
+        h.update(self.secret);
+        h.update(encode_addr(addr));
+        h.update(epoch.to_be_bytes());
+        let out = h.finalize();
+        out[..COOKIE_LEN].try_into().unwrap()
+    }
+
+    fn epoch(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.started).as_secs() / COOKIE_EPOCH.as_secs()
+    }
+
+    /// Is `cookie` one we gave `addr` in this epoch or the one before?
+    fn cookie_ok(&self, addr: SocketAddr, cookie: &[u8], now: Instant) -> bool {
+        let e = self.epoch(now);
+        [Some(e), e.checked_sub(1)]
+            .into_iter()
+            .flatten()
+            .any(|e| ct_eq(&self.cookie(addr, e), cookie))
     }
 
     pub fn room_count(&self) -> usize {
@@ -191,17 +303,31 @@ impl RelayState {
     /// Handle one datagram.
     pub fn handle(&mut self, from: SocketAddr, pkt: &[u8], now: Instant) -> Action {
         match pkt.first() {
-            Some(&packet::JOIN) if pkt.len() == 33 || pkt.len() == 33 + SEEN_TAG_LEN => {
+            Some(&packet::JOIN)
+                if [33, 33 + SEEN_TAG_LEN, 33 + SEEN_TAG_LEN + COOKIE_LEN].contains(&pkt.len()) =>
+            {
                 let Ok(room) = pkt[1..33].try_into() else {
                     return Action::Nothing;
                 };
-                self.join(from, room, now);
+                let echoed = pkt
+                    .get(33 + SEEN_TAG_LEN..)
+                    .filter(|c| c.len() == COOKIE_LEN)
+                    .is_some_and(|c| self.cookie_ok(from, c, now));
+                if !self.strict || echoed {
+                    self.join(from, room, now);
+                }
                 // Tell them their public address, so they can offer it to their
                 // friend inside the encrypted call. (No one else's address is
                 // ever revealed, and the reply is smaller than the request.)
-                Action::Reply(match pkt[33..].try_into() {
-                    Ok(tag) => seen_packet_tagged(from, tag),
-                    Err(_) => seen_packet(from),
+                let tag: Option<&[u8; SEEN_TAG_LEN]> = pkt
+                    .get(33..33 + SEEN_TAG_LEN)
+                    .and_then(|t| t.try_into().ok());
+                Action::Reply(match tag {
+                    Some(t) if pkt.len() == 33 + SEEN_TAG_LEN + COOKIE_LEN => {
+                        seen_packet_cookie(from, t, &self.cookie(from, self.epoch(now)))
+                    }
+                    Some(t) => seen_packet_tagged(from, t),
+                    None => seen_packet(from),
                 })
             }
             Some(&packet::FWD) => {
@@ -464,6 +590,92 @@ mod tests {
         let mut odd = join_packet(&room);
         odd.push(1);
         assert_eq!(r.handle(pa, &odd, t), Action::Nothing);
+    }
+
+    #[test]
+    fn strict_relay_only_enrols_addresses_that_echo_its_cookie() {
+        let a = Identity::generate().public;
+        let b = Identity::generate().public;
+        let room = room_id(&a, &b);
+        let pa: SocketAddr = "198.51.100.1:1000".parse().unwrap();
+        let pb: SocketAddr = "198.51.100.2:2000".parse().unwrap();
+        let victim: SocketAddr = "203.0.113.66:4444".parse().unwrap();
+        let mut r = RelayState::strict();
+        let t = Instant::now();
+        let tag = [1u8; SEEN_TAG_LEN];
+        let get_cookie = |r: &mut RelayState, from: SocketAddr, at: Instant| {
+            let Action::Reply(seen) = r.handle(from, &join_packet_cookie(&room, &tag, None), at)
+            else {
+                panic!("a cookie JOIN must be answered");
+            };
+            let (addr, got, cookie) = parse_seen_full(&seen).unwrap();
+            assert_eq!((addr, got), (from, Some(tag)));
+            cookie.expect("the answer carries a cookie")
+        };
+        // Old-style JOINs are answered, but don't make anyone a member.
+        assert_eq!(
+            r.handle(pa, &join_packet(&room), t),
+            Action::Reply(seen_packet(pa))
+        );
+        let ca = get_cookie(&mut r, pa, t);
+        assert_eq!(r.room_count(), 0);
+        // Echoing the cookie from the address it was sent to does.
+        r.handle(pa, &join_packet_cookie(&room, &tag, Some(&ca)), t);
+        assert_eq!(r.room_count(), 1);
+        // Someone forging the victim's address can't: they never saw the
+        // victim's cookie, and another address's cookie doesn't fit.
+        r.handle(victim, &join_packet_cookie(&room, &tag, Some(&ca)), t);
+        r.handle(
+            victim,
+            &join_packet_cookie(&room, &tag, Some(&[0; COOKIE_LEN])),
+            t,
+        );
+        assert_eq!(
+            r.handle(pa, &wrap(&room, &[packet::DATA, 1]), t),
+            Action::Nothing,
+            "nothing may be sent to an address that didn't prove itself"
+        );
+        // A real second member is let in and gets the traffic.
+        let cb = get_cookie(&mut r, pb, t);
+        r.handle(pb, &join_packet_cookie(&room, &tag, Some(&cb)), t);
+        assert_eq!(
+            r.handle(pa, &wrap(&room, &[packet::DATA, 1]), t),
+            Action::Forward(pb)
+        );
+        // Cookies run out after two epochs.
+        let pc: SocketAddr = "198.51.100.3:3000".parse().unwrap();
+        let cc = get_cookie(&mut r, pc, t);
+        let other = room_id(&a, &Identity::generate().public);
+        let late = t + COOKIE_EPOCH * 2 + Duration::from_secs(1);
+        r.handle(pc, &join_packet_cookie(&other, &tag, Some(&cc)), late);
+        assert_eq!(r.room_count(), 1, "an old cookie must not work");
+        // Answers stay smaller than requests, for IPv6 senders too.
+        let v6: SocketAddr = "[2001:db8::1]:5".parse().unwrap();
+        let req = join_packet_cookie(&room, &tag, None);
+        let Action::Reply(ans) = r.handle(v6, &req, t) else {
+            panic!()
+        };
+        assert!(ans.len() < req.len(), "{} vs {}", ans.len(), req.len());
+    }
+
+    #[test]
+    fn lenient_relay_enrols_every_kind_of_join() {
+        let room = room_id(&Identity::generate().public, &Identity::generate().public);
+        let tag = [2u8; SEEN_TAG_LEN];
+        let t = Instant::now();
+        for (i, join) in [
+            join_packet(&room),
+            join_packet_tagged(&room, &tag),
+            join_packet_cookie(&room, &tag, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut r = RelayState::new();
+            let from: SocketAddr = ([10, 0, 0, i as u8 + 1], 1000).into();
+            assert!(matches!(r.handle(from, &join, t), Action::Reply(_)));
+            assert_eq!(r.room_count(), 1, "join kind {i}");
+        }
     }
 
     #[test]

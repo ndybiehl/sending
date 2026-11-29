@@ -20,6 +20,13 @@ struct Args {
     /// Print room/member counts every minute (never addresses or contents).
     #[arg(long)]
     stats: bool,
+    /// Only let in addresses that prove they receive this relay's packets
+    /// (they echo a cookie from its answer), so nobody can enrol someone
+    /// else's address by forging it and use the relay to send them traffic.
+    /// Needs every client to be a version with relay cookies; older ones
+    /// can't use a strict relay.
+    #[arg(long)]
+    strict: bool,
 }
 
 fn main() -> std::io::Result<()> {
@@ -27,11 +34,16 @@ fn main() -> std::io::Result<()> {
     let sock = UdpSocket::bind(&args.listen)?;
     sock.set_read_timeout(Some(Duration::from_secs(1)))?;
     eprintln!(
-        "{}-relay listening on {}",
+        "{}-relay listening on {}{}",
         sending_proto::APP_NAME,
-        sock.local_addr()?
+        sock.local_addr()?,
+        if args.strict { " (strict)" } else { "" }
     );
-    let mut state = RelayState::new();
+    let mut state = if args.strict {
+        RelayState::strict()
+    } else {
+        RelayState::new()
+    };
     let mut buf = [0u8; sending_proto::packet::MAX_PACKET + 64];
     let mut last_expire = Instant::now();
     let mut last_stats = Instant::now();

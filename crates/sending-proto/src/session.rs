@@ -13,7 +13,7 @@
 use crate::file::FileMsg;
 use crate::identity::{is_weak_key, Identity, JoinToken, PublicId, JOIN_TOKEN_LEN, KEY_LEN};
 use crate::packet::{self, inner, MAX_PACKET, NONCE_LEN, TAG_LEN};
-use crate::relay::SEEN_TAG_LEN;
+use crate::relay::{COOKIE_LEN, SEEN_TAG_LEN};
 use crate::replay::ReplayWindow;
 use std::collections::VecDeque;
 use std::io;
@@ -126,18 +126,16 @@ impl Route {
             Route::Relay { relay, .. } => *relay,
         }
     }
-    fn send_join(&self, sock: &UdpSocket) -> io::Result<()> {
-        if let Route::Relay { relay, room } = self {
-            sock.send_to(&crate::relay::join_packet(room), relay)?;
-        }
-        Ok(())
-    }
     /// JOIN twice: plain (older relays only understand that) and tagged, so a
     /// newer relay's SEEN answer can be told apart from a forged one.
-    fn send_join_tagged(&self, sock: &UdpSocket, tag: &[u8; SEEN_TAG_LEN]) -> io::Result<()> {
+    fn send_join_tagged(
+        &self,
+        sock: &UdpSocket,
+        tag: &[u8; SEEN_TAG_LEN],
+        cookie: Option<&[u8; COOKIE_LEN]>,
+    ) -> io::Result<()> {
         if let Route::Relay { relay, room } = self {
-            sock.send_to(&crate::relay::join_packet(room), relay)?;
-            sock.send_to(&crate::relay::join_packet_tagged(room, tag), relay)?;
+            send_joins(sock, *relay, room, tag, cookie);
         }
         Ok(())
     }
@@ -147,6 +145,31 @@ impl Route {
             Route::Direct(_) => pkt.to_vec(),
             Route::Relay { room, .. } => crate::relay::wrap(room, pkt),
         }
+    }
+}
+
+/// Register in `room` on `relay`: a cookie JOIN (tagged, echoing `cookie`
+/// once the relay has given one; a `--strict` relay only enrols those), and
+/// until then a plain one too, for relays from before tags and cookies.
+fn send_joins(
+    sock: &UdpSocket,
+    relay: SocketAddr,
+    room: &[u8; 32],
+    tag: &[u8; SEEN_TAG_LEN],
+    cookie: Option<&[u8; COOKIE_LEN]>,
+) {
+    if cookie.is_none() {
+        let _ = sock.send_to(&crate::relay::join_packet(room), relay);
+    }
+    let _ = sock.send_to(&crate::relay::join_packet_cookie(room, tag, cookie), relay);
+}
+
+/// A SEEN answering one of our JOINs (tagged with `tag`) that carries a
+/// cookie: the cookie.
+fn cookie_for(pkt: &[u8], tag: &[u8; SEEN_TAG_LEN]) -> Option<[u8; COOKIE_LEN]> {
+    match crate::relay::parse_seen_full(pkt)? {
+        (_, Some(t), Some(c)) if t == *tag => Some(c),
+        _ => None,
     }
 }
 
@@ -297,6 +320,8 @@ pub struct Connection {
     seen: Mutex<Seen>,
     /// Random tag on our JOINs, echoed by the relay in SEEN.
     join_tag: [u8; SEEN_TAG_LEN],
+    /// The relay's latest cookie for us, echoed in our JOINs.
+    cookie: Mutex<Option<[u8; COOKIE_LEN]>>,
     /// When this connection was set up.
     born: Instant,
     /// The socket is IPv6 (dual-stack), so IPv4 peers need v4-mapped addresses.
@@ -395,6 +420,9 @@ impl Connection {
         let deadline = Instant::now() + timeout;
         let mut next_send = Instant::now();
         let mut buf = vec![0u8; MAX_PACKET + 64];
+        let mut tag = [0u8; SEEN_TAG_LEN];
+        crate::stun::getrandom(&mut tag);
+        let mut cookie: Option<[u8; COOKIE_LEN]> = None;
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -402,7 +430,7 @@ impl Connection {
             }
             if now >= next_send {
                 if let Some(r) = &route {
-                    let _ = r.send_join(&socket);
+                    let _ = r.send_join_tagged(&socket, &tag, cookie.as_ref());
                     let _ = socket.send_to(&r.frame(&msg), r.target());
                 }
                 for t in &targets {
@@ -425,6 +453,15 @@ impl Connection {
             // Which path did this come in on?
             let via_relay = match &route {
                 Some(Route::Relay { relay, room }) if from == *relay => {
+                    if let Some(c) = cookie_for(&buf[..len], &tag) {
+                        // A strict relay forwards for us once we echo it:
+                        // register and resend right away.
+                        if cookie != Some(c) {
+                            cookie = Some(c);
+                            next_send = Instant::now();
+                        }
+                        continue;
+                    }
                     match crate::relay::unwrap(&buf[..len]) {
                         Some((r, inner)) if r == *room => Some(inner.to_vec()),
                         _ => continue, // SEEN, or another room
@@ -619,6 +656,9 @@ impl Connection {
         let mut next_tick = Instant::now();
         let mut next_join = Instant::now();
         let started = Instant::now();
+        let mut tag = [0u8; SEEN_TAG_LEN];
+        crate::stun::getrandom(&mut tag);
+        let mut cookie: Option<[u8; COOKIE_LEN]> = None;
         // Handshakes we answered that have not yet been confirmed by an
         // authenticated transport packet, oldest first. Several at once, so a
         // stray HS1 (say, a replay we had never seen) can't push out the
@@ -635,7 +675,7 @@ impl Connection {
                 if let Some(r) = &relay {
                     if now >= next_join {
                         for room in &r.rooms {
-                            let _ = socket.send_to(&crate::relay::join_packet(room), r.relay);
+                            send_joins(&socket, r.relay, room, &tag, cookie.as_ref());
                         }
                         // Quickly at first, in case a JOIN is lost.
                         next_join = now
@@ -681,6 +721,16 @@ impl Connection {
             let mut pkt: &[u8] = &buf[..len];
             if let Some(r) = &relay {
                 if from == r.relay {
+                    if let Some(c) = cookie_for(pkt, &tag) {
+                        // Re-register everywhere with it now (a strict relay
+                        // only enrols us once we echo it).
+                        if cookie != Some(c) {
+                            cookie = Some(c);
+                            next_join = Instant::now();
+                            next_tick = Instant::now();
+                        }
+                        continue;
+                    }
                     match crate::relay::unwrap(pkt) {
                         Some((room, inner)) if r.rooms.contains(&room) => {
                             via = Some(room);
@@ -816,6 +866,7 @@ impl Connection {
             last_direct_rx: Mutex::new(None),
             seen: Mutex::new(Seen::default()),
             join_tag,
+            cookie: Mutex::new(None),
             born: Instant::now(),
             socket_v6,
             candidates: Mutex::new(Vec::new()),
@@ -1053,11 +1104,22 @@ impl Connection {
         if let Route::Relay { relay, room } = &self.route {
             if from == *relay {
                 if let Some((me, tag)) = crate::relay::parse_seen_tagged(pkt) {
-                    let mut seen = self.seen.lock().unwrap();
-                    match tag {
-                        Some(t) if t == self.join_tag => seen.proven = Some(me),
-                        Some(_) => {} // someone else's answer, or forged
-                        None => seen.unproven = Some(me),
+                    {
+                        let mut seen = self.seen.lock().unwrap();
+                        match tag {
+                            Some(t) if t == self.join_tag => seen.proven = Some(me),
+                            Some(_) => {} // someone else's answer, or forged
+                            None => seen.unproven = Some(me),
+                        }
+                    }
+                    if let Some(c) = cookie_for(pkt, &self.join_tag) {
+                        let fresh = self.cookie.lock().unwrap().replace(c) != Some(c);
+                        if fresh {
+                            // A strict relay enrols us only now: don't wait.
+                            let _ =
+                                self.route
+                                    .send_join_tagged(&self.socket, &self.join_tag, Some(&c));
+                        }
                     }
                     return None;
                 }
@@ -1127,7 +1189,10 @@ impl Connection {
             |t: Option<Instant>, every: Duration| t.is_none_or(|t| now.duration_since(t) >= every);
         let mut p = self.punch.lock().unwrap();
         if due(p.last_join, Duration::from_secs(5)) {
-            let _ = self.route.send_join_tagged(&self.socket, &self.join_tag);
+            let cookie = *self.cookie.lock().unwrap();
+            let _ = self
+                .route
+                .send_join_tagged(&self.socket, &self.join_tag, cookie.as_ref());
             p.last_join = Some(now);
         }
         // Tell the peer where we can be reached: the address the relay proved
@@ -1188,7 +1253,9 @@ impl Connection {
 
     /// Re-register with the relay (call every few seconds in relay mode).
     pub fn refresh_route(&self) -> io::Result<()> {
-        self.route.send_join_tagged(&self.socket, &self.join_tag)
+        let cookie = *self.cookie.lock().unwrap();
+        self.route
+            .send_join_tagged(&self.socket, &self.join_tag, cookie.as_ref())
     }
 
     /// `addr` in the form this socket can send to. The app's socket is
@@ -1404,6 +1471,9 @@ impl Hub {
                 for (c, _) in legs.iter().filter(|(c, _)| c.owns(pkt, from)) {
                     c.process(pkt, from);
                 }
+                // The door's listener may be waiting for its relay cookie.
+                drop(legs);
+                let _ = handshakes.try_send((pkt.to_vec(), from));
                 continue;
             }
             // Relayed datagrams carry the real packet inside.

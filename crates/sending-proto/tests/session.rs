@@ -434,10 +434,19 @@ fn spawn_relay(secs: u64) -> SocketAddr {
 
 /// `old`: behave like a relay from before tagged JOINs (ignore them).
 fn spawn_relay_kind(secs: u64, old: bool) -> SocketAddr {
+    spawn_relay_with(secs, old, RelayState::new())
+}
+
+/// A relay started with `--strict`: only addresses that echo its cookie.
+fn spawn_strict_relay(secs: u64) -> SocketAddr {
+    spawn_relay_with(secs, false, RelayState::strict())
+}
+
+fn spawn_relay_with(secs: u64, old: bool, state: RelayState) -> SocketAddr {
     let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
     let raddr = relay.local_addr().unwrap();
     thread::spawn(move || {
-        let mut st = RelayState::new();
+        let mut st = state;
         let mut buf = [0u8; 2048];
         relay
             .set_read_timeout(Some(Duration::from_millis(200)))
@@ -529,6 +538,15 @@ fn relayed_call_punches_through_to_direct() {
 
 #[test]
 fn join_code_works_through_the_relay_alongside_party_rooms() {
+    join_code_through(spawn_relay(10));
+}
+
+#[test]
+fn join_code_works_through_a_strict_relay() {
+    join_code_through(spawn_strict_relay(10));
+}
+
+fn join_code_through(raddr: SocketAddr) {
     use sending_proto::relay::join_room;
     use sending_proto::session::RelayRooms;
     use std::sync::atomic::AtomicBool;
@@ -537,7 +555,6 @@ fn join_code_works_through_the_relay_alongside_party_rooms() {
     let guest = Identity::generate();
     let (h_pub, f_pub) = (host.public, friend.public);
     let code = [5u8; 16];
-    let raddr = spawn_relay(10);
     let rooms = vec![room_id(&h_pub, &f_pub), join_room(&h_pub, &code)];
     let t = thread::spawn(move || {
         let never = AtomicBool::new(false);
@@ -995,4 +1012,14 @@ fn a_friend_with_a_wrong_clock_gets_silence_but_we_learn_why() {
     let (who, skew) = recent_clock_refusal().expect("the listener should know why");
     assert_eq!(who, a_pub);
     assert!((-3605..=-3595).contains(&skew), "{skew}");
+}
+
+#[test]
+fn calls_punch_through_a_strict_relay_too() {
+    // A strict relay forwards only for addresses that echoed its cookie:
+    // both sides (the caller's handshake loop, the listener, and the call's
+    // own upkeep) must get and echo one, and punching must still work.
+    let raddr = spawn_strict_relay(12);
+    let (a, b) = punch_run(raddr, (dual_stack_sock(), dual_stack_sock()), 5, |_| ());
+    assert!(a && b, "caller punched: {a}, callee punched: {b}");
 }

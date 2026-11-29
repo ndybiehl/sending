@@ -8,8 +8,8 @@ have the top bit set so they never collide with STUN (top two bits zero).
 | `0x81` | HS1 | Noise IK message 1 (caller → callee). Encrypted payload: 8-byte big-endian Unix time, optionally followed by a 16-byte join code. |
 | `0x82` | HS2 | Noise IK message 2 (callee → caller). Empty payload. |
 | `0x90` | DATA | `nonce: u64 BE` then ChaCha20-Poly1305 ciphertext of an inner message. |
-| `0xA0` | JOIN | `room: [u8; 32]`, optionally followed by an 8-byte random `tag` — relay registration, never forwarded. |
-| `0xA1` | SEEN | Relay → client reply to JOIN: the client's own public address (`4|6`, IP, port BE), followed by the JOIN's `tag` if it had one. |
+| `0xA0` | JOIN | `room: [u8; 32]`, optionally followed by an 8-byte random `tag`, optionally followed by a 16-byte `cookie` (zeros until the relay has given one) — relay registration, never forwarded. |
+| `0xA1` | SEEN | Relay → client reply to JOIN: the client's own public address (`4|6`, IP, port BE), followed by the JOIN's `tag` if it had one, followed by a fresh `cookie` if the JOIN had a cookie field. |
 | `0xA2` | FWD | `room: [u8; 32]` then an HS1, HS2 or DATA packet, for the other member of that room. |
 | `0xB0` | PUNCH | 16 random bytes — NAT hole-punch filler, ignored. |
 
@@ -166,7 +166,18 @@ end of its SEEN, so the client can tell the relay's real answer from a forged
 one (anyone able to spoof the relay's address could otherwise make a client
 announce *their* address to its friend, who would then reveal its own IP to them
 by probing it). Relays from before the tag ignore a tagged JOIN, so clients send
-each JOIN both plain and tagged; old clients never tag and get plain SEENs. One address may be in up to 64 rooms (a listener waits in one per friend
+each JOIN both plain and tagged; old clients never tag and get plain SEENs.
+
+**Cookies (return routability).** A JOIN with the cookie field (57 bytes) gets a
+SEEN that also carries `cookie = BLAKE2s("relay-cookie/v1" || secret ||
+address || epoch)[..16]`, where `secret` is random per relay run and an epoch
+is 2 minutes; a cookie is valid in its epoch and the next. Clients echo the
+latest cookie in every JOIN (and send the plain JOIN only until a relay has
+answered with a cookie). A relay started with `--strict` only makes an address
+a member of a room when its JOIN echoes a valid cookie for that address, so a
+forged JOIN can't enrol someone else's address, and the relay can't be used to
+send traffic to it. Without `--strict` every kind of JOIN enrols, as before.
+The answer is always smaller than the JOIN it answers. One address may be in up to 64 rooms (a listener waits in one per friend
 and per unused join code, on one socket), so packets are tagged: clients send
 `FWD room packet`, and the relay forwards the whole FWD datagram to the other
 member of that room, only for HS1/HS2/DATA inside, only from a member, within a
