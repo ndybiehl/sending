@@ -208,3 +208,24 @@ Note: the session paused for a usage-limit reset around 00:35 and resumed at 04:
   with everyone let in during the session, and derives relay rooms from it on every restart
   (also for the group door). Unit test for `HostSetup`.
 - Jitter estimator resets after a ≥ 5 s gap; guests drop buffers of speakers who left.
+
+### 04:50 — End-to-end runs of the real app (no audio devices)
+
+Added `SENDING_FAKE_AUDIO=1` (no audio device is opened at all: the "mic" sends a quiet tone,
+the "speaker" drains and discards). With it I drove real calls between scratch `--home`
+copies in detached tmux sessions on localhost ports 7711–7713 and 7791 (never 7600, never
+the router: `--no-router`, `--addr`, local relay):
+
+| Flow | Result |
+| --- | --- |
+| 1:1 call (attune/cast), talk toggle, sound on, message both ways | works; escape text arrives as literal text |
+| Drop (caller frozen 19 s) → host RECONNECTING → caller back | works (port re-bind fix confirmed in the app) |
+| Three-way group call | works; found and fixed: first guest shown by card name, guests' "(you)" missing, guest's safety number not labelled as "with the host", "others" meter label, `::ffff:` in addresses |
+| Mid-session recruit joining the group | fixed: the door now also checks the current party list |
+| Join code onboarding (`invite --addr` → `join`) | works; both sides save each other; code consumed |
+| Joiner drops and reconnects | works; placeholder names ("your friend") now replaced by the saved names |
+| 300 kB file via the UI | byte-identical, mode 600, quarantine flag set |
+| Relayed call (dead direct address) via local `sending-relay` | **punched through to direct within ~1 s on dual-stack sockets** (the real-app case that used to fail) |
+
+The ROSTER message now carries the recipient's own number after the entries (`[0xFF][id]`),
+which older guests ignore.
