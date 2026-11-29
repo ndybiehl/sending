@@ -19,6 +19,6 @@ dirs = "7.0.0"
 getrandom = "0.3.4"
 nnnoiseless = "0.5.2"
 opus = "0.4.0"
-sending-proto = { version = "0.1.0", path = "../sending-proto" }
+sending-proto = { version = "0.2.0", path = "../sending-proto" }
 thiserror = "2.0.21"
 zeroize = "1.9.2"

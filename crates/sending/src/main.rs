@@ -14,10 +14,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Program version and the wire protocol it speaks (everyone you call needs
+/// the same protocol).
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (protocol 2)");
+
 #[derive(Parser)]
 #[command(
     name = APP_NAME,
-    version,
+    version = VERSION,
     about = "Private, peer-to-peer, end-to-end encrypted voice calls, cast like a spell.\n\
              Run with no command to enter the tavern."
 )]
@@ -681,4 +685,14 @@ fn print_sheet(h: &Hero) {
         "  Sendings cast: {}  Natural 20s: {}",
         h.casts, h.natural_20s
     );
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn version_names_the_protocol_actually_spoken() {
+        assert!(
+            super::VERSION.ends_with(&format!("(protocol {})", sending_proto::PROTOCOL_VERSION))
+        );
+    }
 }
