@@ -429,7 +429,10 @@ impl RelayState {
                 };
                 if !matches!(
                     inner.first(),
-                    Some(&packet::HS1) | Some(&packet::HS2) | Some(&packet::DATA)
+                    Some(&packet::HS1)
+                        | Some(&packet::HS2)
+                        | Some(&packet::COOKIE)
+                        | Some(&packet::DATA)
                 ) {
                     return Action::Nothing;
                 }

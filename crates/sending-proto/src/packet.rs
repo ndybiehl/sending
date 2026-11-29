@@ -6,6 +6,9 @@
 pub const HS1: u8 = 0x81;
 /// Noise IK message 2 (callee -> caller).
 pub const HS2: u8 = 0x82;
+/// A flooded listener's answer to an HS1: `[COOKIE][nonce 24][sealed
+/// cookie 32]` (see `crate::handshake`).
+pub const COOKIE: u8 = 0x83;
 /// Encrypted transport packet: `[DATA][nonce: u64 BE][ciphertext+tag]`.
 pub const DATA: u8 = 0x90;
 /// Relay registration: `[JOIN][room: 32 bytes]`. Never forwarded.

@@ -998,6 +998,7 @@ fn a_friend_with_a_wrong_clock_gets_silence_but_we_learn_why() {
         .write_message(&then.to_be_bytes(), &mut msg[1..])
         .unwrap();
     msg.truncate(1 + n);
+    sending_proto::handshake::seal_hs1(&mut msg, &b_pub, None);
     let caller = UdpSocket::bind("127.0.0.1:0").unwrap();
     caller
         .set_read_timeout(Some(Duration::from_millis(700)))
@@ -1074,4 +1075,225 @@ fn giving_up_on_a_call_stops_the_handshake_at_once() {
     assert!(matches!(r, Err(SessionError::Timeout)));
     assert!(took < Duration::from_millis(600), "took {took:?}");
     drop(dead);
+}
+
+/// An HS1 from `from` to `to` in protocol `version` with timestamp `ts`
+/// (version 2 sealed with its MACs, as a current client sends it).
+fn craft_hs1(
+    from: &Identity,
+    to: &sending_proto::identity::PublicId,
+    version: u8,
+    ts: u64,
+) -> Vec<u8> {
+    let params: snow::params::NoiseParams = sending_proto::NOISE_PARAMS.parse().unwrap();
+    let prologue = sending_proto::prologue_for(version);
+    let mut hs = snow::Builder::new(params)
+        .prologue(&prologue)
+        .unwrap()
+        .local_private_key(from.private_bytes())
+        .unwrap()
+        .remote_public_key(&to.0)
+        .unwrap()
+        .build_initiator()
+        .unwrap();
+    let mut msg = vec![0u8; 256];
+    msg[0] = packet::HS1;
+    let n = hs.write_message(&ts.to_be_bytes(), &mut msg[1..]).unwrap();
+    msg.truncate(1 + n);
+    if version >= 2 {
+        sending_proto::handshake::seal_hs1(&mut msg, to, None);
+    }
+    msg
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[test]
+fn handshakes_not_made_for_our_key_cost_no_work() {
+    use sending_proto::session::handshake_work_on_this_thread;
+    let bob = Identity::generate();
+    let b_pub = bob.public;
+    let friend = Identity::generate().public;
+    let bs = sock();
+    let baddr = bs.local_addr().unwrap();
+    let listener = thread::spawn(move || {
+        let r = Connection::accept(
+            bs,
+            &bob,
+            &[friend],
+            None,
+            &[],
+            Some(Duration::from_millis(1500)),
+        );
+        (r.is_err(), handshake_work_on_this_thread())
+    });
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    // Garbage of the right length, and real handshakes made for someone else.
+    for i in 0..300u32 {
+        let mut junk = vec![packet::HS1; 1 + 104 + 32];
+        junk[1..5].copy_from_slice(&i.to_be_bytes());
+        s.send_to(&junk, baddr).unwrap();
+    }
+    let other = Identity::generate().public;
+    for _ in 0..20 {
+        let stranger = Identity::generate();
+        s.send_to(&craft_hs1(&stranger, &other, 2, unix_now()), baddr)
+            .unwrap();
+    }
+    // A stranger who does know Bob's key: worth reading (and then refusing).
+    for _ in 0..3 {
+        let stranger = Identity::generate();
+        s.send_to(&craft_hs1(&stranger, &b_pub, 2, unix_now()), baddr)
+            .unwrap();
+    }
+    let (timed_out, work) = listener.join().unwrap();
+    assert!(timed_out, "nobody allowed called");
+    assert_eq!(work, 3, "only handshakes made for Bob's key cost anything");
+}
+
+#[test]
+fn a_flooded_listener_wants_cookies_and_friends_still_get_in() {
+    use sending_proto::session::handshake_work_on_this_thread;
+    let bob = Identity::generate();
+    let alice = Identity::generate();
+    let (a_pub, b_pub) = (alice.public, bob.public);
+    let bs = sock();
+    let baddr = bs.local_addr().unwrap();
+    let listener = thread::spawn(move || {
+        let r = Connection::accept(bs, &bob, &[a_pub], None, &[], Some(Duration::from_secs(8)));
+        (r.map(|c| c.remote), handshake_work_on_this_thread())
+    });
+    // Someone who knows Bob's key floods him with fresh handshakes (as if
+    // from forged addresses: it never answers cookies).
+    let flood: Vec<Vec<u8>> = (0..80)
+        .map(|_| craft_hs1(&Identity::generate(), &b_pub, 2, unix_now()))
+        .collect();
+    let f = UdpSocket::bind("127.0.0.1:0").unwrap();
+    f.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    for p in &flood {
+        f.send_to(p, baddr).unwrap();
+    }
+    let mut cookies = 0;
+    let mut buf = [0u8; 256];
+    while let Ok((n, _)) = f.recv_from(&mut buf) {
+        if n > 0 && buf[0] == packet::COOKIE {
+            cookies += 1;
+        }
+    }
+    assert!(cookies > 0, "a flooded listener answers with cookies");
+    // Alice still gets in: she gets a cookie too and answers with it.
+    let c = Connection::connect(
+        sock(),
+        &alice,
+        b_pub,
+        Route::Direct(baddr),
+        Duration::from_secs(5),
+    )
+    .expect("a real friend must get through a flood");
+    c.send_keepalive().unwrap();
+    let (who, work) = listener.join().unwrap();
+    assert_eq!(who.unwrap(), a_pub);
+    assert!(
+        work < 40,
+        "the flood stopped costing work once cookies were required: {work}"
+    );
+}
+
+/// A listener running protocol version 1, as in older releases.
+fn spawn_old_listener(me: Identity, allow: sending_proto::identity::PublicId) -> SocketAddr {
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = s.local_addr().unwrap();
+    thread::spawn(move || {
+        s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        let params: snow::params::NoiseParams = sending_proto::NOISE_PARAMS.parse().unwrap();
+        let mut buf = [0u8; 2048];
+        while let Ok((n, from)) = s.recv_from(&mut buf) {
+            if buf[0] != packet::HS1 {
+                continue;
+            }
+            let prologue = sending_proto::prologue_for(1);
+            let mut hs = snow::Builder::new(params.clone())
+                .prologue(&prologue)
+                .unwrap()
+                .local_private_key(me.private_bytes())
+                .unwrap()
+                .build_responder()
+                .unwrap();
+            let mut payload = [0u8; 64];
+            let Ok(pn) = hs.read_message(&buf[1..n], &mut payload) else {
+                continue;
+            };
+            if (pn != 8 && pn != 24) || hs.get_remote_static() != Some(&allow.0[..]) {
+                continue;
+            }
+            let mut out = vec![0u8; 256];
+            out[0] = packet::HS2;
+            let m = hs.write_message(&[], &mut out[1..]).unwrap();
+            out.truncate(1 + m);
+            let _ = s.send_to(&out, from);
+        }
+    });
+    addr
+}
+
+#[test]
+fn a_caller_is_told_when_the_friend_runs_an_older_version() {
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+    let (a_pub, b_pub) = (alice.public, bob.public);
+    let old = spawn_old_listener(bob, a_pub);
+    let start = Instant::now();
+    let r = Connection::connect(
+        sock(),
+        &alice,
+        b_pub,
+        Route::Direct(old),
+        Duration::from_secs(6),
+    );
+    assert!(matches!(r, Err(SessionError::PeerTooOld)), "{:?}", r.err());
+    assert!(start.elapsed() < Duration::from_secs(3), "said so promptly");
+}
+
+#[test]
+fn a_listener_notices_a_friend_calling_with_an_older_version() {
+    use sending_proto::session::recent_old_version_caller;
+    let bob = Identity::generate();
+    let alice = Identity::generate();
+    let carol = Identity::generate();
+    let (a_pub, b_pub, c_pub) = (alice.public, bob.public, carol.public);
+    let bs = sock();
+    let baddr = bs.local_addr().unwrap();
+    let listener = thread::spawn(move || {
+        Connection::accept(
+            bs,
+            &bob,
+            &[a_pub, c_pub],
+            None,
+            &[],
+            Some(Duration::from_millis(2600)),
+        )
+    });
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    s.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    // Carol runs a current version: her version probe (a marked v1 HS1)
+    // must not be mistaken for an old client.
+    let probe_ts = (unix_now() & !0xFF) | 0xA5;
+    s.send_to(&craft_hs1(&carol, &b_pub, 1, probe_ts), baddr)
+        .unwrap();
+    thread::sleep(Duration::from_millis(1200));
+    assert_ne!(recent_old_version_caller(), Some(c_pub));
+    // Alice really runs an old version.
+    let ts = unix_now() & !0xFF; // any timestamp without the marker
+    s.send_to(&craft_hs1(&alice, &b_pub, 1, ts), baddr).unwrap();
+    let mut buf = [0u8; 256];
+    assert!(s.recv_from(&mut buf).is_err(), "never answered");
+    assert!(listener.join().unwrap().is_err());
+    assert_eq!(recent_old_version_caller(), Some(a_pub));
 }

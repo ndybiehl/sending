@@ -328,3 +328,9 @@ which older guests ignore.
   digests in constant time. Old files are upgraded on first read (test), and an end-to-end
   join with a code works and spends it. No protocol change.
 - Threat model / manual: relay answer authentication and strict mode.
+
+
+## Randy decisions 2026-11-29 morning (added ~8:55 AM MT by Grok Bot, relaying Randy)
+- **YES to HS1 DoS hardening (open question 2, WireGuard-style MAC1 / cookie for HS1).** Randy approved the backward-incompatible handshake change. Implement it with tests, update docs/PROTOCOL.md, README/threat model, and note the compatibility break clearly (bump protocol version so old clients fail with a clear message, not a silent hang). Keep it on branch `claude/overnight-2026-11-29` only: no merge to main, no install, do not replace ~/.local/bin/sending, do not touch ~/Projects/sending or the live `sending` tmux session.
+- **Strict relay: keep `--strict` opt-in (NOT default).** Randy is undecided; leave the default as is. No further work needed on making it default.
+- Everything in RULES.md still applies (never /usage-credits, no spending, push only to the branch).

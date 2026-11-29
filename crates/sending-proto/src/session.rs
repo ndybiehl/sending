@@ -11,6 +11,7 @@
 //!   authenticated transport packet, which a replayer cannot produce.
 
 use crate::file::FileMsg;
+use crate::handshake::{self, HS_COOKIE_LEN};
 use crate::identity::{
     is_weak_key, join_digest, Identity, JoinDigest, JoinToken, PublicId, JOIN_TOKEN_LEN, KEY_LEN,
 };
@@ -44,9 +45,203 @@ const SEEN_HS1_TTL: Duration = Duration::from_secs(2 * MAX_CLOCK_SKEW_SECS + 60)
 /// Bound on the replay cache (only handshakes that passed every check, i.e.
 /// from real friends, are stored, so this is never reached in practice).
 const SEEN_HS1_MAX: usize = 4096;
-/// Bytes of an HS1 before its encrypted payload: type, ephemeral key, and
-/// the encrypted static key with its tag.
-const HS1_MIN: usize = 1 + KEY_LEN + KEY_LEN + TAG_LEN + 8 + TAG_LEN;
+/// How often a caller also sends a version-1 handshake, which only an older
+/// listener answers (so the caller can say "they need to update").
+const PROBE_EVERY: Duration = Duration::from_secs(1);
+/// Marks a version probe: the lowest byte of its timestamp. Older listeners
+/// don't look; a current one ignores probes instead of reporting an old client.
+const PROBE_MARK: u8 = 0xA5;
+/// Handshakes needing Diffie-Hellman work per second above which a listener
+/// insists on a cookie (proof of a real source address) first.
+const BUSY_HS1_PER_SEC: u32 = 20;
+/// How long a listener stays that strict after a burst.
+const BUSY_FOR: Duration = Duration::from_secs(5);
+/// While busy, handshakes each source address may still start, per second
+/// (and in a burst).
+const BUSY_PER_SOURCE: f64 = 2.0;
+const BUSY_SOURCE_BURST: f64 = 4.0;
+/// Cookies are keyed by a secret replaced this often (a cookie made with the
+/// previous one still counts).
+const COOKIE_SECRET_EVERY: Duration = Duration::from_secs(120);
+
+thread_local! {
+    /// Handshakes this thread did Diffie-Hellman work for (tests use it to
+    /// check that junk and floods cost nothing).
+    static HANDSHAKE_WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many handshakes the current thread has done Diffie-Hellman work for.
+/// Only meaningful for tests: it shows which packets were dropped for free.
+pub fn handshake_work_on_this_thread() -> u64 {
+    HANDSHAKE_WORK.with(|w| w.get())
+}
+
+fn count_handshake_work() {
+    HANDSHAKE_WORK.with(|w| w.set(w.get() + 1));
+}
+
+/// A version-1 HS1 to `remote` (the old prologue, a marked timestamp), and
+/// the handshake that can read an older listener's answer to it.
+fn v1_probe(
+    params: &snow::params::NoiseParams,
+    me: &Identity,
+    remote: &PublicId,
+    token: Option<JoinToken>,
+) -> Result<(snow::HandshakeState, Vec<u8>), SessionError> {
+    let prologue = crate::prologue_for(1);
+    let mut hs = builder(params, &prologue, me)?
+        .remote_public_key(&remote.0)?
+        .build_initiator()?;
+    // Within a few minutes of now (older listeners check that), marked.
+    let ts = (now_secs() & !0xFF) | PROBE_MARK as u64;
+    let mut hello = ts.to_be_bytes().to_vec();
+    if let Some(t) = token {
+        hello.extend_from_slice(&t);
+    }
+    let mut msg = vec![0u8; MAX_PACKET];
+    msg[0] = packet::HS1;
+    let n = hs.write_message(&hello, &mut msg[1..])?;
+    msg.truncate(1 + n);
+    Ok((hs, msg))
+}
+
+/// The last friend who tried to call with a version-1 Sending, and when.
+static OLD_PEER_NOTICE: Mutex<Option<(PublicId, Instant)>> = Mutex::new(None);
+
+/// Someone allowed to call (a friend, or a join-code holder) tried in the
+/// last minute with an older Sending that can't talk to this one.
+pub fn recent_old_version_caller() -> Option<PublicId> {
+    OLD_PEER_NOTICE
+        .lock()
+        .unwrap()
+        .filter(|(_, at)| at.elapsed() < Duration::from_secs(60))
+        .map(|(who, _)| who)
+}
+
+/// Read a version-1 HS1 (never answered) to learn whether a friend with an
+/// old Sending is trying to call, so our user can be told. Costs two DH
+/// operations; the caller rate-limits it.
+fn notice_old_caller(
+    pkt: &[u8],
+    me: &Identity,
+    allow: &dyn Fn(&PublicId) -> bool,
+    tokens: &[JoinDigest],
+) {
+    let params: snow::params::NoiseParams = crate::NOISE_PARAMS.parse().expect("params");
+    let prologue = crate::prologue_for(1);
+    let Ok(Ok(mut hs)) = builder(&params, &prologue, me).map(|b| b.build_responder()) else {
+        return;
+    };
+    count_handshake_work();
+    let mut payload = [0u8; 64];
+    let Ok(pn) = hs.read_message(&pkt[1..], &mut payload) else {
+        return;
+    };
+    let Some(rs) = hs
+        .get_remote_static()
+        .and_then(|k| <[u8; KEY_LEN]>::try_from(k).ok())
+    else {
+        return;
+    };
+    if pn < 8 || payload[7] == PROBE_MARK || is_weak_key(&rs) {
+        return; // malformed, or a current caller's version probe
+    }
+    let caller = PublicId(rs);
+    let invited = pn == 8 + JOIN_TOKEN_LEN && {
+        let mut t = [0u8; JOIN_TOKEN_LEN];
+        t.copy_from_slice(&payload[8..8 + JOIN_TOKEN_LEN]);
+        let d = join_digest(&t);
+        tokens.iter().any(|k| ct_eq(k, &d))
+    };
+    if invited || allow(&caller) {
+        *OLD_PEER_NOTICE.lock().unwrap() = Some((caller, Instant::now()));
+    }
+}
+
+/// A listener's flood defence: counts handshakes that need DH work and,
+/// past a threshold, insists on cookies and rate-limits each source.
+struct Busy {
+    window: Instant,
+    count: u32,
+    until: Option<Instant>,
+    secret: [u8; 32],
+    old_secret: [u8; 32],
+    rotated: Instant,
+    sources: std::collections::HashMap<SocketAddr, (f64, Instant)>,
+}
+
+impl Busy {
+    fn new() -> Self {
+        let mut secret = [0u8; 32];
+        crate::stun::getrandom(&mut secret);
+        let now = Instant::now();
+        Busy {
+            window: now,
+            count: 0,
+            until: None,
+            secret,
+            old_secret: secret,
+            rotated: now,
+            sources: std::collections::HashMap::new(),
+        }
+    }
+
+    fn busy(&mut self, now: Instant) -> bool {
+        if now.duration_since(self.rotated) >= COOKIE_SECRET_EVERY {
+            self.old_secret = self.secret;
+            crate::stun::getrandom(&mut self.secret);
+            self.rotated = now;
+        }
+        self.until.is_some_and(|u| now < u)
+    }
+
+    /// One more handshake is about to cost DH work.
+    fn note(&mut self, now: Instant) {
+        if now.duration_since(self.window) >= Duration::from_secs(1) {
+            self.window = now;
+            self.count = 0;
+        }
+        self.count += 1;
+        if self.count > BUSY_HS1_PER_SEC {
+            self.until = Some(now + BUSY_FOR);
+        }
+    }
+
+    /// The cookie for a sender: its address, and the relay room it came
+    /// through (all relayed callers share the relay's address).
+    fn cookie(secret: &[u8; 32], from: SocketAddr, room: Option<[u8; 32]>) -> [u8; HS_COOKIE_LEN] {
+        handshake::mac(
+            secret,
+            &[
+                &crate::relay::encode_addr(from),
+                room.as_ref().map_or(&[][..], |r| &r[..]),
+            ],
+        )
+    }
+
+    fn mac2_ok(&self, pkt: &[u8], from: SocketAddr, room: Option<[u8; 32]>) -> bool {
+        [&self.secret, &self.old_secret]
+            .iter()
+            .any(|s| handshake::hs1_mac2_ok(pkt, &Self::cookie(s, from, room)))
+    }
+
+    /// May this (proven) source start another handshake now?
+    fn source_ok(&mut self, from: SocketAddr, now: Instant) -> bool {
+        if self.sources.len() > 4096 {
+            self.sources.clear();
+        }
+        let (tokens, last) = self.sources.entry(from).or_insert((BUSY_SOURCE_BURST, now));
+        *tokens = (*tokens + now.duration_since(*last).as_secs_f64() * BUSY_PER_SOURCE)
+            .min(BUSY_SOURCE_BURST);
+        *last = now;
+        if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// Ephemeral keys of the HS1s this process has answered, with when. A
 /// captured HS1 replayed later is recognised by its (plaintext) ephemeral key
@@ -110,6 +305,9 @@ pub enum SessionError {
     Noise(#[from] snow::Error),
     #[error("message too large")]
     TooLarge,
+    /// The other side answered only in the previous protocol version.
+    #[error("their Sending is an older version that can't talk to this one; they need to update")]
+    PeerTooOld,
 }
 
 /// How packets reach the peer.
@@ -307,7 +505,8 @@ pub struct Connection {
     send_nonce: AtomicU64,
     replay: Mutex<ReplayWindow>,
     last_rx: Mutex<Instant>,
-    /// Callee only: (raw HS1, raw HS2), to answer a retransmitted HS1.
+    /// Callee only: (HS1 without its MACs, raw HS2), to answer a
+    /// retransmitted HS1.
     hs_cache: Option<(Vec<u8>, Vec<u8>)>,
     pub local: PublicId,
     pub remote: PublicId,
@@ -445,14 +644,25 @@ impl Connection {
         let mut hs = builder(&params, &prologue, me)?
             .remote_public_key(&remote.0)?
             .build_initiator()?;
-        let mut msg = vec![0u8; MAX_PACKET];
-        msg[0] = packet::HS1;
+        let mut body = vec![0u8; MAX_PACKET];
+        body[0] = packet::HS1;
         let mut hello = now_secs().to_be_bytes().to_vec();
         if let Some(t) = token {
             hello.extend_from_slice(&t);
         }
-        let n = hs.write_message(&hello, &mut msg[1..])?;
-        msg.truncate(1 + n);
+        let n = hs.write_message(&hello, &mut body[1..])?;
+        body.truncate(1 + n);
+        let seal = |cookie: Option<&[u8; HS_COOKIE_LEN]>| {
+            let mut m = body.clone();
+            handshake::seal_hs1(&mut m, &remote, cookie);
+            m
+        };
+        let mut msg = seal(None);
+        let mac1 = handshake::hs1_mac1(&msg).expect("sealed");
+        // A version-1 handshake too, once a second: only an older listener
+        // answers it, and then we can say so instead of timing out.
+        let (mut probe_hs, probe) = v1_probe(&params, me, &remote, token)?;
+        let mut next_probe = Instant::now();
 
         socket.set_read_timeout(Some(POLL))?;
         let deadline = Instant::now() + timeout;
@@ -466,17 +676,30 @@ impl Connection {
             if now >= deadline || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(SessionError::Timeout);
             }
-            if now >= next_send {
+            let probing = now >= next_probe;
+            if now >= next_send || probing {
+                let mut out: Vec<&[u8]> = Vec::new();
+                if now >= next_send {
+                    out.push(&msg);
+                    next_send = now + HS_RETRY;
+                }
+                if probing {
+                    out.push(&probe);
+                    next_probe = now + PROBE_EVERY;
+                }
                 if let Some(r) = &route {
                     let _ = r.send_join_tagged(&socket, &tag, cookie.as_ref());
-                    let _ = socket.send_to(&r.frame(&msg), r.target());
+                    for m in &out {
+                        let _ = socket.send_to(&r.frame(m), r.target());
+                    }
                 }
                 for t in &targets {
                     // One unreachable address (wrong network family, no route)
                     // must not stop the others.
-                    let _ = socket.send_to(&msg, t);
+                    for m in &out {
+                        let _ = socket.send_to(m, t);
+                    }
                 }
-                next_send = now + HS_RETRY;
             }
             let (len, from) = match socket.recv_from(&mut buf) {
                 Ok(v) => v,
@@ -512,8 +735,27 @@ impl Connection {
                 None if targets.contains(&from) => &buf[..len],
                 None => continue,
             };
-            if pkt.len() < 2 || pkt[0] != packet::HS2 {
-                continue;
+            match pkt.first() {
+                // A flooded listener wants proof that we're really at this
+                // address: answer with its cookie in mac2, right away.
+                Some(&packet::COOKIE) => {
+                    if let Some(c) = handshake::open_cookie_reply(pkt, &remote, &mac1) {
+                        msg = seal(Some(&c));
+                        next_send = Instant::now();
+                    }
+                    continue;
+                }
+                // An older listener answered the probe (and could prove it
+                // holds their key): tell the user why this can't work.
+                Some(&packet::HS2) if pkt.len() == handshake::HS2_V1_LEN => {
+                    let mut payload = [0u8; 64];
+                    if probe_hs.read_message(&pkt[1..], &mut payload).is_ok() {
+                        return Err(SessionError::PeerTooOld);
+                    }
+                    continue;
+                }
+                Some(&packet::HS2) if handshake::hs2_mac1_ok(pkt, &me.public) => {}
+                _ => continue,
             }
             // A small-order ephemeral would take the ephemeral DHs out of the
             // key schedule (no forward secrecy); only a broken peer sends one.
@@ -521,7 +763,10 @@ impl Connection {
                 continue;
             }
             let mut payload = [0u8; 64];
-            if hs.read_message(&pkt[1..], &mut payload).is_err() {
+            if hs
+                .read_message(&handshake::hs2_body(pkt)[1..], &mut payload)
+                .is_err()
+            {
                 continue; // forged or corrupted; keep waiting
             }
             let transport = hs.into_stateless_transport_mode()?;
@@ -703,6 +948,8 @@ impl Connection {
         // stray HS1 (say, a replay we had never seen) can't push out the
         // caller who is really there.
         let mut pending: VecDeque<(Connection, Instant)> = VecDeque::new();
+        let mut busy = Busy::new();
+        let mut last_v1: Option<Instant> = None;
         loop {
             let now = Instant::now();
             if deadline.is_some_and(|d| now >= d) || cancel.load(Ordering::Relaxed) {
@@ -788,6 +1035,25 @@ impl Connection {
             };
             match pkt.first() {
                 Some(&packet::HS1) => {
+                    // A version-1 client (an older Sending): never answered,
+                    // but now and then read, so our user can be told which
+                    // friend needs to update.
+                    if handshake::is_hs1_v1_len(pkt.len()) {
+                        if !busy.busy(now)
+                            && last_v1
+                                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
+                        {
+                            last_v1 = Some(now);
+                            notice_old_caller(pkt, me, allow, tokens);
+                        }
+                        continue;
+                    }
+                    // Not made for our key (a scanner, a stranger, garbage):
+                    // dropped after one keyed hash, with no DH work.
+                    if !handshake::is_hs1_len(pkt.len()) || !handshake::hs1_mac1_ok(pkt, &me.public)
+                    {
+                        continue;
+                    }
                     // A retransmission of one we answered: same reply again.
                     if pending
                         .iter()
@@ -796,15 +1062,32 @@ impl Connection {
                         continue;
                     }
                     // Cheap checks before any Diffie-Hellman work.
-                    let Some(ephemeral) = ephemeral_of(pkt).filter(|_| pkt.len() >= HS1_MIN) else {
+                    let Some(ephemeral) = ephemeral_of(pkt) else {
                         continue;
                     };
                     if is_weak_key(&ephemeral) || hs1_seen_before(&ephemeral) {
                         continue; // degenerate, or a replay of one we answered
                     }
+                    // Flooded: first make the sender prove its address is real
+                    // (a cookie only it can echo), and then pace each source.
+                    if busy.busy(now) {
+                        if !busy.mac2_ok(pkt, from, via) {
+                            let mac1 = handshake::hs1_mac1(pkt).expect("checked");
+                            let cookie = Busy::cookie(&busy.secret, from, via);
+                            let reply = handshake::cookie_reply(&me.public, &cookie, &mac1);
+                            let _ = socket.send_to(&route_for(via).frame(&reply), from);
+                            continue;
+                        }
+                        if !busy.source_ok(from, now) {
+                            continue;
+                        }
+                    }
+                    busy.note(now);
+                    count_handshake_work();
                     let mut hs = builder(&params, &prologue, me)?.build_responder()?;
                     let mut payload = [0u8; 64];
-                    let Ok(pn) = hs.read_message(&pkt[1..], &mut payload) else {
+                    let Ok(pn) = hs.read_message(&handshake::hs1_body(pkt)[1..], &mut payload)
+                    else {
                         continue;
                     };
                     let Some(rs) = hs.get_remote_static() else {
@@ -844,6 +1127,7 @@ impl Connection {
                     out[0] = packet::HS2;
                     let n = hs.write_message(&[], &mut out[1..])?;
                     out.truncate(1 + n);
+                    handshake::seal_hs2(&mut out, &caller);
                     let r = route_for(via);
                     let _ = socket.send_to(&r.frame(&out), from);
                     let transport = hs.into_stateless_transport_mode()?;
@@ -852,7 +1136,7 @@ impl Connection {
                         from,
                         r,
                         transport,
-                        Some((pkt.to_vec(), out)),
+                        Some((handshake::hs1_body(pkt).to_vec(), out)),
                         me.public,
                         caller,
                     );
@@ -925,7 +1209,7 @@ impl Connection {
     /// Answer a retransmitted HS1 (on whichever path it came in).
     fn handle_duplicate_hs1(&self, pkt: &[u8], from: SocketAddr, path: &Route) -> bool {
         if let Some((hs1, hs2)) = &self.hs_cache {
-            if hs1.as_slice() == pkt {
+            if handshake::is_hs1_len(pkt.len()) && hs1.as_slice() == handshake::hs1_body(pkt) {
                 let _ = self.socket.send_to(&path.frame(hs2), from);
                 return true;
             }
@@ -1527,7 +1811,11 @@ impl Hub {
                     // back from the same address after a drop, so it goes to
                     // the door even if the address belongs to a leg.
                     let dup = legs.iter().find(|(c, _)| {
-                        c.owns(pkt, from) && c.hs_cache.as_ref().is_some_and(|(h, _)| h == inner)
+                        c.owns(pkt, from)
+                            && handshake::is_hs1_len(inner.len())
+                            && c.hs_cache
+                                .as_ref()
+                                .is_some_and(|(h, _)| h == handshake::hs1_body(inner))
                     });
                     if let Some((c, _)) = dup {
                         c.process(pkt, from);

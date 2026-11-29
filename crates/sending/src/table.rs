@@ -707,27 +707,45 @@ fn wait_screen<T: Send + 'static>(
         }
         let mut c = term.canvas();
         draw_backdrop(&mut c);
-        let (x, y, w) = panel(&mut c, 70, 14, title);
+        // Tall enough for the text (a status note can run to a few lines),
+        // with the rune ring, the timer and the button below it.
+        let note = extra();
+        let inner = 70u16
+            .min(c.w.saturating_sub(2))
+            .max(20)
+            .saturating_sub(6)
+            .max(1) as usize;
+        let text_rows: u16 = lines
+            .iter()
+            .chain(note.iter())
+            .map(|l| Canvas::wrap(l, inner).len() as u16)
+            .sum();
+        let (x, y, w) = panel(&mut c, 70, (text_rows + 10).max(14), title);
         let mut row = y;
         for l in lines {
             row += c.para(x, row, w, l, Style::fg(PARCHMENT));
         }
-        if let Some(e) = extra() {
-            row += c.para(x, row, w, &e, Style::fg(DIM));
+        if let Some(e) = &note {
+            row += c.para(x, row, w, e, Style::fg(DIM));
         }
         let t = start.elapsed().as_millis() as usize / 120;
         let ring: String = (0..12)
             .map(|i| "ᚠᚢᚦᚨᚱᚲᚷᚹᚺᚾᛁᛃ".chars().nth((i + t) % 12).unwrap())
             .collect();
-        c.center_in(x, w, row + 2, &ring, Style::bold(ARCANE));
+        c.center_in(x, w, row + 1, &ring, Style::bold(ARCANE));
         c.center_in(
             x,
             w,
-            row + 4,
+            row + 3,
             &format!("{}s", start.elapsed().as_secs()),
             Style::fg(DIM),
         );
-        c.buttons(x, y + 9, w, &[("Esc", "break off", KeyCode::Esc)]);
+        c.buttons(
+            x,
+            (row + 5).max(y + 9),
+            w,
+            &[("Esc", "break off", KeyCode::Esc)],
+        );
         term.present(c)?;
         if let Some(i) = term.input(Duration::from_millis(80))? {
             if i == Input::Resize {
@@ -817,6 +835,13 @@ pub fn cast(
     )?;
     let mut conn = match res {
         None => return Ok("You let the spell fade.".into()),
+        Some(Err(sending_proto::session::SessionError::PeerTooOld)) => {
+            return Ok(format!(
+                "{name} answered, but their Sending is an older version that can't talk to \
+                 yours (this one protects its handshakes in a new way). Ask them to update: \
+                 the install line updates it."
+            ));
+        }
         Some(Err(e)) => {
             let code_hint = if token.is_some() {
                 " If they are, the join code may already have been used or be more than 7 days \
@@ -1005,6 +1030,18 @@ pub fn attune(
         allowed.iter().map(|(n, i)| (*i, n.clone())).collect();
     let extra = move || -> Option<String> {
         // Someone tried but their clock is off: say so, nothing else would.
+        // A friend with an older Sending: they only ever time out, so say it here.
+        if let Some(who) = sending_proto::session::recent_old_version_caller() {
+            let name = party_names
+                .iter()
+                .find(|(i, _)| *i == who)
+                .map(|(_, n)| n.clone())
+                .unwrap_or_else(|| "Someone with a join code".into());
+            return Some(format!(
+                "{name} tried to cast with an older version of Sending that can't talk to \
+                 this one. Ask them to update (the install line updates it)."
+            ));
+        }
         if let Some((who, skew)) = sending_proto::session::recent_clock_refusal() {
             let name = party_names
                 .iter()
@@ -1448,6 +1485,8 @@ fn call_screen(
     let mut tick = 0u64;
     let mut lost = false;
     let mut last_title = String::new();
+    // A friend with an older Sending trying to join this call (said once).
+    let mut told_old: Option<PublicId> = sending_proto::session::recent_old_version_caller();
     let end = loop {
         tick += 1;
         // Sound off/on applies to the speaker path immediately.
@@ -1456,6 +1495,24 @@ fn call_screen(
         if title != last_title {
             term.title(&title);
             last_title = title;
+        }
+        if call.is_host() {
+            let old = sending_proto::session::recent_old_version_caller();
+            if old.is_some() && old != told_old {
+                told_old = old;
+                let who = old
+                    .and_then(|k| {
+                        home.contacts()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .find(|c| c.invite.id == k)
+                    })
+                    .map_or_else(|| "Someone with a join code".to_string(), |c| c.name);
+                log.push_back(Missive::note(format!(
+                    "{who} tried to join with an older version of Sending that can't talk to \
+                     this one; ask them to update."
+                )));
+            }
         }
         // Name newcomers who joined with a code once their card arrives.
         if !pending_saves.is_empty() {
