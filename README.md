@@ -87,6 +87,7 @@ sending recruit alice 'sending:abcd...@192.168.1.20:7600'   # aka: add
 sending attune                                  # aka: listen
 sending cast alice                              # aka: call
 sending hero                                    # your character sheet
+sending doctor                                  # aka: scry (who can reach me, and why)
 ```
 
 On the call, compare the **safety number** out loud, at least the first six

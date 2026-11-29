@@ -1023,3 +1023,24 @@ fn calls_punch_through_a_strict_relay_too() {
     let (a, b) = punch_run(raddr, (dual_stack_sock(), dual_stack_sock()), 5, |_| ());
     assert!(a && b, "caller punched: {a}, callee punched: {b}");
 }
+
+#[test]
+fn relay_probe_tells_what_a_relay_supports() {
+    use sending_proto::relay::probe;
+    let me = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mine = me.local_addr().unwrap();
+    let current = probe(&me, spawn_relay(5), Duration::from_secs(2)).unwrap();
+    assert_eq!(current.seen, mine);
+    assert!(current.tags && current.cookies, "{current:?}");
+    let strict = probe(&me, spawn_strict_relay(5), Duration::from_secs(2)).unwrap();
+    assert!(strict.tags && strict.cookies);
+    let old = probe(&me, spawn_relay_kind(5, true), Duration::from_secs(2)).unwrap();
+    assert_eq!(old.seen, mine);
+    assert!(!old.tags && !old.cookies, "{old:?}");
+    // Nobody there.
+    let dead = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let nowhere = dead.local_addr().unwrap();
+    drop(dead);
+    let e = probe(&me, nowhere, Duration::from_millis(700)).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+}

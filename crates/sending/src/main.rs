@@ -89,6 +89,21 @@ enum Cmd {
     Passphrase,
     /// Show your character sheet.
     Hero,
+    /// Check what matters for reaching friends: your port, your addresses,
+    /// your router and your relay. Asks your router for its public address
+    /// (unless --no-router) and your relay who you are (if you have one).
+    #[command(visible_alias = "scry")]
+    Doctor {
+        /// The UDP port you attune on.
+        #[arg(long, default_value_t = DEFAULT_PORT)]
+        port: u16,
+        /// Relay to check (default: yours, from `sending relay`).
+        #[arg(long, value_name = "HOST:PORT")]
+        relay: Option<String>,
+        /// Don't ask the router anything.
+        #[arg(long)]
+        no_router: bool,
+    },
     /// Attune: wait for a Sending from your party.
     #[command(visible_alias = "attune")]
     Listen {
@@ -390,6 +405,11 @@ fn main() -> Result<()> {
                 println!("  {d}");
             }
         }
+        Cmd::Doctor {
+            port,
+            relay,
+            no_router,
+        } => doctor(&home, &me, port, relay, no_router)?,
         Cmd::Hero => match Hero::load(&home.sheet_path())? {
             Some(h) if h.is_complete() => print_sheet(&h),
             Some(_) => println!(
@@ -487,6 +507,157 @@ fn run_tavern(home: &Home, me: &Arc<Identity>, mut flash: Option<String>) -> Res
     }
     drop(term);
     println!("You leave the tavern. Safe travels, {}.", hero.name);
+    Ok(())
+}
+
+/// `sending doctor`: one line per thing that decides who can reach you,
+/// then what that means.
+fn doctor(
+    home: &Home,
+    me: &Identity,
+    port: u16,
+    relay: Option<String>,
+    no_router: bool,
+) -> Result<()> {
+    use std::io::Write;
+    let line = |what: &str, mark: &str, text: &str| println!("{what:<10} {mark} {text}");
+    let sealed = home.identity_is_sealed().unwrap_or(false);
+    line(
+        "Identity",
+        "✓",
+        &format!(
+            "{} ({})",
+            me.public.short(),
+            if sealed {
+                "protected by a passphrase"
+            } else {
+                "not protected by a passphrase; see `sending passphrase`"
+            }
+        ),
+    );
+    let party = home.contacts()?;
+    let reachable = party.iter().filter(|c| c.invite.addr.is_some()).count();
+    line(
+        "Party",
+        if party.is_empty() { "–" } else { "✓" },
+        &format!(
+            "{} friend{} ({reachable} with an address to call)",
+            party.len(),
+            if party.len() == 1 { "" } else { "s" }
+        ),
+    );
+    match table::bind(port) {
+        Ok(_) => line(&format!("Port {port}"), "✓", "free to attune on"),
+        Err(e) => line(&format!("Port {port}"), "✗", &format!("{e:#}")),
+    }
+    let lan = table::lan_ip().filter(|ip| !ip.is_loopback());
+    match lan {
+        Some(ip) => line("Home net", "✓", &ip.to_string()),
+        None => line("Home net", "✗", "no network connection found"),
+    }
+    let ts = table::tailscale_ip();
+    match ts {
+        Some(ip) => line("Tailscale", "✓", &ip.to_string()),
+        None => line("Tailscale", "–", "not running"),
+    }
+    let mut direct_ok = false;
+    if no_router {
+        line("Router", "–", "not asked (--no-router)");
+    } else {
+        print!("{:<10} … asking your router (a few seconds)\r", "Router");
+        let _ = std::io::stdout().flush();
+        match sending::portmap::public_ip() {
+            Some(ip) if sending::portmap::is_public(ip) => {
+                direct_ok = true;
+                line(
+                    "Router",
+                    "✓",
+                    &format!("public address {ip}; it opens the port while you attune"),
+                );
+            }
+            Some(ip) => line(
+                "Router",
+                "✗",
+                &format!(
+                    "its \"public\" address {ip} is shared by your provider (CGNAT): \
+                     friends elsewhere need Tailscale or a relay"
+                ),
+            ),
+            None => line(
+                "Router",
+                "✗",
+                "didn't answer NAT-PMP or UPnP: it won't open a port by itself",
+            ),
+        }
+    }
+    let relay = relay.or_else(|| home.default_relay().ok().flatten());
+    let mut relay_ok = false;
+    match &relay {
+        None => line("Relay", "–", "none set (`sending relay host:port`)"),
+        Some(r) => match table::resolve(r, 7601) {
+            Err(e) => line("Relay", "✗", &format!("{r}: {e:#}")),
+            Ok(addr) => {
+                let sock = std::net::UdpSocket::bind(if addr.is_ipv4() {
+                    "0.0.0.0:0"
+                } else {
+                    "[::]:0"
+                })?;
+                match sending_proto::relay::probe(&sock, addr, Duration::from_secs(3)) {
+                    Ok(p) => {
+                        relay_ok = true;
+                        let version = if p.cookies {
+                            "up to date (can run --strict)"
+                        } else if p.tags {
+                            "fairly new; update it for --strict"
+                        } else {
+                            "an older version: update it (punching through it isn't protected)"
+                        };
+                        line(
+                            "Relay",
+                            if p.cookies { "✓" } else { "!" },
+                            &format!(
+                                "{r} answers in {} ms, sees you as {}; {version}",
+                                p.rtt.as_millis(),
+                                p.seen
+                            ),
+                        );
+                    }
+                    Err(e) => line(
+                        "Relay",
+                        "✗",
+                        &format!(
+                            "{r} doesn't answer{}; is it running, with UDP {} forwarded to it?",
+                            if e.kind() == std::io::ErrorKind::TimedOut {
+                                String::new()
+                            } else {
+                                format!(" ({e})")
+                            },
+                            addr.port()
+                        ),
+                    ),
+                }
+            }
+        },
+    }
+    println!();
+    if lan.is_some() {
+        println!("• Friends on the same network can reach you.");
+    }
+    if ts.is_some() {
+        println!("• Friends on your tailnet can reach you through Tailscale.");
+    }
+    if direct_ok {
+        println!("• Friends elsewhere can reach you directly while you're attuned.");
+    } else if relay_ok {
+        println!(
+            "• Friends elsewhere reach you through your relay; calls then punch through to direct when both routers allow it."
+        );
+    } else {
+        println!(
+            "• Friends elsewhere can't reach you yet: set up a relay (see the manual) or use Tailscale."
+        );
+    }
+    println!("• Calls only work if both clocks are right (within 15 minutes).");
     Ok(())
 }
 

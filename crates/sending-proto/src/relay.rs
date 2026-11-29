@@ -222,6 +222,99 @@ struct Budget {
     last: Instant,
 }
 
+/// What a relay said when asked directly (see [`probe`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe {
+    /// Our public address as the relay sees it.
+    pub seen: SocketAddr,
+    /// It echoes JOIN tags (so punching through it is protected).
+    pub tags: bool,
+    /// It hands out cookies (so it can run `--strict`).
+    pub cookies: bool,
+    /// Round trip to it.
+    pub rtt: Duration,
+}
+
+/// Ask `relay` who we are, from `socket`, with a throwaway room (it is
+/// forgotten after 30 s). Fails with `TimedOut` if nothing answers.
+pub fn probe(
+    socket: &std::net::UdpSocket,
+    relay: SocketAddr,
+    timeout: Duration,
+) -> std::io::Result<Probe> {
+    let mut room = [0u8; 32];
+    let mut tag = [0u8; SEEN_TAG_LEN];
+    crate::stun::getrandom(&mut room);
+    crate::stun::getrandom(&mut tag);
+    let old = socket.read_timeout()?;
+    socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+    let start = Instant::now();
+    let mut buf = [0u8; 256];
+    let mut plain: Option<SocketAddr> = None;
+    let mut next = start;
+    let result = loop {
+        let now = Instant::now();
+        if now >= next {
+            // Both forms: an old relay only answers the plain one.
+            socket.send_to(&join_packet(&room), relay)?;
+            socket.send_to(&join_packet_cookie(&room, &tag, None), relay)?;
+            next = now + Duration::from_millis(500);
+        }
+        if now.duration_since(start) >= timeout {
+            break match plain {
+                // Only the plain JOIN was answered: an older relay.
+                Some(seen) => Ok(Probe {
+                    seen,
+                    tags: false,
+                    cookies: false,
+                    rtt: timeout,
+                }),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the relay didn't answer",
+                )),
+            };
+        }
+        match socket.recv_from(&mut buf) {
+            Ok((n, from)) if from == relay => match parse_seen_full(&buf[..n]) {
+                Some((seen, Some(t), cookie)) if t == tag => {
+                    break Ok(Probe {
+                        seen,
+                        tags: true,
+                        cookies: cookie.is_some(),
+                        rtt: start.elapsed(),
+                    })
+                }
+                Some((seen, None, _)) => {
+                    plain = Some(seen);
+                    // Give a newer relay a moment to answer the tagged JOIN too.
+                    if start.elapsed() > Duration::from_millis(600) {
+                        break Ok(Probe {
+                            seen,
+                            tags: false,
+                            cookies: false,
+                            rtt: start.elapsed(),
+                        });
+                    }
+                }
+                _ => {}
+            },
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                ) => {}
+            Err(e) => break Err(e),
+        }
+    };
+    socket.set_read_timeout(old)?;
+    result
+}
+
 /// What the relay should do with one datagram.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {

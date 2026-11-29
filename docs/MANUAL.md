@@ -663,6 +663,7 @@ Global options (all commands):
 | --- | --- | --- | --- |
 | `sending` | | Enter the tavern (creates your character on first run) | |
 | `sending hero` | | Print your character sheet | |
+| `sending doctor` | `scry` | Check what decides who can reach you: port, home network and Tailscale addresses, router (asks it for its public address), and your relay (asks it who you are and whether it's up to date) | `--port`, `--relay <HOST:PORT>`, `--no-router` |
 | `sending id` | | Show your public ID | |
 | `sending invite` | `sigil` | Print your sigil | `--addr <ADDR>`, `--stun [<HOST:PORT>]`, `--port <PORT>` (default 7600) |
 | `sending add <NAME> <SIGIL>` | `recruit` | Add a friend to your party | |
@@ -699,7 +700,8 @@ sheet that has been edited by hand. Restore your backup, or move the file
 away to create a new character.
 
 **Casting never connects.**
-Is the other person attuned? Does the sigil have an address they can
+Run `sending doctor` on both computers: it says who can reach you and why
+(port, home network, Tailscale, router, relay). Is the other person attuned? Does the sigil have an address they can
 actually reach (a public IP or hostname for an internet call, not a
 `192.168` address from another city)? Is **UDP** port 7600 forwarded and
 allowed through the firewall? Behind a hard NAT, use
