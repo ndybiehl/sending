@@ -5,7 +5,7 @@ have the top bit set so they never collide with STUN (top two bits zero).
 
 | Type | Name | Body |
 | --- | --- | --- |
-| `0x81` | HS1 | Noise IK message 1 (caller → callee). Encrypted payload: 8-byte big-endian Unix time. |
+| `0x81` | HS1 | Noise IK message 1 (caller → callee). Encrypted payload: 8-byte big-endian Unix time, optionally followed by a 16-byte join code. |
 | `0x82` | HS2 | Noise IK message 2 (callee → caller). Empty payload. |
 | `0x90` | DATA | `nonce: u64 BE` then ChaCha20-Poly1305 ciphertext of an inner message. |
 | `0xA0` | JOIN | `room: [u8; 32]` — relay registration, never forwarded. |
@@ -18,12 +18,27 @@ have the top bit set so they never collide with STUN (top two bits zero).
 1. The caller knows the callee's static key from the invite and sends HS1,
    retransmitting every 400 ms until HS2 arrives.
 2. The callee decrypts HS1, learns the caller's static key, and **drops it
-   silently** unless that key is on its allow-list and the timestamp is within
-   15 minutes of its clock. Otherwise it replies with HS2 (and re-sends the same
+   silently** unless that key is on its allow-list (or the payload carries one
+   of the callee's unused join codes, compared in constant time) and the
+   timestamp is within 15 minutes of its clock. Payloads of any length other
+   than 8 or 24 bytes are dropped. Otherwise it replies with HS2 (and re-sends the same
    HS2 if the same HS1 arrives again).
 3. The caller immediately sends an authenticated DATA keepalive. The callee only
    considers the call connected once a DATA packet authenticates, so a replayed
-   HS1 never results in a connected call.
+   HS1 never results in a connected call (and a join code is only spent then).
+
+An invite may list several addresses separated by commas
+(`<app>:<id>@a,b,c[#code]`). The caller sends HS1 to all of them each retry
+and takes the first HS2; on a direct route the callee accepts the confirming
+DATA from whichever source address it arrives (it is authenticated) and
+follows it.
+
+### Join codes
+
+`#<code>` on an invite is 16 random bytes in lowercase base32. The issuer
+stores unused codes for 7 days; a caller presenting one in HS1 is admitted
+once even if not on the allow-list, after which the app adds them as a contact
+and deletes the code. Contacts are always saved without the code.
 
 Both sides then use Noise's stateless transport mode: each DATA packet carries
 its own nonce (a per-direction counter starting at 0), which the AEAD

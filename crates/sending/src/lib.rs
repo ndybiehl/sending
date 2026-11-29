@@ -9,6 +9,7 @@ pub mod creation;
 pub mod dsp;
 pub mod hero;
 pub mod jitter;
+pub mod portmap;
 pub mod table;
 pub mod transfer;
 pub mod tui;

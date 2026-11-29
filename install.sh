@@ -1,0 +1,150 @@
+#!/bin/sh
+# Install Sending: private, peer-to-peer, end-to-end encrypted voice calls.
+#
+#   curl -fsSL https://raw.githubusercontent.com/ndybiehl/sending/main/install.sh | sh
+#
+# Builds from source (so you run exactly what is in the public repo) and puts
+# `sending` and `sending-relay` in ~/.local/bin. Run it again to update.
+# Nothing is installed system-wide except build tools your package manager
+# provides (on Linux it may ask for your password for that step).
+#
+# Options (environment variables):
+#   SENDING_BIN=/some/dir   where to put the programs (default ~/.local/bin)
+#   SENDING_SRC=/some/dir   where to keep the source (default ~/.local/share/sending/src)
+#   SENDING_REF=main        branch or tag to build
+
+set -eu
+
+REPO="https://github.com/ndybiehl/sending.git"
+REF="${SENDING_REF:-main}"
+SRC="${SENDING_SRC:-$HOME/.local/share/sending/src}"
+BIN="${SENDING_BIN:-$HOME/.local/bin}"
+
+say() { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m==>\033[0m %s\n' "$*"; }
+die() {
+    printf '\033[1;31mError:\033[0m %s\n' "$*" >&2
+    exit 1
+}
+have() { command -v "$1" >/dev/null 2>&1; }
+
+os=$(uname -s)
+case "$os" in
+Darwin | Linux) ;;
+*) die "Sending runs on macOS and Linux only." ;;
+esac
+
+# ---------------------------------------------------------------- tools ---
+if [ "$os" = Darwin ]; then
+    if ! xcode-select -p >/dev/null 2>&1; then
+        say "Apple's command line tools are needed. A window will open: click Install."
+        say "When it finishes, run this same command again."
+        xcode-select --install >/dev/null 2>&1 || true
+        exit 1
+    fi
+    if ! have cmake; then
+        if have brew; then
+            say "Installing CMake with Homebrew..."
+            brew install cmake
+        else
+            say "Installing CMake (Python user package)..."
+            python3 -m pip install --user --quiet cmake ||
+                die "Couldn't install CMake. Install Homebrew (https://brew.sh) and run this again."
+            PATH="$(python3 -m site --user-base)/bin:$PATH"
+        fi
+    fi
+else
+    missing=""
+    have cc || missing="$missing compiler"
+    have cmake || missing="$missing cmake"
+    have git || missing="$missing git"
+    have pkg-config || missing="$missing pkg-config"
+    if have pkg-config && ! pkg-config --exists alsa 2>/dev/null; then
+        missing="$missing alsa-headers"
+    fi
+    if [ -n "$missing" ]; then
+        say "Installing build tools:$missing"
+        SUDO=""
+        if [ "$(id -u)" -ne 0 ]; then
+            have sudo || die "Need root to install:$missing (install sudo, or run as root)."
+            SUDO="sudo"
+        fi
+        if have apt-get; then
+            $SUDO apt-get update -qq
+            $SUDO apt-get install -y -qq build-essential cmake pkg-config libasound2-dev git curl
+        elif have dnf; then
+            $SUDO dnf install -y -q gcc gcc-c++ make cmake pkgconf-pkg-config alsa-lib-devel git curl
+        elif have pacman; then
+            $SUDO pacman -S --needed --noconfirm base-devel cmake pkgconf alsa-lib git curl
+        elif have zypper; then
+            $SUDO zypper --non-interactive install gcc gcc-c++ make cmake pkg-config alsa-devel git curl
+        elif have apk; then
+            $SUDO apk add build-base cmake pkgconf alsa-lib-dev git curl
+        else
+            die "Please install a C compiler, cmake, pkg-config, git and the ALSA development headers, then run this again."
+        fi
+    fi
+fi
+
+# ----------------------------------------------------------------- Rust ---
+if [ -f "$HOME/.cargo/env" ]; then . "$HOME/.cargo/env"; fi
+# Homebrew's rustup keeps cargo next to rustup but off PATH.
+if ! have cargo && have rustup; then
+    PATH="$(dirname "$(command -v rustup)"):$PATH"
+fi
+for d in /opt/homebrew/opt/rustup/bin /usr/local/opt/rustup/bin; do
+    if ! have cargo && [ -x "$d/cargo" ]; then PATH="$d:$PATH"; fi
+done
+if ! have cargo; then
+    say "Installing Rust (rustup, into ~/.cargo)..."
+    curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs |
+        sh -s -- -y --profile minimal --default-toolchain none --no-modify-path >/dev/null
+    . "$HOME/.cargo/env"
+elif ! have rustup; then
+    warn "Using your existing Rust ($(cargo --version)); Sending needs 1.85 or newer."
+fi
+
+# --------------------------------------------------------------- source ---
+if [ -d "$SRC/.git" ]; then
+    say "Updating the source in $SRC..."
+    git -C "$SRC" fetch -q --depth 1 origin "$REF"
+    git -C "$SRC" checkout -q --force FETCH_HEAD
+else
+    say "Downloading the source to $SRC..."
+    mkdir -p "$(dirname "$SRC")"
+    git clone -q --depth 1 --branch "$REF" "$REPO" "$SRC"
+fi
+
+# ---------------------------------------------------------------- build ---
+say "Building (a few minutes the first time)..."
+cd "$SRC"
+cargo build --release --locked --quiet
+mkdir -p "$BIN"
+cp target/release/sending target/release/sending-relay "$BIN/"
+
+# ----------------------------------------------------------------- PATH ---
+on_path=yes
+case ":$PATH:" in
+*":$BIN:"*) ;;
+*) on_path=no ;;
+esac
+if [ "$on_path" = no ]; then
+    line="export PATH=\"$BIN:\$PATH\""
+    for rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.profile"; do
+        case "$rc" in
+        */.zshrc) [ "$os" = Darwin ] || [ -f "$rc" ] || continue ;;
+        */.bashrc) [ -f "$rc" ] || continue ;;
+        esac
+        grep -qsF "$line" "$rc" || printf '\n# Sending\n%s\n' "$line" >>"$rc"
+    done
+fi
+
+echo
+say "Sending $("$BIN/sending" --version | awk '{print $2}') is installed."
+if [ "$on_path" = no ]; then
+    echo "    Open a NEW terminal window, then paste the 'sending join ...' line you were sent."
+    echo "    (Or right now, in this window: $BIN/sending join '...')"
+else
+    echo "    Now paste the 'sending join ...' line you were sent."
+fi
+echo "    Use headphones. The first call asks for microphone access for your terminal app."

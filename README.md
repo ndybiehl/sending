@@ -60,14 +60,29 @@ Goals, in order: **privacy**, **clear audio**, **small enough to read**.
 sending        # enter the tavern; the first time, create your character
 ```
 
-In the tavern: `s` shows your **sigil** (invite) to give a friend out of band
-(in person, Signal, ...), `r` recruits a friend from theirs, `a` attunes (waits
-for a call from your party), and Enter casts Sending to the chosen friend.
+**Inviting a friend takes two lines.** Press `i` in the tavern (or run
+`sending invite`) and send your friend what it prints:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ndybiehl/sending/main/install.sh | sh
+sending join 'sending:<your id>@<your addresses>#<one-time code>'
+```
+
+Then press `a` to wait. When they run the second line you're connected and in
+each other's party. The join line carries every address you have (home
+network, Tailscale, and your public address if your router opens the port
+automatically); their Sending tries them all. The code works once, within 7
+days, so send it privately.
+
+In the tavern: `i` invites a friend, `a` attunes (waits for a call from your
+party), Enter casts Sending to the chosen friend, `r` recruits from a plain
+sigil.
 
 The same from the command line (old names still work):
 
 ```sh
-sending sigil --addr 192.168.1.20:7600          # aka: invite
+sending invite                                  # aka: sigil (two lines to send)
+sending join 'sending:...#...'                  # run the line a friend sent
 sending recruit alice 'sending:abcd...@192.168.1.20:7600'   # aka: add
 sending attune                                  # aka: listen
 sending cast alice                              # aka: call
@@ -78,14 +93,16 @@ On the call, compare the **safety number** out loud (both sides see the same
 60 digits; the runic seal is drawn from them). If it matches, you are talking
 to the key you saved, and nobody is in the middle.
 
-Calls start silenced. Keys during a call: `m` silence (mute) / unmute · `v` voice activation / push-to-talk ·
+Calls start with mic **and** sound off, shown by two big bars (grey off,
+red/green on), and reconnect by themselves if the line drops. Keys during a
+call: `m` mic on/off · `s` sound on/off · `v` voice activation / push-to-talk ·
 `space` speak (held where the terminal reports key releases, otherwise tap on/off)
 · `n` noise ward · `t` write a missive · `f` send a file or photo (or drag one
 onto the window) · `y`/`x` accept/decline a file · `q` end the spell.
 
 Options: `--ptt`, `--input <device>`, `--output <device>` (see `sending devices`),
 `--no-denoise`, `--bitrate`, `--jitter`, `--relay host:port`, `--no-card`,
-`--save-dir <dir>`, `--unmuted`, `--home <dir>`.
+`--save-dir <dir>`, `--unmuted`, `--sound-on`, `--no-router`, `--home <dir>`.
 
 macOS will ask once for microphone access for your terminal app.
 

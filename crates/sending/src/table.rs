@@ -13,6 +13,7 @@ use crate::codec::DEFAULT_BITRATE;
 use crate::config::{Contact, Home};
 use crate::creation::{draw_backdrop, panel, show_sheet};
 use crate::hero::{self, runes, Dice, Hero, OsDice, PeerCard};
+use crate::portmap;
 use crate::tui::*;
 use crate::{audio, APP_NAME};
 use anyhow::{bail, Context, Result};
@@ -44,6 +45,10 @@ pub struct CallSettings {
     pub save_dir: Option<std::path::PathBuf>,
     /// Start the call silenced (muted); press `m` to speak.
     pub start_muted: bool,
+    /// Start with sound off (you don't hear them); press `s` to listen.
+    pub start_deafened: bool,
+    /// While waiting for a call, ask the router (NAT-PMP / UPnP) to forward the port.
+    pub open_router_port: bool,
 }
 
 impl Default for CallSettings {
@@ -59,6 +64,8 @@ impl Default for CallSettings {
             share_card: true,
             save_dir: None,
             start_muted: true,
+            start_deafened: true,
+            open_router_port: true,
         }
     }
 }
@@ -97,6 +104,50 @@ pub fn lan_ip() -> Option<std::net::IpAddr> {
     let s = UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect("192.0.2.1:9").ok()?; // TEST-NET-1: never actually contacted
     Some(s.local_addr().ok()?.ip())
+}
+
+/// This machine's Tailscale address, if Tailscale is running. Asks the OS
+/// which interface would reach Tailscale's own service address; nothing is
+/// sent.
+pub fn tailscale_ip() -> Option<std::net::Ipv4Addr> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("100.100.100.100:53").ok()?;
+    match s.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip)
+            if ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]) =>
+        {
+            Some(ip)
+        }
+        _ => None,
+    }
+}
+
+/// Every address a friend might reach this computer on, for an invite:
+/// the public one the router opened (if any), Tailscale, and the home network.
+pub fn my_addresses(port: u16, public: Option<std::net::SocketAddrV4>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(p) = public.filter(|p| portmap::is_public(*p.ip())) {
+        out.push(p.to_string());
+    }
+    if let Some(t) = tailscale_ip() {
+        out.push(SocketAddr::from((t, port)).to_string());
+    }
+    if let Some(l) = lan_ip().filter(|ip| !ip.is_loopback()) {
+        let a = SocketAddr::new(l, port).to_string();
+        if !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    out
+}
+
+/// The one line a friend runs to install Sending (Mac or Linux).
+pub const INSTALL_CMD: &str =
+    "curl -fsSL https://raw.githubusercontent.com/ndybiehl/sending/main/install.sh | sh";
+
+/// A ready-to-send message: install line plus a fresh one-time join code.
+pub fn join_message(code: &str) -> String {
+    format!("1) Install Sending (Mac or Linux):\n   {INSTALL_CMD}\n2) Join me:\n   {APP_NAME} join '{code}'")
 }
 
 // ------------------------------------------------------------- tavern ---
@@ -149,7 +200,11 @@ pub fn tavern(
                 return Ok(TavernAction::Cast(party[sel].name.clone()))
             }
             KeyCode::Char('a') => return Ok(TavernAction::Attune),
-            KeyCode::Char('s') => show_sigil(term, me)?,
+            KeyCode::Char('i') | KeyCode::Char('s') => {
+                if invite_friend(term, home, me)? {
+                    return Ok(TavernAction::Attune);
+                }
+            }
             KeyCode::Char('r') => {
                 if let Some(msg) = recruit(term, home, me)? {
                     *flash = Some(msg);
@@ -239,8 +294,8 @@ fn draw_tavern(
             rx + 2,
             top + 2,
             rw.saturating_sub(4),
-            "Your party is empty. Trade sigils with a friend: press s to show yours, r to \
-             recruit someone with theirs.",
+            "Your party is empty. Press i to invite a friend: you get two lines to send \
+             them, and they join you with one command.",
             Style::fg(PARCHMENT),
         );
     }
@@ -277,7 +332,7 @@ fn draw_tavern(
     }
     c.center(
         fy,
-        "Enter cast Sending · a attune (await a Sending) · s your sigil · r recruit",
+        "Enter cast Sending · a attune (await a Sending) · i invite a friend · r recruit",
         Style::fg(DIM),
     );
     c.center(
@@ -287,57 +342,115 @@ fn draw_tavern(
     );
 }
 
-fn show_sigil(term: &mut Term, me: &Identity) -> Result<()> {
-    let addr = lan_ip().map(|ip| SocketAddr::new(ip, DEFAULT_PORT).to_string());
-    let sigil = Invite {
-        id: me.public,
-        addr: addr.clone(),
-    }
-    .encode();
+/// The "invite a friend" screen. Issues a one-time join code and shows the
+/// two lines to send. Returns true if the user wants to start waiting now.
+fn invite_friend(term: &mut Term, home: &Home, me: &Identity) -> Result<bool> {
+    let token = home.new_join_token()?;
+    // Ask the router to open the port while this screen is up, to learn
+    // whether a public address can go in the code.
+    let router = portmap::open_in_background(DEFAULT_PORT);
     let mut note = String::new();
     loop {
+        let status = router.status.lock().unwrap().clone();
+        let public = match &status {
+            portmap::Status::Open(o) if !o.behind_cgnat() => o.public,
+            _ => None,
+        };
+        let addrs = my_addresses(DEFAULT_PORT, public);
+        let code = Invite {
+            id: me.public,
+            addr: (!addrs.is_empty()).then(|| addrs.join(",")),
+            token: Some(token),
+        }
+        .encode();
+        let message = join_message(&code);
+
         let mut c = term.canvas();
         draw_backdrop(&mut c);
-        let (x, y, w) = panel(&mut c, 78, 18, "YOUR SIGIL");
+        let (x, y, w) = panel(&mut c, 96, 26, "INVITE A FRIEND");
         let mut row = y;
         row += c.para(
             x,
             row,
             w,
-            "Give this to a friend out of band: in person, or over a messenger you \
-             already trust. With it they can add you to their party and cast Sending to you.",
+            "Send your friend these two lines (press y to copy them). They paste each one \
+             into a terminal on their Mac or Linux computer.",
             Style::fg(PARCHMENT),
         ) + 1;
-        row += c.para(x, row, w, &sigil, Style::bold(GOLD)) + 1;
-        let where_ = match &addr {
-            Some(a) => format!(
-                "It points at {a}, this computer on your local network. For calls across \
-                 the internet, run `{APP_NAME} sigil --addr host:port` or `--stun`."
+        c.text(x, row, "1  Install:", Style::bold(GOLD));
+        row += 1;
+        row += c.para(x + 3, row, w - 3, INSTALL_CMD, Style::fg(INK));
+        row += 1;
+        c.text(x, row, "2  Join you:", Style::bold(GOLD));
+        row += 1;
+        row += c.para(
+            x + 3,
+            row,
+            w - 3,
+            &format!("{APP_NAME} join '{code}'"),
+            Style::fg(INK),
+        ) + 1;
+        row += c.para(
+            x,
+            row,
+            w,
+            "Then press a here and wait. When they run line 2 you are connected, and each \
+             of you is added to the other's party automatically.",
+            Style::fg(PARCHMENT),
+        ) + 1;
+        row += c.para(
+            x,
+            row,
+            w,
+            "The join code works once, within 7 days. Send it privately (Signal, text): \
+             whoever has it can call you that one time.",
+            Style::fg(EMBER),
+        ) + 1;
+        let reach = match &status {
+            portmap::Status::Trying => "Checking your router...".to_string(),
+            portmap::Status::Open(o) if o.behind_cgnat() => {
+                "Internet: your provider shares your address (CGNAT), so friends elsewhere \
+                 need Tailscale or a relay."
+                    .to_string()
+            }
+            portmap::Status::Open(o) => format!(
+                "Internet: your router opened the port ({}), so friends anywhere can reach you.",
+                o.method.name()
             ),
-            None => format!("It has no address yet; use `{APP_NAME} sigil --addr host:port`."),
+            portmap::Status::Failed(_) => {
+                "Internet: your router would not open a port \
+                 automatically. Same Wi-Fi and Tailscale still work; see the manual for other ways."
+                    .to_string()
+            }
         };
-        row += c.para(x, row, w, &where_, Style::fg(DIM)) + 1;
+        let tail = if tailscale_ip().is_some() {
+            " Tailscale: yes."
+        } else {
+            ""
+        };
+        row += c.para(x, row, w, &format!("{reach}{tail}"), Style::fg(DIM)) + 1;
         c.text(x, row, &note, Style::fg(EMERALD));
         c.text(
             x,
-            row + 2,
-            "y: copy to clipboard   any other key: back",
+            row + 1,
+            "y copy both lines · a wait for them now · Esc back",
             Style::fg(DIM),
         );
         term.present(c)?;
         match poll(Duration::from_millis(250))? {
             Some(Input::Resize) => term.invalidate(),
+            Some(Input::Quit) => return Ok(false),
             Some(i) => match pressed(&i) {
                 Some(KeyCode::Char('y')) => {
-                    note = if copy_to_clipboard(&sigil) {
-                        "Copied.".into()
+                    note = if copy_to_clipboard(&message) {
+                        "Copied. Paste it into a message to your friend.".into()
                     } else {
                         "Couldn't reach a clipboard; select the text with your mouse.".into()
                     }
                 }
-                Some(_) => return Ok(()),
-                None if i == Input::Quit => return Ok(()),
-                None => {}
+                Some(KeyCode::Char('a')) => return Ok(true),
+                Some(KeyCode::Esc) | Some(KeyCode::Char('q')) => return Ok(false),
+                _ => {}
             },
             None => {}
         }
@@ -471,6 +584,7 @@ fn wait_screen<T: Send + 'static>(
     term: &mut Term,
     title: &str,
     lines: &[String],
+    extra: &dyn Fn() -> Option<String>,
     cancel: Option<Arc<AtomicBool>>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<Option<T>> {
@@ -490,6 +604,9 @@ fn wait_screen<T: Send + 'static>(
         let mut row = y;
         for l in lines {
             row += c.para(x, row, w, l, Style::fg(PARCHMENT));
+        }
+        if let Some(e) = extra() {
+            row += c.para(x, row, w, &e, Style::fg(DIM));
         }
         let t = start.elapsed().as_millis() as usize / 120;
         let ring: String = (0..12)
@@ -530,22 +647,35 @@ pub fn cast(
     settings: &CallSettings,
 ) -> Result<String> {
     let (name, invite) = home.resolve(who)?;
-    let name = name.unwrap_or_else(|| invite.id.short());
+    let known = home.contacts()?.iter().any(|c| c.invite.id == invite.id);
+    // Joining with a one-time code: save them to the party once connected.
+    let new_contact = (invite.token.is_some() && !known).then(|| invite.without_token());
+    let name = name.unwrap_or_else(|| {
+        if invite.token.is_some() {
+            "your friend".into()
+        } else {
+            invite.id.short()
+        }
+    });
     let sock = bind(port)?;
-    let route = match &settings.relay {
-        Some(r) => Route::Relay {
+    let targets: Vec<SocketAddr> = invite
+        .socket_addrs()
+        .into_iter()
+        .map(|a| map_for(&sock, a))
+        .collect();
+    let relay = match &settings.relay {
+        Some(r) => Some(Route::Relay {
             relay: map_for(&sock, resolve(r, 7601)?),
             room: room_id(&me.public, &invite.id),
-        },
-        None => Route::Direct(map_for(
-            &sock,
-            invite.socket_addr().with_context(|| {
-                format!("{name}'s sigil has no address; ask them for one made with --addr, or use --relay")
-            })?,
-        )),
+        }),
+        None if targets.is_empty() => bail!(
+            "{name}'s invite has no address; ask them to make a new one (press i in their tavern), or use --relay"
+        ),
+        None => None,
     };
     let me2 = Arc::clone(me);
     let id = invite.id;
+    let token = invite.token;
     let res = wait_screen(
         term,
         "CASTING SENDING",
@@ -554,15 +684,107 @@ pub fn cast(
             String::new(),
             format!("(Is {name} attuned, waiting for a Sending? They press `a` in their tavern.)"),
         ],
+        &|| None,
         None,
-        move || Connection::connect(sock, &me2, id, route, Duration::from_secs(20)),
+        move || match relay {
+            Some(route) => {
+                Connection::connect_with(sock, &me2, id, route, Duration::from_secs(20), token)
+            }
+            None => {
+                Connection::connect_any(sock, &me2, id, targets, Duration::from_secs(20), token)
+            }
+        },
     )?;
-    match res {
-        None => Ok("You let the spell fade.".into()),
-        Some(Err(e)) => Ok(format!(
-            "The spell found no one ({e}). Is {name} attuned, and is the port reachable?"
-        )),
-        Some(Ok(conn)) => call_screen(term, home, hero, conn, &name, settings),
+    let mut conn = match res {
+        None => return Ok("You let the spell fade.".into()),
+        Some(Err(e)) => {
+            return Ok(format!(
+                "The spell found no one ({e}). Is {name} attuned (waiting), and on the same \
+                 network, Tailscale, or reachable from the internet?"
+            ))
+        }
+        Some(Ok(conn)) => conn,
+    };
+    let mut link = Link::from(settings);
+    let mut new_contact = new_contact;
+    loop {
+        let last = conn.peer_addr();
+        match call_screen(
+            term,
+            home,
+            hero,
+            conn,
+            &name,
+            settings,
+            new_contact.take(),
+            &mut link,
+        )? {
+            CallEnd::Done(msg) => return Ok(msg),
+            CallEnd::Lost => {}
+        }
+        // Dropped: keep calling back (mic and sound stay as they were) until
+        // it works or you press Esc. The join code is spent by now; they have
+        // us in their party.
+        let sock = bind(port)?;
+        let mut targets: Vec<SocketAddr> = invite
+            .socket_addrs()
+            .into_iter()
+            .map(|a| map_for(&sock, a))
+            .collect();
+        if !targets.contains(&last) {
+            targets.push(last);
+        }
+        let relay = settings.relay.as_ref().map(|_| Route::Relay {
+            relay: map_for(
+                &sock,
+                resolve(settings.relay.as_ref().unwrap(), 7601).unwrap_or(last),
+            ),
+            room: room_id(&me.public, &invite.id),
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel2 = cancel.clone();
+        let me2 = Arc::clone(me);
+        let id = invite.id;
+        let res = wait_screen(
+            term,
+            "RECONNECTING",
+            &[
+                format!("The connection to {name} dropped. Calling them back..."),
+                String::new(),
+                "Your mic and sound stay as they were. Esc to give up.".into(),
+            ],
+            &|| None,
+            Some(cancel),
+            move || loop {
+                let r = match &relay {
+                    Some(route) => Connection::connect_with(
+                        sock.clone(),
+                        &me2,
+                        id,
+                        route.clone(),
+                        Duration::from_secs(3),
+                        None,
+                    ),
+                    None => Connection::connect_any(
+                        sock.clone(),
+                        &me2,
+                        id,
+                        targets.clone(),
+                        Duration::from_secs(3),
+                        None,
+                    ),
+                };
+                match r {
+                    Err(sending_proto::session::SessionError::Timeout)
+                        if !cancel2.load(Ordering::Relaxed) => {}
+                    other => break other,
+                }
+            },
+        )?;
+        conn = match res {
+            Some(Ok(c)) => c,
+            None | Some(Err(_)) => return Ok(format!("Lost the connection to {name}.")),
+        };
     }
 }
 
@@ -592,8 +814,15 @@ pub fn attune(
             })
             .collect::<Result<_>>()?
     };
-    if allowed.is_empty() {
-        bail!("your party is empty; recruit someone first (press r in the tavern)");
+    // One-time join codes you've handed out also get in (only when listening
+    // for everyone, not for a chosen few).
+    let tokens = if from.is_empty() {
+        home.join_tokens()?
+    } else {
+        Vec::new()
+    };
+    if allowed.is_empty() && tokens.is_empty() {
+        bail!("your party is empty; invite a friend first (press i in the tavern)");
     }
     let ids: Vec<PublicId> = allowed.iter().map(|(_, i)| *i).collect();
     let sock = bind(port)?;
@@ -610,11 +839,47 @@ pub fn attune(
         None => None,
     };
     let local = sock.local_addr()?;
-    let names = allowed
+    let mut names = allowed
         .iter()
         .map(|(n, _)| n.as_str())
         .collect::<Vec<_>>()
         .join(", ");
+    if !tokens.is_empty() {
+        let joiners = format!(
+            "anyone with one of your {} unused join code{}",
+            tokens.len(),
+            if tokens.len() == 1 { "" } else { "s" }
+        );
+        names = if names.is_empty() {
+            joiners
+        } else {
+            format!("{names}, and {joiners}")
+        };
+    }
+    // Ask the router to forward the port while we wait (and during the call).
+    let router = (settings.relay.is_none() && settings.open_router_port)
+        .then(|| portmap::open_in_background(local.port()));
+    let router_status = router.as_ref().map(|r| r.status.clone());
+    let extra = move || -> Option<String> {
+        let st = router_status.as_ref()?.lock().unwrap().clone();
+        Some(match st {
+            portmap::Status::Trying => "Router: asking it to open the port...".into(),
+            portmap::Status::Open(o) if o.behind_cgnat() => {
+                "Router: port opened, but your provider shares your address (CGNAT).".into()
+            }
+            portmap::Status::Open(o) => match o.public {
+                Some(p) => format!(
+                    "Router: port opened ({}). Public address {p}.",
+                    o.method.name()
+                ),
+                None => format!("Router: port opened ({}).", o.method.name()),
+            },
+            portmap::Status::Failed(_) => {
+                "Router: couldn't open a port automatically (same Wi-Fi and Tailscale still work)."
+                    .into()
+            }
+        })
+    };
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel2 = cancel.clone();
     let me2 = Arc::clone(me);
@@ -630,24 +895,101 @@ pub fn attune(
                 lan_ip().map(|ip| format!(" ({ip})")).unwrap_or_default()
             ),
         ],
+        &extra,
         Some(cancel),
-        move || Connection::accept_cancellable(sock, &me2, &ids, route, &punch, None, &cancel2),
+        move || Connection::accept_with(sock, &me2, &ids, &tokens, route, &punch, None, &cancel2),
     )?;
-    match res {
-        None => Ok("You end your attunement.".into()),
-        Some(Err(e)) => Ok(format!("Attunement broke: {e}")),
-        Some(Ok(conn)) => {
-            let name = allowed
-                .iter()
-                .find(|(_, i)| *i == conn.remote)
-                .map(|(n, _)| n.clone())
-                .unwrap_or_default();
-            call_screen(term, home, hero, conn, &name, settings)
+    let mut res = res;
+    let mut link = Link::from(settings);
+    let result = loop {
+        let conn = match res {
+            None => break Ok("You end your attunement.".into()),
+            Some(Err(e)) => break Ok(format!("Attunement broke: {e}")),
+            Some(Ok(conn)) => conn,
+        };
+        let mut new_contact = None;
+        let known = home
+            .contacts()?
+            .into_iter()
+            .find(|c| c.invite.id == conn.remote)
+            .map(|c| c.name);
+        let name = match known {
+            Some(n) => n,
+            None => {
+                // Let in by a join code: it is now spent.
+                if let Some(t) = &conn.joined_with {
+                    home.use_join_token(t)?;
+                }
+                new_contact = Some(Invite {
+                    id: conn.remote,
+                    addr: None,
+                    token: None,
+                });
+                "your new friend".to_string()
+            }
+        };
+        let peer = conn.remote;
+        match call_screen(
+            term,
+            home,
+            hero,
+            conn,
+            &name,
+            settings,
+            new_contact,
+            &mut link,
+        )? {
+            CallEnd::Done(msg) => break Ok(msg),
+            CallEnd::Lost => {}
+        }
+        // Dropped: wait for them to call back (they do so automatically).
+        let sock = bind(port)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel2 = cancel.clone();
+        let me2 = Arc::clone(me);
+        res = wait_screen(
+            term,
+            "RECONNECTING",
+            &[
+                format!("The connection to {name} dropped. Waiting for them to come back..."),
+                String::new(),
+                "Your mic and sound stay as they were. Esc to stop waiting.".into(),
+            ],
+            &extra,
+            Some(cancel),
+            move || Connection::accept_with(sock, &me2, &[peer], &[], None, &[], None, &cancel2),
+        )?;
+    };
+    drop(router); // closes the router port again
+    result
+}
+
+// ---------------------------------------------------------- the call ---
+
+/// Mic and sound state that survives a dropped connection, so a reconnect
+/// comes back exactly as you left it (by default: both off).
+#[derive(Clone, Copy)]
+pub struct Link {
+    pub muted: bool,
+    pub deafened: bool,
+}
+
+impl Link {
+    pub fn from(settings: &CallSettings) -> Self {
+        Link {
+            muted: settings.start_muted,
+            deafened: settings.start_deafened,
         }
     }
 }
 
-// ---------------------------------------------------------- the call ---
+/// How a call screen ended.
+enum CallEnd {
+    /// Someone hung up (or an error): back to the tavern with this message.
+    Done(String),
+    /// The connection dropped: try to reconnect.
+    Lost,
+}
 
 struct Missive {
     from_me: bool,
@@ -666,6 +1008,7 @@ impl Missive {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call_screen(
     term: &mut Term,
     home: &Home,
@@ -673,15 +1016,39 @@ fn call_screen(
     conn: Connection,
     name: &str,
     settings: &CallSettings,
-) -> Result<String> {
+    mut new_contact: Option<Invite>,
+    link: &mut Link,
+) -> Result<CallEnd> {
     let conn = Arc::new(conn);
+    let mut name = name.to_string();
+    let mut save_new = |home: &Home, wanted: &str, log: &mut VecDeque<Missive>| -> Option<String> {
+        let invite = new_contact.take()?;
+        let n = home.unique_contact_name(wanted).ok()?;
+        match home.save_contact(Contact {
+            name: n.clone(),
+            invite,
+        }) {
+            Ok(()) => {
+                log.push_back(Missive::note(format!(
+                    "Added {n} to your party. Next time, just pick them in the tavern."
+                )));
+                Some(n)
+            }
+            Err(e) => {
+                log.push_back(Missive::note(format!(
+                    "Couldn't save them to your party: {e}"
+                )));
+                None
+            }
+        }
+    };
     let my_roll = OsDice.roll(20);
     let controls = Controls::new(settings.ptt, settings.denoise);
-    // Calls open silenced so nothing goes out before you choose to speak.
-    // Silent frames still flow, so the traffic looks the same either way.
-    controls
-        .muted
-        .store(settings.start_muted, Ordering::Relaxed);
+    // Calls open with mic and sound off (or as they were before a dropped
+    // connection). Silent frames still flow while muted, so the traffic
+    // looks the same either way.
+    controls.muted.store(link.muted, Ordering::Relaxed);
+    controls.deafened.store(link.deafened, Ordering::Relaxed);
     // Always send a card packet (empty when sharing is off), so the traffic
     // looks the same whether or not you share your character.
     *controls.card.lock().unwrap() = Some(if settings.share_card {
@@ -702,6 +1069,7 @@ fn call_screen(
             .clone()
             .unwrap_or_else(crate::transfer::default_save_dir),
     )?;
+    call.jitter.lock().unwrap().silence_output = link.deafened;
     let spk = audio::open_output(settings.output.as_deref(), call.jitter.clone())?;
     let devices = format!("Mic: {}   Speaker: {}", clean(&mic.name), clean(&spk.name));
 
@@ -727,8 +1095,17 @@ fn call_screen(
         call.files.save_dir().display()
     )));
     let mut tick = 0u64;
+    let mut lost = false;
+    let mut last_title = String::new();
     let end = loop {
         tick += 1;
+        // Sound off/on applies to the speaker path immediately.
+        call.jitter.lock().unwrap().silence_output = controls.deafened.load(Ordering::Relaxed);
+        let title = status_title(&controls, &name);
+        if title != last_title {
+            term.title(&title);
+            last_title = title;
+        }
         let mut ended: Option<String> = None;
         while let Ok(ev) = call.events.try_recv() {
             match ev {
@@ -742,10 +1119,17 @@ fn call_screen(
                 CallEvent::Card(c) => {
                     if peer.is_none() {
                         peer = PeerCard::parse(&c);
+                        if let Some(p) = &peer {
+                            let wanted = p.name.clone();
+                            if let Some(n) = save_new(home, &wanted, &mut log) {
+                                name = n;
+                            }
+                        }
                     }
                 }
                 CallEvent::PeerHungUp => ended = Some(format!("{name} ended the spell.")),
                 CallEvent::TimedOut => {
+                    lost = true;
                     ended = Some("The Weave went silent. Connection lost.".into())
                 }
                 CallEvent::Error(e) => ended = Some(format!("The spell broke: {e}")),
@@ -795,7 +1179,7 @@ fn call_screen(
             &CallView {
                 hero,
                 peer: peer.as_ref(),
-                name,
+                name: &name,
                 route: &route,
                 sn: &sn,
                 seal: &seal,
@@ -888,6 +1272,7 @@ fn call_screen(
             (KeyCode::Char('m'), _) => Controls::toggle(&controls.muted),
             (KeyCode::Char('v'), _) => Controls::toggle(&controls.ptt_mode),
             (KeyCode::Char('n'), _) => Controls::toggle(&controls.denoise),
+            (KeyCode::Char('s'), _) => Controls::toggle(&controls.deafened),
             (KeyCode::Char('t'), _) => typing = Some(Field::new(sending_proto::packet::MAX_TEXT)),
             (KeyCode::Char('f'), _) => picking = Some(Field::new(4096)),
             (KeyCode::Char('y'), _) => {
@@ -908,19 +1293,123 @@ fn call_screen(
             _ => {}
         }
     };
+    link.muted = controls.muted.load(Ordering::Relaxed);
+    link.deafened = controls.deafened.load(Ordering::Relaxed);
     drop(mic);
     drop(spk);
     call.hang_up();
+    term.title("");
+    // Joined with a code but their card never arrived: still keep them.
+    let _ = save_new(home, "friend", &mut log);
 
     let secs = started.elapsed().as_secs();
     let reward = hero.award(secs, my_roll);
     // A failed save costs XP, not the call; report it rather than crash.
     let saved = crate::config::write_private(&home.sheet_path(), &hero.to_file_string());
+    if lost {
+        // Straight back to reconnecting; the XP is still banked.
+        return Ok(CallEnd::Lost);
+    }
     reward_screen(term, hero, &reward, end.as_deref().unwrap_or(""), secs)?;
     if let Err(e) = saved {
-        return Ok(format!("Couldn't save your XP: {e}"));
+        return Ok(CallEnd::Done(format!("Couldn't save your XP: {e}")));
     }
-    Ok(end.unwrap_or_default())
+    Ok(CallEnd::Done(end.unwrap_or_default()))
+}
+
+/// Window title that says at a glance whether your mic and sound are on,
+/// even when the terminal is behind other windows.
+fn status_title(ctl: &Controls, name: &str) -> String {
+    let mic = if ctl.muted.load(Ordering::Relaxed) {
+        "mic off"
+    } else {
+        "● MIC LIVE"
+    };
+    let sound = if ctl.deafened.load(Ordering::Relaxed) {
+        "sound off"
+    } else {
+        "SOUND ON"
+    };
+    format!("{mic} · {sound} — Sending with {}", clean(name))
+}
+
+/// Two big coloured bars: is your voice going out, and are you hearing them.
+/// Off is grey; on is loud (red for a live mic, green for sound).
+fn draw_status_bars(c: &mut Canvas, x0: u16, y: u16, w: u16, v: &CallView) {
+    let ctl = v.controls;
+    let white = Color::AnsiValue(231);
+    let grey = Color::AnsiValue(237);
+    let half = w.saturating_sub(2) / 2;
+    let muted = ctl.muted.load(Ordering::Relaxed);
+    let ptt = ctl.ptt_mode.load(Ordering::Relaxed);
+    let talking = ctl.transmitting.load(Ordering::Relaxed);
+    let (mic_style, mic_big, mic_small) = if muted {
+        (
+            Style::bold(INK).on(grey),
+            "MIC OFF".to_string(),
+            "they can't hear you · press m to talk".to_string(),
+        )
+    } else if ptt && !ctl.talk.load(Ordering::Relaxed) {
+        (
+            Style::bold(Color::AnsiValue(16)).on(Color::AnsiValue(214)),
+            "MIC READY".to_string(),
+            if v.hold_ptt {
+                "hold space to talk · m to turn off".to_string()
+            } else {
+                "tap space to talk · m to turn off".to_string()
+            },
+        )
+    } else if talking || (v.tick / 4) % 2 == 0 {
+        (
+            Style::bold(white).on(Color::AnsiValue(160)),
+            "● MIC LIVE".to_string(),
+            format!("{} can hear you · m to mute", v.name),
+        )
+    } else {
+        // Live but quiet: pulse between two reds so it never looks idle.
+        (
+            Style::bold(white).on(Color::AnsiValue(124)),
+            "● MIC LIVE".to_string(),
+            format!("{} can hear you · m to mute", v.name),
+        )
+    };
+    let deaf = ctl.deafened.load(Ordering::Relaxed);
+    let they_talk = v.call.jitter.lock().unwrap().level > 0.02;
+    let (snd_style, snd_big, snd_small) = if deaf {
+        (
+            Style::bold(INK).on(grey),
+            "SOUND OFF".to_string(),
+            if they_talk {
+                format!("{} is talking · press s to listen", v.name)
+            } else {
+                "you don't hear them · press s to listen".to_string()
+            },
+        )
+    } else {
+        (
+            Style::bold(Color::AnsiValue(16)).on(Color::AnsiValue(78)),
+            "SOUND ON".to_string(),
+            format!("you hear {} · s to turn off", v.name),
+        )
+    };
+    for (x, style, big, small) in [
+        (x0, mic_style, &mic_big, &mic_small),
+        (x0 + half + 2, snd_style, &snd_big, &snd_small),
+    ] {
+        c.fill(x, y, half, 3, style);
+        c.center_in(x, half, y, big, style);
+        let small: String = clean(small).chars().take(half as usize).collect();
+        c.center_in(
+            x,
+            half,
+            y + 1,
+            &small,
+            Style {
+                bold: false,
+                ..style
+            },
+        );
+    }
 }
 
 struct CallView<'a> {
@@ -963,9 +1452,11 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
         Style::bold(GOLD),
     );
 
+    draw_status_bars(c, x0, 2, w, v);
+
     // Two cards.
     let cw = (w / 2).saturating_sub(1);
-    let top = 2u16;
+    let top = 6u16;
     c.frame(x0, top, cw, 9, "YOU", Style::fg(GOLD));
     let h = v.hero;
     let col = TIER_COLORS[hero::tier(h.level())];
@@ -1237,7 +1728,7 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
             x0,
             fy,
             &format!(
-                "m silence · v voice/concentration · {talk} · n noise ward · t missive · f send file · q end"
+                "m mic · s sound · v voice/concentration · {talk} · n noise ward · t missive · f file · q end"
             ),
             Style::fg(DIM),
         );

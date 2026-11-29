@@ -11,7 +11,7 @@
 //!   authenticated transport packet, which a replayer cannot produce.
 
 use crate::file::FileMsg;
-use crate::identity::{Identity, PublicId, KEY_LEN};
+use crate::identity::{Identity, JoinToken, PublicId, JOIN_TOKEN_LEN, KEY_LEN};
 use crate::packet::{self, inner, MAX_PACKET, NONCE_LEN, TAG_LEN};
 use crate::replay::ReplayWindow;
 use std::io;
@@ -115,6 +115,9 @@ pub struct Connection {
     hs_cache: Option<(Vec<u8>, Vec<u8>)>,
     pub local: PublicId,
     pub remote: PublicId,
+    /// Callee only: the join code the caller presented, if they were let in
+    /// by one instead of by the party list.
+    pub joined_with: Option<JoinToken>,
     audio_seq: AtomicU64,
 }
 
@@ -127,6 +130,47 @@ impl Connection {
         route: Route,
         timeout: Duration,
     ) -> Result<Connection, SessionError> {
+        Self::connect_with(socket, me, remote, route, timeout, None)
+    }
+
+    /// Like [`Connection::connect`], optionally presenting a one-time join
+    /// code. The code travels inside Noise message 1, encrypted to the
+    /// callee's static key, so only the callee can read it.
+    pub fn connect_with(
+        socket: Arc<UdpSocket>,
+        me: &Identity,
+        remote: PublicId,
+        route: Route,
+        timeout: Duration,
+        token: Option<JoinToken>,
+    ) -> Result<Connection, SessionError> {
+        let targets = vec![route.target()];
+        Self::connect_inner(socket, me, remote, targets, Some(route), timeout, token)
+    }
+
+    /// Call someone who may be reachable at any of several addresses (home
+    /// network, Tailscale, public). Handshake message 1 goes to all of them;
+    /// the first authenticated reply wins and becomes the route.
+    pub fn connect_any(
+        socket: Arc<UdpSocket>,
+        me: &Identity,
+        remote: PublicId,
+        targets: Vec<SocketAddr>,
+        timeout: Duration,
+        token: Option<JoinToken>,
+    ) -> Result<Connection, SessionError> {
+        Self::connect_inner(socket, me, remote, targets, None, timeout, token)
+    }
+
+    fn connect_inner(
+        socket: Arc<UdpSocket>,
+        me: &Identity,
+        remote: PublicId,
+        targets: Vec<SocketAddr>,
+        route: Option<Route>,
+        timeout: Duration,
+        token: Option<JoinToken>,
+    ) -> Result<Connection, SessionError> {
         let params: snow::params::NoiseParams = crate::NOISE_PARAMS.parse().expect("params");
         let prologue = crate::prologue();
         let mut hs = builder(&params, &prologue, me)?
@@ -134,11 +178,14 @@ impl Connection {
             .build_initiator()?;
         let mut msg = vec![0u8; MAX_PACKET];
         msg[0] = packet::HS1;
-        let n = hs.write_message(&now_secs().to_be_bytes(), &mut msg[1..])?;
+        let mut hello = now_secs().to_be_bytes().to_vec();
+        if let Some(t) = token {
+            hello.extend_from_slice(&t);
+        }
+        let n = hs.write_message(&hello, &mut msg[1..])?;
         msg.truncate(1 + n);
 
         socket.set_read_timeout(Some(POLL))?;
-        let target = route.target();
         let deadline = Instant::now() + timeout;
         let mut next_send = Instant::now();
         let mut buf = vec![0u8; MAX_PACKET + 64];
@@ -148,8 +195,14 @@ impl Connection {
                 return Err(SessionError::Timeout);
             }
             if now >= next_send {
-                route.send_join(&socket)?;
-                socket.send_to(&msg, target)?;
+                if let Some(r) = &route {
+                    r.send_join(&socket)?;
+                }
+                for t in &targets {
+                    // One unreachable address (wrong network family, no route)
+                    // must not stop the others.
+                    let _ = socket.send_to(&msg, t);
+                }
                 next_send = now + HS_RETRY;
             }
             let (len, from) = match socket.recv_from(&mut buf) {
@@ -166,7 +219,7 @@ impl Connection {
                 }
                 Err(e) => return Err(e.into()),
             };
-            if from != target || len < 2 || buf[0] != packet::HS2 {
+            if !targets.contains(&from) || len < 2 || buf[0] != packet::HS2 {
                 continue;
             }
             let mut payload = [0u8; 64];
@@ -174,6 +227,7 @@ impl Connection {
                 continue; // forged or corrupted; keep waiting
             }
             let transport = hs.into_stateless_transport_mode()?;
+            let route = route.unwrap_or(Route::Direct(from));
             let conn = Connection::new(socket, from, route, transport, None, me.public, remote);
             // Prove liveness immediately so the callee can confirm the call.
             conn.send_inner(&[inner::KEEPALIVE])?;
@@ -203,6 +257,25 @@ impl Connection {
         socket: Arc<UdpSocket>,
         me: &Identity,
         allow: &[PublicId],
+        route: Option<Route>,
+        punch: &[SocketAddr],
+        timeout: Option<Duration>,
+        cancel: &AtomicBool,
+    ) -> Result<Connection, SessionError> {
+        Self::accept_with(socket, me, allow, &[], route, punch, timeout, cancel)
+    }
+
+    /// Like [`Connection::accept_cancellable`], and also lets in a caller who
+    /// is not on `allow` if they present one of `tokens` (one-time join
+    /// codes). The caller learns nothing unless their code matches: wrong or
+    /// missing codes get the same silence as any stranger. Check
+    /// `joined_with` on the result to see which code was used.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_with(
+        socket: Arc<UdpSocket>,
+        me: &Identity,
+        allow: &[PublicId],
+        tokens: &[JoinToken],
         route: Option<Route>,
         punch: &[SocketAddr],
         timeout: Option<Duration>,
@@ -277,11 +350,17 @@ impl Connection {
                     let mut key = [0u8; KEY_LEN];
                     key.copy_from_slice(rs);
                     let caller = PublicId(key);
-                    if !allow.contains(&caller) {
-                        continue; // silence for strangers
-                    }
-                    if pn != 8 {
+                    let joined_with = if pn == 8 + JOIN_TOKEN_LEN {
+                        let mut t = [0u8; JOIN_TOKEN_LEN];
+                        t.copy_from_slice(&payload[8..8 + JOIN_TOKEN_LEN]);
+                        tokens.iter().find(|k| ct_eq(k.as_slice(), &t)).copied()
+                    } else if pn == 8 {
+                        None
+                    } else {
                         continue;
+                    };
+                    if !allow.contains(&caller) && joined_with.is_none() {
+                        continue; // silence for strangers
                     }
                     let ts = u64::from_be_bytes(payload[..8].try_into().unwrap());
                     if now_secs().abs_diff(ts) > MAX_CLOCK_SKEW_SECS {
@@ -294,7 +373,7 @@ impl Connection {
                     socket.send_to(&out, from)?;
                     let transport = hs.into_stateless_transport_mode()?;
                     let r = route.clone().unwrap_or(Route::Direct(from));
-                    let c = Connection::new(
+                    let mut c = Connection::new(
                         socket.clone(),
                         from,
                         r,
@@ -303,12 +382,23 @@ impl Connection {
                         me.public,
                         caller,
                     );
+                    c.joined_with = joined_with;
                     pending = Some((c, now));
                 }
                 Some(&packet::DATA) => {
                     if let Some((c, _)) = &pending {
-                        if from == *c.peer_addr.lock().unwrap() && c.open(pkt).is_some() {
+                        // Authenticated DATA proves the caller, whichever path
+                        // it took (a caller trying several addresses may get
+                        // through on more than one).
+                        let path_ok = match &c.route {
+                            Route::Relay { relay, .. } => from == *relay,
+                            Route::Direct(_) => true,
+                        };
+                        if path_ok && c.open(pkt).is_some() {
                             let (c, _) = pending.take().unwrap();
+                            if matches!(c.route, Route::Direct(_)) {
+                                *c.peer_addr.lock().unwrap() = from;
+                            }
                             return Ok(c);
                         }
                     }
@@ -338,6 +428,7 @@ impl Connection {
             hs_cache,
             local,
             remote,
+            joined_with: None,
             audio_seq: AtomicU64::new(0),
         }
     }
@@ -521,6 +612,11 @@ impl Connection {
     pub fn safety_number(&self) -> String {
         crate::identity::safety_number(&self.local, &self.remote)
     }
+}
+
+/// Constant-time comparison for join codes.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn parse_inner(pt: &[u8]) -> Option<Event> {

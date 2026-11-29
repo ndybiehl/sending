@@ -59,6 +59,22 @@ The old command names still work (`call`, `listen`, `invite`, `add`,
 
 ## Install
 
+The easy way, on a Mac or Linux computer: paste this into a terminal.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ndybiehl/sending/main/install.sh | sh
+```
+
+It installs the build tools it needs (on a Mac: Apple's command line tools
+and CMake; on Linux: your package manager's compiler, CMake and ALSA
+headers, which may ask for your password), installs Rust if you don't have
+it, downloads the source from the public repository, builds it, and puts
+`sending` in `~/.local/bin`. Run it again any time to update. The first
+build takes a few minutes. Read the script first if you like: it is
+`install.sh` in the repository.
+
+### Building by hand
+
 This version does not yet publish prebuilt binaries. Build from source. You
 need Rust 1.85 or newer (the repo pins **1.85.1** in `rust-toolchain.toml`)
 and CMake, because Opus is compiled from vendored source.
@@ -181,14 +197,48 @@ the tavern. Your character is on the left and your party on the right.
 | Up/Down arrows | Choose a party member |
 | Enter | Cast Sending (call the chosen party member) |
 | `a` | Attune (wait for a call from anyone in your party) |
-| `s` | Show your sigil |
+| `i` | Invite a friend (one-time join code) |
 | `r` | Recruit a friend from their sigil |
 | `c` | Character sheet |
 | `q` or Esc | Leave the tavern |
 
-### 3. Trade sigils with a friend
+### 3. Invite a friend (the easy way)
 
-Press `s` to see your **sigil**. It looks like
+Press `i` in the tavern (or run `sending invite`). You get two lines to send
+your friend, by Signal, text, or email:
+
+```
+1) Install Sending (Mac or Linux):
+   curl -fsSL https://raw.githubusercontent.com/ndybiehl/sending/main/install.sh | sh
+2) Join me:
+   sending join 'sending:<your id>@<your addresses>#<one-time code>'
+```
+
+Press `y` to copy both lines, then `a` to wait for them. Your friend pastes
+line 1 into a terminal, then line 2. Sending asks them to create a character,
+then calls you. You're connected, and each of you is added to the other's
+party automatically, named after the other's character. From then on, just
+pick them in the tavern.
+
+**How they reach you.** The join line lists every address this computer
+has: your home network, your Tailscale address if you use
+[Tailscale](https://tailscale.com), and your public internet address if
+your router agreed to open the port. Your friend's Sending tries them all
+at once and keeps whichever answers. So it works on the same Wi-Fi, over
+Tailscale from anywhere, or over the internet if one of you has a router
+that opens ports automatically (UPnP or NAT-PMP; most home routers do).
+If none of those apply, see [Connecting over the
+internet](#connecting-over-the-internet).
+
+**The join code works once, within 7 days.** Treat it like a password until
+it's used: whoever has it can call you that one time. Once someone joins
+with it, it stops working. To invite someone else, press `i` again for a
+fresh code.
+
+### 3b. Trade sigils by hand
+
+Press `r` to recruit someone from their **sigil**: a reusable invite without
+a join code (`sending sigil --plain` prints yours). It looks like
 `sending:<your id>@192.168.1.20:7600`. The tavern fills in this
 computer's address on your local network automatically, without sending
 anything over the network to find it. Press `y` to copy it.
@@ -222,8 +272,13 @@ sending recruit alice 'sending:abcd...@192.168.1.20:7600'
 
 One of you **attunes** (press `a` in the tavern); the other **casts** (pick
 them in the party list and press Enter). The person attuning must already
-have the caster in their party: Sending answers only people you have
-recruited. To anyone else, including a scanner, the port stays silent.
+have the caster in their party, or the caster must hold one of their unused
+join codes: Sending answers no one else. To anyone else, including a
+scanner, the port stays silent.
+
+While you attune, Sending asks your router to open the port (UPnP or
+NAT-PMP) and closes it again when you stop. The waiting screen says whether
+it worked. Pass `--no-router` to skip this.
 
 From the command line:
 
@@ -238,7 +293,24 @@ casting or attuning early.
 
 ## During a call
 
-The call screen shows:
+**Every call starts with your mic OFF and sound OFF.** You're connected,
+but nobody hears anything until they choose to. Two big bars at the top of
+the screen always show where you stand:
+
+- **MIC OFF** (grey) / **MIC LIVE** (red, pulsing) / **MIC READY** (amber,
+  push-to-talk: hold space to talk). Press `m` to turn your mic on or off.
+- **SOUND OFF** (grey) / **SOUND ON** (green). Press `s` to turn sound on
+  or off. With sound off you still see when your friend is talking.
+
+The terminal window's title says the same thing (`● MIC LIVE · SOUND ON`),
+so you can tell even when the window is behind others.
+
+**If the connection drops**, Sending reconnects by itself: the caller keeps
+calling back and the other side keeps waiting, and your mic and sound come
+back exactly as you left them. Press Esc on the "reconnecting" screen to
+give up. Hanging up with `q` ends the call for good.
+
+The call screen also shows:
 
 - **Both character cards**: yours, and your friend's once it arrives. A
   friend on an older version of Sending shows up as a hooded figure.
@@ -257,7 +329,8 @@ Keys:
 
 | Key | Action |
 | --- | --- |
-| `m` | Silence (mute) or unmute. Every call starts silenced; press `m` when you're ready to speak |
+| `m` | Mic on or off. Every call starts with the mic off |
+| `s` | Sound on or off. Every call starts with sound off |
 | `v` | Switch between open voice (voice activation) and concentration (push-to-talk) |
 | `space` | Speak. Held while space is down if your terminal reports key releases; otherwise tap to toggle |
 | `n` | Raise or lower the noise ward (noise suppression) |
@@ -309,7 +382,9 @@ These work on both `cast` and `attune` from the command line:
 | `--jitter <n>` | Jitter buffer in 20 ms frames (default 3). Higher is smoother on a bad network, with more delay |
 | `--relay host:port` | Use a courier (blind relay) when a direct connection is impossible. It sees ciphertext only |
 | `--no-card` | Don't show your character card to the other person |
-| `--unmuted` | Start the call with your microphone live instead of silenced |
+| `--unmuted` | Start the call with your microphone live instead of off |
+| `--sound-on` | Start the call with sound on instead of off |
+| `--no-router` | Don't ask your router to open the port while attuning |
 | `--save-dir <dir>` | Folder for files you accept (default: your Downloads folder) |
 
 ## Experience and levels
@@ -550,9 +625,16 @@ into UDP packets.
    who steals your identity key later still cannot decrypt calls they
    recorded earlier.
 3. **Mutual authentication.** The caller must already know the other
-   person's public key (from their sigil), and the person attuning checks
-   the caller's key against their party. Nobody else can finish the
-   handshake.
+   person's public key (from their sigil or join code), and the person
+   attuning checks the caller's key against their party. Nobody else can
+   finish the handshake.
+3b. **One-time join codes.** A join code adds a random 128-bit secret to
+   your invite. A caller who presents it (inside the encrypted first
+   handshake message, readable only by you) is let in once even though they
+   aren't in your party yet, and is then added to it. Codes expire after 7
+   days, are deleted the moment they're used, and are compared in constant
+   time. Callers with a wrong or missing code get the same silence as any
+   stranger. Codes are stored in `join-codes.txt`, readable only by you.
 4. **Bound to this app and version.** Every handshake mixes in the app name
    and protocol version, so messages from another program (or another
    version of this one) can never be confused with a Sending call.

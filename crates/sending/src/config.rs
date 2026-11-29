@@ -2,10 +2,32 @@
 //! sheet. Nothing else is stored (no call history, no logs).
 
 use anyhow::{bail, Context, Result};
-use sending_proto::identity::{Identity, Invite};
+use sending_proto::identity::{Identity, Invite, JoinToken};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// How long an unused join code keeps working.
+pub const JOIN_CODE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn decode_hex16(s: &str) -> Option<JoinToken> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut t = [0u8; 16];
+    for (i, b) in t.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(t)
+}
 
 pub struct Home {
     pub dir: PathBuf,
@@ -109,9 +131,100 @@ impl Home {
         all.push(c);
         let mut s = String::from("# name  invite\n");
         for c in &all {
-            s.push_str(&format!("{} {}\n", c.name, c.invite.encode()));
+            s.push_str(&format!(
+                "{} {}\n",
+                c.name,
+                c.invite.without_token().encode()
+            ));
         }
         write_private(&self.contacts_path(), &s)
+    }
+
+    fn join_codes_path(&self) -> PathBuf {
+        self.dir.join("join-codes.txt")
+    }
+
+    /// Issue a one-time join code. It stays valid until used or
+    /// `JOIN_CODE_TTL` passes. Stored mode 600 next to your identity.
+    pub fn new_join_token(&self) -> Result<JoinToken> {
+        let mut t = [0u8; 16];
+        getrandom::fill(&mut t).map_err(|e| anyhow::anyhow!("random: {e}"))?;
+        let mut all = self.join_token_entries()?;
+        all.push((t, now_secs()));
+        self.write_join_tokens(&all)?;
+        Ok(t)
+    }
+
+    /// Join codes that are still valid.
+    pub fn join_tokens(&self) -> Result<Vec<JoinToken>> {
+        Ok(self
+            .join_token_entries()?
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect())
+    }
+
+    /// Mark a join code as used: it never works again.
+    pub fn use_join_token(&self, t: &JoinToken) -> Result<()> {
+        let mut all = self.join_token_entries()?;
+        all.retain(|(k, _)| k != t);
+        self.write_join_tokens(&all)
+    }
+
+    fn join_token_entries(&self) -> Result<Vec<(JoinToken, u64)>> {
+        let p = self.join_codes_path();
+        if !p.exists() {
+            return Ok(Vec::new());
+        }
+        let now = now_secs();
+        let mut out = Vec::new();
+        for line in fs::read_to_string(&p)?.lines() {
+            let mut it = line.split_whitespace();
+            let (Some(hex), Some(at)) = (it.next(), it.next()) else {
+                continue;
+            };
+            let (Some(t), Ok(at)) = (decode_hex16(hex), at.parse::<u64>()) else {
+                continue;
+            };
+            if now.saturating_sub(at) < JOIN_CODE_TTL.as_secs() {
+                out.push((t, at));
+            }
+        }
+        Ok(out)
+    }
+
+    fn write_join_tokens(&self, all: &[(JoinToken, u64)]) -> Result<()> {
+        let mut s = String::from("# one-time join codes you have issued: code unix-time\n");
+        for (t, at) in all {
+            for b in t {
+                s.push_str(&format!("{b:02x}"));
+            }
+            s.push_str(&format!(" {at}\n"));
+        }
+        write_private(&self.join_codes_path(), &s)
+    }
+
+    /// A contact name based on `wanted` (letters, digits, - and _ only) that
+    /// is not taken yet: `scott`, then `scott-2`, ...
+    pub fn unique_contact_name(&self, wanted: &str) -> Result<String> {
+        let base: String = wanted
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+            .take(16)
+            .collect();
+        let base = if base.is_empty() {
+            "friend".into()
+        } else {
+            base
+        };
+        let taken: Vec<String> = self.contacts()?.into_iter().map(|c| c.name).collect();
+        if !taken.contains(&base) {
+            return Ok(base);
+        }
+        Ok((2..)
+            .map(|n| format!("{base}-{n}"))
+            .find(|n| !taken.contains(n))
+            .unwrap())
     }
 
     /// Resolve a contact name, or parse an invite directly.
@@ -157,6 +270,7 @@ mod tests {
         let inv = Invite {
             id: Identity::generate().public,
             addr: Some("10.0.0.5:7600".into()),
+            token: None,
         };
         h.save_contact(Contact {
             name: "alice".into(),
@@ -167,6 +281,25 @@ mod tests {
         assert_eq!(name.as_deref(), Some("alice"));
         assert_eq!(got, inv);
         assert!(h.resolve("nobody").is_err());
+
+        // A saved contact never keeps a join code.
+        let mut with_code = inv.clone();
+        with_code.token = Some([1; 16]);
+        h.save_contact(Contact {
+            name: "bob".into(),
+            invite: with_code,
+        })
+        .unwrap();
+        assert_eq!(h.resolve("bob").unwrap().1.token, None);
+
+        // Join codes: issued, listed, used once.
+        let t = h.new_join_token().unwrap();
+        assert_eq!(h.join_tokens().unwrap(), vec![t]);
+        h.use_join_token(&t).unwrap();
+        assert!(h.join_tokens().unwrap().is_empty());
+        assert_eq!(h.unique_contact_name("bob").unwrap(), "bob-2");
+        assert_eq!(h.unique_contact_name("Sir Scott!").unwrap(), "SirScott");
+        assert_eq!(h.unique_contact_name("!!!").unwrap(), "friend");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -7,6 +7,9 @@ use std::fmt;
 use std::net::SocketAddr;
 
 pub const KEY_LEN: usize = 32;
+/// One-time join secret carried in a join code (`...#<token>`).
+pub type JoinToken = [u8; JOIN_TOKEN_LEN];
+pub const JOIN_TOKEN_LEN: usize = 16;
 const CHECKSUM_LEN: usize = 2;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -173,25 +176,54 @@ pub fn safety_number(a: &PublicId, b: &PublicId) -> String {
 
 /// An invite: someone's ID plus (optionally) where to reach them.
 /// Text form: `<app>:<id>` or `<app>:<id>@<host:port>`.
+///
+/// A *join code* adds a one-time secret: `<app>:<id>@<host:port>#<token>`.
+/// Whoever holds it may call the issuer once without being on their party
+/// list yet; the issuer then adds them. Treat a join code like a password
+/// until it has been used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invite {
     pub id: PublicId,
     pub addr: Option<String>,
+    pub token: Option<JoinToken>,
 }
 
 impl Invite {
     pub fn encode(&self) -> String {
-        match &self.addr {
+        let mut s = match &self.addr {
             Some(a) => format!("{}:{}@{}", crate::APP_NAME, self.id, a),
             None => format!("{}:{}", crate::APP_NAME, self.id),
+        };
+        if let Some(t) = &self.token {
+            s.push('#');
+            s.push_str(&BASE32_NOPAD.encode(t).to_ascii_lowercase());
+        }
+        s
+    }
+
+    /// The same invite without its one-time secret (what gets saved).
+    pub fn without_token(&self) -> Invite {
+        Invite {
+            token: None,
+            ..self.clone()
         }
     }
 
-    /// Accepts `<app>:<id>[@addr]`, or a bare `<id>[@addr]`.
+    /// Accepts `<app>:<id>[@addr][#token]`, or the same without the prefix.
     pub fn parse(s: &str) -> Result<Self, IdError> {
-        let s = s.trim();
+        let s = s.trim().trim_matches(|c| c == '\'' || c == '"');
         let prefix = format!("{}:", crate::APP_NAME);
         let body = s.strip_prefix(&prefix).unwrap_or(s);
+        let (body, token) = match body.split_once('#') {
+            Some((b, t)) => {
+                let raw = BASE32_NOPAD
+                    .decode(t.trim().to_ascii_uppercase().as_bytes())
+                    .map_err(|_| IdError::Invite)?;
+                let tok: JoinToken = raw.try_into().map_err(|_| IdError::Invite)?;
+                (b, Some(tok))
+            }
+            None => (body, None),
+        };
         let (id, addr) = match body.split_once('@') {
             Some((id, addr)) if !addr.is_empty() => (id, Some(addr.to_string())),
             Some(_) => return Err(IdError::Invite),
@@ -200,20 +232,42 @@ impl Invite {
         Ok(Invite {
             id: PublicId::parse(id)?,
             addr,
+            token,
         })
     }
 
-    /// Resolve the address; a missing port means the default port.
+    /// Resolve the first address; a missing port means the default port.
     pub fn socket_addr(&self) -> Option<SocketAddr> {
+        self.socket_addrs().into_iter().next()
+    }
+
+    /// Every address in the invite. An invite may list several, separated
+    /// by commas (home network, Tailscale, public); a caller tries them all
+    /// at once and keeps whichever answers.
+    pub fn socket_addrs(&self) -> Vec<SocketAddr> {
         use std::net::ToSocketAddrs;
-        let a = self.addr.as_ref()?;
-        if let Ok(mut it) = a.to_socket_addrs() {
-            return it.next();
+        let Some(list) = self.addr.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for a in list.split(',').map(str::trim).filter(|a| !a.is_empty()) {
+            let found = a
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut it| it.next())
+                .or_else(|| {
+                    format!("{}:{}", a, crate::DEFAULT_PORT)
+                        .to_socket_addrs()
+                        .ok()?
+                        .next()
+                });
+            if let Some(f) = found {
+                if !out.contains(&f) {
+                    out.push(f);
+                }
+            }
         }
-        format!("{}:{}", a, crate::DEFAULT_PORT)
-            .to_socket_addrs()
-            .ok()?
-            .next()
+        out
     }
 }
 
@@ -259,6 +313,7 @@ mod tests {
         let inv = Invite {
             id,
             addr: Some("127.0.0.1:7600".into()),
+            token: None,
         };
         let s = inv.encode();
         assert!(s.starts_with(crate::APP_NAME));
@@ -270,7 +325,33 @@ mod tests {
         let noport = Invite {
             id,
             addr: Some("127.0.0.1".into()),
+            token: None,
         };
         assert_eq!(noport.socket_addr().unwrap().port(), crate::DEFAULT_PORT);
+        let many = Invite {
+            id,
+            addr: Some("127.0.0.1:7600,127.0.0.2,127.0.0.1:7600".into()),
+            token: None,
+        };
+        assert_eq!(many.socket_addrs().len(), 2);
+        assert_eq!(Invite::parse(&many.encode()).unwrap(), many);
+    }
+
+    #[test]
+    fn join_code_roundtrip() {
+        let id = Identity::generate().public;
+        let inv = Invite {
+            id,
+            addr: Some("203.0.113.9:7600".into()),
+            token: Some([7u8; JOIN_TOKEN_LEN]),
+        };
+        let s = inv.encode();
+        assert!(s.contains('#'));
+        assert_eq!(Invite::parse(&s).unwrap(), inv);
+        // Pasted with shell quotes still parses.
+        assert_eq!(Invite::parse(&format!("'{s}'")).unwrap(), inv);
+        assert_eq!(inv.without_token().token, None);
+        assert!(!inv.without_token().encode().contains('#'));
+        assert!(Invite::parse(&format!("{}#abc", inv.without_token().encode())).is_err());
     }
 }

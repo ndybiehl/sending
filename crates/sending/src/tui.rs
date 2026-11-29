@@ -10,7 +10,10 @@ use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers,
 };
-use crossterm::style::{Attribute, Color, Print, SetAttribute, SetForegroundColor};
+use crossterm::style::{
+    Attribute, Color, Print, SetAttribute, SetBackgroundColor, SetForegroundColor,
+};
+use crossterm::terminal::SetTitle;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{execute, queue};
 use std::io::{self, Write};
@@ -43,14 +46,31 @@ pub fn clean(s: &str) -> String {
 pub struct Style {
     pub fg: Color,
     pub bold: bool,
+    /// Background colour; `None` leaves the terminal's own background.
+    pub bg: Option<Color>,
 }
 
 impl Style {
     pub const fn fg(fg: Color) -> Self {
-        Style { fg, bold: false }
+        Style {
+            fg,
+            bold: false,
+            bg: None,
+        }
     }
     pub const fn bold(fg: Color) -> Self {
-        Style { fg, bold: true }
+        Style {
+            fg,
+            bold: true,
+            bg: None,
+        }
+    }
+    /// Same style on a solid background.
+    pub const fn on(self, bg: Color) -> Self {
+        Style {
+            bg: Some(bg),
+            ..self
+        }
     }
 }
 
@@ -164,6 +184,14 @@ impl Canvas {
         lines.len() as u16
     }
 
+    /// Fill a rectangle with spaces in `style` (use a style with a background).
+    pub fn fill(&mut self, x: u16, y: u16, w: u16, h: u16, style: Style) {
+        let blank = " ".repeat(w as usize);
+        for r in 0..h {
+            self.text(x, y + r, &blank, style);
+        }
+    }
+
     /// A horizontal bar `filled` of `width`.
     pub fn bar(&mut self, x: u16, y: u16, width: u16, frac: f32, on: Style) {
         let n = ((frac.clamp(0.0, 1.0)) * width as f32).round() as u16;
@@ -242,6 +270,9 @@ impl Term {
                             SetAttribute(Attribute::Reset),
                             SetForegroundColor(cell.style.fg)
                         )?;
+                        if let Some(bg) = cell.style.bg {
+                            queue!(self.out, SetBackgroundColor(bg))?;
+                        }
                         if cell.style.bold {
                             queue!(self.out, SetAttribute(Attribute::Bold))?;
                         }
@@ -267,6 +298,11 @@ impl Term {
         Ok(())
     }
 
+    /// Set the terminal window/tab title (shows even when the window is behind others).
+    pub fn title(&mut self, t: &str) {
+        let _ = execute!(self.out, SetTitle(clean(t)));
+    }
+
     /// Force the next frame to repaint everything.
     pub fn invalidate(&mut self) {
         self.prev = None;
@@ -281,6 +317,7 @@ impl Drop for Term {
         let _ = execute!(
             self.out,
             DisableBracketedPaste,
+            SetTitle(""),
             SetAttribute(Attribute::Reset),
             Show,
             LeaveAlternateScreen

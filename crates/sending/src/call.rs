@@ -20,6 +20,8 @@ pub const DEAD_AFTER: Duration = Duration::from_secs(15);
 /// Live call controls, shared with the UI.
 pub struct Controls {
     pub muted: AtomicBool,
+    /// "Sound off": incoming voice is received but not played.
+    pub deafened: AtomicBool,
     /// Push-to-talk mode (otherwise voice-activated).
     pub ptt_mode: AtomicBool,
     /// PTT key currently held (or toggled on).
@@ -43,6 +45,7 @@ impl Controls {
     pub fn new(ptt: bool, denoise: bool) -> Arc<Self> {
         Arc::new(Controls {
             muted: AtomicBool::new(false),
+            deafened: AtomicBool::new(false),
             ptt_mode: AtomicBool::new(ptt),
             talk: AtomicBool::new(false),
             denoise: AtomicBool::new(denoise),

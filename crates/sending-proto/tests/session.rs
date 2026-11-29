@@ -322,3 +322,102 @@ fn character_card_crosses_and_is_size_capped() {
         Event::Card("card-v1|Thalia|elf|bard|1".into())
     );
 }
+
+#[test]
+fn join_code_lets_a_stranger_in_once_and_wrong_codes_get_silence() {
+    use std::sync::atomic::AtomicBool;
+    let host = Identity::generate();
+    let guest = Identity::generate();
+    let h_pub = host.public;
+    let code = [42u8; 16];
+
+    // Right code: connects, and the host learns which code was used.
+    let hs = sock();
+    let haddr = hs.local_addr().unwrap();
+    let t = thread::spawn(move || {
+        let never = AtomicBool::new(false);
+        Connection::accept_with(
+            hs,
+            &host,
+            &[],
+            &[code],
+            None,
+            &[],
+            Some(Duration::from_secs(5)),
+            &never,
+        )
+        .map(|c| (c.remote, c.joined_with))
+    });
+    let c = Connection::connect_with(
+        sock(),
+        &guest,
+        h_pub,
+        Route::Direct(haddr),
+        Duration::from_secs(5),
+        Some(code),
+    )
+    .unwrap();
+    let (remote, used) = t.join().unwrap().unwrap();
+    assert_eq!(remote, guest.public);
+    assert_eq!(used, Some(code));
+    drop(c);
+
+    // Wrong code: the caller hears nothing and times out.
+    let host = Identity::generate();
+    let h_pub = host.public;
+    let hs = sock();
+    let haddr = hs.local_addr().unwrap();
+    let t = thread::spawn(move || {
+        let never = AtomicBool::new(false);
+        Connection::accept_with(
+            hs,
+            &host,
+            &[],
+            &[code],
+            None,
+            &[],
+            Some(Duration::from_secs(2)),
+            &never,
+        )
+        .is_ok()
+    });
+    let r = Connection::connect_with(
+        sock(),
+        &guest,
+        h_pub,
+        Route::Direct(haddr),
+        Duration::from_millis(1500),
+        Some([7u8; 16]),
+    );
+    assert!(matches!(r, Err(SessionError::Timeout)));
+    assert!(!t.join().unwrap());
+}
+
+#[test]
+fn caller_tries_every_address_and_keeps_the_one_that_answers() {
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+    let (a_pub, b_pub) = (alice.public, bob.public);
+    let bs = sock();
+    let baddr = bs.local_addr().unwrap();
+    // A dead address (nothing listening) listed before the real one.
+    let dead: SocketAddr = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let t = thread::spawn(move || {
+        Connection::accept(bs, &bob, &[a_pub], None, &[], Some(Duration::from_secs(5))).unwrap()
+    });
+    let c = Connection::connect_any(
+        sock(),
+        &alice,
+        b_pub,
+        vec![dead, baddr],
+        Duration::from_secs(5),
+        None,
+    )
+    .unwrap();
+    assert_eq!(c.peer_addr(), baddr);
+    let callee = t.join().unwrap();
+    assert_eq!(callee.remote, a_pub);
+}

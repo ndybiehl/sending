@@ -35,6 +35,8 @@ pub struct JitterBuffer {
     pub stats: JitterStats,
     /// Peak level of the last played frame (for a level meter).
     pub level: f32,
+    /// "Sound off": keep receiving (and metering `level`) but play silence.
+    pub silence_output: bool,
 }
 
 impl JitterBuffer {
@@ -48,6 +50,7 @@ impl JitterBuffer {
             target: target_frames.max(1),
             stats: JitterStats::default(),
             level: 0.0,
+            silence_output: false,
         }
     }
 
@@ -68,6 +71,14 @@ impl JitterBuffer {
 
     /// Produce the next 20 ms of audio.
     pub fn pop(&mut self, out: &mut [f32]) -> Frame {
+        let kind = self.pop_inner(out);
+        if self.silence_output {
+            out.fill(0.0);
+        }
+        kind
+    }
+
+    fn pop_inner(&mut self, out: &mut [f32]) -> Frame {
         assert_eq!(out.len(), FRAME);
         if !self.playing {
             if self.packets.len() >= self.target {

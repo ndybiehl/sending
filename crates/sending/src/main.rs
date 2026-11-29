@@ -33,18 +33,29 @@ struct Cli {
 enum Cmd {
     /// Show your ID (creates one on first run).
     Id,
-    /// Print your sigil (invite) to give a friend out of band.
+    /// Invite a friend: prints the two lines to send them (install + join).
     #[command(visible_alias = "sigil")]
     Invite {
-        /// Address they should call you on, e.g. 192.168.1.20:7600 or my.host:7600.
+        /// Address they should call you on, e.g. 192.168.1.20:7600 or my.host:7600
+        /// (default: every address this computer has: home network, Tailscale,
+        /// and the public one if your router opens the port).
         #[arg(long)]
         addr: Option<String>,
+        /// Print a plain, reusable sigil without a one-time join code.
+        #[arg(long)]
+        plain: bool,
         /// Ask a STUN server for your public address (tells that server your IP).
         #[arg(long, value_name = "HOST:PORT", num_args = 0..=1, default_missing_value = "stun.l.google.com:19302")]
         stun: Option<String>,
         /// Local UDP port you will listen on.
         #[arg(long, default_value_t = DEFAULT_PORT)]
         port: u16,
+    },
+    /// Join a friend with the line they sent you: `sending join '<code>'`.
+    Join {
+        code: String,
+        #[command(flatten)]
+        opts: CallOpts,
     },
     /// Add a friend to your party from their sigil.
     #[command(visible_alias = "recruit")]
@@ -114,6 +125,12 @@ struct CallOpts {
     /// Start with your microphone live instead of silenced.
     #[arg(long)]
     unmuted: bool,
+    /// Start with sound on (hear them right away) instead of off.
+    #[arg(long)]
+    sound_on: bool,
+    /// Don't ask your router to open the port while waiting for a call.
+    #[arg(long)]
+    no_router: bool,
 }
 
 impl CallOpts {
@@ -129,6 +146,8 @@ impl CallOpts {
             share_card: !self.no_card,
             save_dir: self.save_dir.clone(),
             start_muted: !self.unmuted,
+            start_deafened: !self.sound_on,
+            open_router_port: !self.no_router,
         }
     }
 }
@@ -162,6 +181,7 @@ fn main() -> Result<()> {
         Cmd::Id => println!("Your ID: {}", me.public),
         Cmd::Invite {
             addr,
+            plain,
             stun: stun_server,
             port,
         } => {
@@ -174,16 +194,32 @@ fn main() -> Result<()> {
                     eprintln!("STUN says your public address is {public} (the port is only valid while your NAT keeps this mapping).");
                     Some(public.to_string())
                 }
-                (None, None) => None,
-            };
-            println!(
-                "{}",
-                Invite {
-                    id: me.public,
-                    addr
+                (None, None) => {
+                    let public = sending::portmap::public_ip()
+                        .map(|ip| std::net::SocketAddrV4::new(ip, port));
+                    let all = table::my_addresses(port, public);
+                    (!all.is_empty()).then(|| all.join(","))
                 }
-                .encode()
-            );
+            };
+            let token = if plain {
+                None
+            } else {
+                Some(home.new_join_token()?)
+            };
+            let invite = Invite {
+                id: me.public,
+                addr,
+                token,
+            }
+            .encode();
+            if plain {
+                println!("{invite}");
+            } else {
+                println!("Send your friend these two lines (Signal, text, email):\n");
+                println!("{}\n", table::join_message(&invite));
+                println!("Then run `{APP_NAME} listen` (or press a in the tavern) and wait for them.");
+                println!("The join code works once, within 7 days. Whoever has it can call you that one time, so send it privately.");
+            }
         }
         Cmd::Add { name, invite } => {
             let invite = Invite::parse(&invite).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -250,6 +286,22 @@ fn main() -> Result<()> {
                     &punch,
                     &opts.settings(),
                 )?
+            };
+            println!("{msg}");
+        }
+        Cmd::Join { code, opts } => {
+            let inv = Invite::parse(&code)
+                .map_err(|e| anyhow::anyhow!("that join line didn't come through intact ({e}); ask your friend to send it again"))?;
+            if inv.id == me.public {
+                bail!("that's your own join code; send it to your friend instead");
+            }
+            need_terminal()?;
+            let msg = {
+                let mut term = Term::enter()?;
+                let Some(mut hero) = table::ensure_hero(&mut term, &home)? else {
+                    return Ok(());
+                };
+                table::cast(&mut term, &home, &me, &mut hero, &code, 0, &opts.settings())?
             };
             println!("{msg}");
         }
