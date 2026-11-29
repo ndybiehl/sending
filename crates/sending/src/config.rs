@@ -140,6 +140,15 @@ impl Home {
     ) -> Result<(Identity, bool)> {
         let p = self.identity_path();
         if p.exists() {
+            // Copied in with loose permissions (a restore, `cp` from
+            // elsewhere)? Make it owner-only again before using it.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if fs::metadata(&p)?.permissions().mode() & 0o077 != 0 {
+                    fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
+                }
+            }
             let s = zeroize::Zeroizing::new(fs::read_to_string(&p)?);
             if crate::keyfile::is_sealed(&s) {
                 let mut prompt = "Passphrase for your Sending identity: ";
@@ -392,6 +401,16 @@ mod tests {
         let (b, created) = h.identity().unwrap();
         assert!(!created);
         assert_eq!(a.public, b.public);
+        // A key copied in world-readable is made owner-only when loaded.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key = dir.join("identity.key");
+            fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+            h.identity().unwrap();
+            let mode = fs::metadata(&key).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

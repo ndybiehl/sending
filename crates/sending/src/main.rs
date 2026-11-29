@@ -272,6 +272,12 @@ fn main() -> Result<()> {
                      If you forget it there is no way back: you'd make a new identity and \
                      your friends would invite you again."
                 );
+                if !sealed {
+                    println!(
+                        "Backups made before now (Time Machine, synced folders) still hold \
+                         the unprotected key."
+                    );
+                }
             }
         }
         Cmd::Invite {

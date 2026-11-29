@@ -619,6 +619,11 @@ From then on Sending asks for it each time it starts. Run the same command
 again to change it, or enter nothing to remove it. If you forget it, there
 is no way to recover the key.
 
+A passphrase protects the key from now on. Copies made before you set it
+(a Time Machine or other backup, a synced folder) still hold the
+unprotected key; if that worries you, start over with a new identity
+instead (`sending --home <new folder>`) and invite your friends again.
+
 ## Command reference
 
 Global options (all commands):
