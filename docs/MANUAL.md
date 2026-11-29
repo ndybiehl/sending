@@ -566,9 +566,10 @@ Run it by hand instead with `sending-relay` (listens on `0.0.0.0:7601`;
 never addresses or contents).
 
 **Strict mode.** Once everyone who uses your relay runs a current Sending,
-start it with `--strict` (for the service: add it to the `ExecStart` line in
+start it with `--strict`: re-run the install line with `SENDING_RELAY_STRICT=1`
+added, or add `--strict` to the `ExecStart` line in
 `/etc/systemd/system/sending-relay.service`, then `sudo systemctl
-daemon-reload && sudo systemctl restart sending-relay`). A strict relay only
+daemon-reload && sudo systemctl restart sending-relay`. A strict relay only
 accepts computers that prove they can receive its packets, so nobody can
 forge someone else's address and use your relay to send them traffic.
 Older versions of Sending can't use a strict relay.

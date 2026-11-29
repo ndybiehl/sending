@@ -16,6 +16,9 @@
 #                           no audio libraries needed)
 #   SENDING_RELAY_SERVICE=1 with SENDING_RELAY=1 on Linux: install it as a
 #                           locked-down systemd service on UDP port 7601
+#   SENDING_RELAY_STRICT=1  with the service: run it with --strict (only
+#                           clients that prove their address; every friend
+#                           needs a current Sending)
 
 set -eu
 
@@ -25,6 +28,7 @@ SRC="${SENDING_SRC:-$HOME/.local/share/sending/src}"
 BIN="${SENDING_BIN:-$HOME/.local/bin}"
 RELAY_ONLY="${SENDING_RELAY:-0}"
 RELAY_SERVICE="${SENDING_RELAY_SERVICE:-0}"
+RELAY_STRICT="${SENDING_RELAY_STRICT:-0}"
 
 say() { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m==>\033[0m %s\n' "$*"; }
@@ -166,7 +170,13 @@ if [ "$RELAY_ONLY" = 1 ]; then
         [ "$(id -u)" -ne 0 ] && SUDO="sudo"
         say "Installing the systemd service (sending-relay, UDP port 7601)..."
         $SUDO install -m 0755 "$BIN/sending-relay" /usr/local/bin/sending-relay
-        $SUDO install -m 0644 "$SRC/scripts/sending-relay.service" /etc/systemd/system/sending-relay.service
+        if [ "$RELAY_STRICT" = 1 ]; then
+            sed 's|^ExecStart=\(.*sending-relay .*\)$|ExecStart=\1 --strict|' \
+                "$SRC/scripts/sending-relay.service" >"$SRC/target/sending-relay.service"
+        else
+            cp "$SRC/scripts/sending-relay.service" "$SRC/target/sending-relay.service"
+        fi
+        $SUDO install -m 0644 "$SRC/target/sending-relay.service" /etc/systemd/system/sending-relay.service
         $SUDO systemctl daemon-reload
         $SUDO systemctl enable --now sending-relay
         $SUDO systemctl restart sending-relay
