@@ -453,9 +453,13 @@ impl Call {
     }
 
     /// Send a message to everyone on the line.
+    /// A message longer than one packet holds (1000 bytes: fewer letters
+    /// with accents or emoji) goes as several, split between characters.
     pub fn send_text(&self, text: &str) -> Result<(), SessionError> {
-        for l in self.shared.legs() {
-            l.conn.send_text(text)?;
+        for part in split_text(text, sending_proto::packet::MAX_TEXT) {
+            for l in self.shared.legs() {
+                l.conn.send_text(part)?;
+            }
         }
         Ok(())
     }
@@ -676,6 +680,25 @@ fn tx_loop(
     }
 }
 
+/// `text` in pieces of at most `max` bytes, never splitting a character.
+fn split_text(text: &str, max: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while rest.len() > max {
+        let mut cut = max;
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let (head, tail) = rest.split_at(cut);
+        out.push(head);
+        rest = tail;
+    }
+    if !rest.is_empty() || out.is_empty() {
+        out.push(rest);
+    }
+    out
+}
+
 /// Make every name on the line distinct, so nobody can pass as someone else
 /// (a guest whose character is called "Alice", or the host's name): the
 /// first keeps it, later ones get their speaker number, like "Alice (3)".
@@ -829,6 +852,17 @@ fn leg_rx(shared: Arc<Shared>, leg: Arc<Leg>, inbound: Option<Receiver<Event>>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_messages_split_between_characters() {
+        let emoji = "✦".repeat(700); // 3 bytes each: 2100 bytes
+        let parts = split_text(&emoji, 1000);
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|p| p.len() <= 1000));
+        assert_eq!(parts.concat(), emoji);
+        assert_eq!(split_text("hi", 1000), vec!["hi"]);
+        assert_eq!(split_text("", 1000), vec![""]);
+    }
 
     #[test]
     fn nobody_can_pass_as_someone_else_on_the_roster() {
