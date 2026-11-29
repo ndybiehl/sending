@@ -922,15 +922,15 @@ pub fn attune(
         Some(r) => Some(map_for(&sock, resolve(r, 7601)?)),
         None => None,
     };
-    let rooms = relay_addr.map(|relay| RelayRooms {
-        relay,
-        rooms: ids
-            .iter()
-            .map(|id| room_id(&me.public, id))
-            .chain(tokens.iter().map(|t| join_room(&me.public, t)))
-            .take(sending_proto::relay::MAX_ROOMS_PER_ADDR)
-            .collect(),
-    });
+    // Kept for letting more people into the call once it starts, and back
+    // in after a drop.
+    let host_base = HostSetup {
+        me: Arc::clone(me),
+        allow: Arc::new(std::sync::Mutex::new(ids.clone())),
+        tokens: tokens.clone(),
+        relay: relay_addr,
+    };
+    let rooms = host_base.rooms(&tokens);
     let local = sock.local_addr()?;
     let mut names = allowed
         .iter()
@@ -993,13 +993,6 @@ pub fn attune(
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel2 = cancel.clone();
     let me2 = Arc::clone(me);
-    // Kept for letting more people into the call once it starts.
-    let host_base = HostSetup {
-        me: Arc::clone(me),
-        allow: ids.clone(),
-        tokens: tokens.clone(),
-        relay: rooms.clone(),
-    };
     let res = wait_screen(
         term,
         "ATTUNED",
@@ -1079,6 +1072,8 @@ pub fn attune(
             .filter(|t| home.join_tokens().unwrap_or_default().contains(t))
             .copied()
             .collect();
+        let allow_now = back.allowed();
+        let rooms_now = back.rooms(&tokens_now);
         res = wait_screen(
             term,
             "RECONNECTING",
@@ -1093,9 +1088,9 @@ pub fn attune(
                 Connection::accept_multi(
                     sock,
                     &me2,
-                    &back.allow,
+                    &allow_now,
                     &tokens_now,
-                    back.relay,
+                    rooms_now,
                     &[],
                     None,
                     &cancel2,
@@ -1156,15 +1151,49 @@ impl Missive {
     }
 }
 
-/// What a host needs to keep letting people into an ongoing call.
+/// What a host needs to keep letting people into an ongoing call, and back
+/// in after a drop.
 #[derive(Clone)]
 pub struct HostSetup {
     pub me: Arc<Identity>,
-    /// Party members who may join.
-    pub allow: Vec<PublicId>,
+    /// Who may join: the party when attuning started, plus everyone let in
+    /// since (someone who joined with a join code has spent it, and must be
+    /// able to come back after a drop). Shared by every clone.
+    pub allow: Arc<std::sync::Mutex<Vec<PublicId>>>,
     /// Unused join codes (each works once).
     pub tokens: Vec<sending_proto::identity::JoinToken>,
-    pub relay: Option<RelayRooms>,
+    /// The relay to wait on, if any.
+    pub relay: Option<SocketAddr>,
+}
+
+impl HostSetup {
+    /// Let `who` back in later (they were just let in once).
+    pub fn remember(&self, who: PublicId) {
+        let mut a = self.allow.lock().unwrap();
+        if !a.contains(&who) {
+            a.push(who);
+        }
+    }
+
+    pub fn allowed(&self) -> Vec<PublicId> {
+        self.allow.lock().unwrap().clone()
+    }
+
+    /// Relay rooms to wait in: one per allowed person, one per join code.
+    pub fn rooms(&self, tokens: &[sending_proto::identity::JoinToken]) -> Option<RelayRooms> {
+        let relay = self.relay?;
+        let me = self.me.public;
+        Some(RelayRooms {
+            relay,
+            rooms: self
+                .allowed()
+                .iter()
+                .map(|id| room_id(&me, id))
+                .chain(tokens.iter().map(|t| join_room(&me, t)))
+                .take(sending_proto::relay::MAX_ROOMS_PER_ADDR)
+                .collect(),
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1244,20 +1273,23 @@ fn call_screen(
                 hero.name.clone(),
             )?;
             let door = call.door().expect("hosted");
+            // Whoever is on the line may come back if their connection drops.
+            h.remember(call.conn.remote);
             let (ctl, h, sock) = (controls.clone(), h.clone(), sock.clone());
             door_thread = Some(thread::Builder::new().name("door".into()).spawn(move || {
-                let mut tokens = h.tokens;
+                let mut tokens = h.tokens.clone();
                 while !ctl.stop.load(Ordering::Relaxed) {
                     // No timeout: restarting the listener would forget a
                     // handshake that is waiting for its confirming packet.
-                    // It returns when the call ends (`ctl.stop`).
+                    // It returns when the call ends (`ctl.stop`), or after
+                    // letting someone in (then the lists are refreshed).
                     match Connection::accept_queued(
                         sock.clone(),
                         &joins,
                         &h.me,
-                        &h.allow,
+                        &h.allowed(),
                         &tokens,
-                        h.relay.clone(),
+                        h.rooms(&tokens),
                         None,
                         &ctl.stop,
                     ) {
@@ -1266,7 +1298,10 @@ fn call_screen(
                             if let Some(t) = c.joined_with {
                                 tokens.retain(|k| *k != t);
                             }
-                            let _ = door.admit(c);
+                            let who = c.remote;
+                            if door.admit(c).is_ok() {
+                                h.remember(who);
+                            }
                         }
                         Err(_) => thread::sleep(Duration::from_millis(50)),
                     }
@@ -2243,5 +2278,52 @@ pub fn ensure_hero(term: &mut Term, home: &Home) -> Result<Option<Hero>> {
     match existing {
         Some(h) if h.is_complete() => Ok(Some(h)),
         draft => crate::creation::create(term, &home.sheet_path(), draft),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_lets_back_in_everyone_it_let_in() {
+        let me = Arc::new(Identity::generate());
+        let friend = Identity::generate().public;
+        let joiner = Identity::generate().public;
+        let code = [7u8; 16];
+        let relay: SocketAddr = "198.51.100.1:7601".parse().unwrap();
+        let h = HostSetup {
+            me: me.clone(),
+            allow: Arc::new(std::sync::Mutex::new(vec![friend])),
+            tokens: vec![code],
+            relay: Some(relay),
+        };
+        let rooms = h.rooms(&h.tokens).unwrap();
+        assert_eq!(rooms.relay, relay);
+        assert!(rooms.rooms.contains(&room_id(&me.public, &friend)));
+        assert!(rooms.rooms.contains(&join_room(&me.public, &code)));
+        // Someone who joined with the code (now spent) can come back: they're
+        // allowed, and the host waits in their pair room on the relay.
+        let later = h.clone();
+        h.remember(joiner);
+        h.remember(joiner);
+        assert_eq!(
+            later.allowed(),
+            vec![friend, joiner],
+            "shared, no duplicates"
+        );
+        let rooms = later.rooms(&[]).unwrap();
+        assert!(rooms.rooms.contains(&room_id(&me.public, &joiner)));
+        assert!(!rooms.rooms.contains(&join_room(&me.public, &code)));
+        // Never more rooms than the relay keeps per address.
+        for _ in 0..100 {
+            h.remember(Identity::generate().public);
+        }
+        assert_eq!(
+            h.rooms(&[code]).unwrap().rooms.len(),
+            sending_proto::relay::MAX_ROOMS_PER_ADDR
+        );
+        let no_relay = HostSetup { relay: None, ..h };
+        assert!(no_relay.rooms(&[]).is_none());
     }
 }
