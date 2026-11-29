@@ -114,6 +114,12 @@ impl JitterBuffer {
         self.streams.remove(&id);
     }
 
+    /// Keep only the speakers `keep` says yes to (a guest prunes people the
+    /// host no longer lists).
+    pub fn retain(&mut self, keep: impl Fn(u8) -> bool) {
+        self.streams.retain(|id, _| keep(*id));
+    }
+
     /// Current level per speaker (for "who's talking").
     pub fn levels(&self) -> Vec<(u8, f32)> {
         self.streams.iter().map(|(id, s)| (*id, s.level)).collect()
@@ -184,16 +190,23 @@ struct Arrivals {
     /// Recent (expected, arrival - expected) times in ms since the origin.
     transit: VecDeque<(f64, f64)>,
     last_seq: Option<u32>,
+    last_at: Option<Instant>,
     since_estimate: u32,
 }
 
 impl Arrivals {
     fn add(&mut self, seq: u32, at: Instant) {
-        // A jump this big is a new stream (or a reset), not network delay.
-        if self.last_seq.is_some_and(|l| l.abs_diff(seq) > 1000) {
+        // A jump this big is a new stream (or a reset), not network delay;
+        // after a long silence the old timings say nothing about now.
+        if self.last_seq.is_some_and(|l| l.abs_diff(seq) > 1000)
+            || self
+                .last_at
+                .is_some_and(|t| at.saturating_duration_since(t).as_secs() >= 5)
+        {
             *self = Arrivals::default();
         }
         self.last_seq = Some(seq);
+        self.last_at = Some(at);
         let (s0, t0) = *self.origin.get_or_insert((seq, at));
         let expected = seq.wrapping_sub(s0) as i32 as f64 * 20.0;
         let actual = at.saturating_duration_since(t0).as_secs_f64() * 1000.0;

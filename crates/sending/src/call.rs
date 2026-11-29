@@ -752,6 +752,12 @@ fn leg_rx(shared: Arc<Shared>, leg: Arc<Leg>, inbound: Option<Receiver<Event>>) 
                 shared.emit(CallEvent::GroupText { from, text });
             }
             Some(Event::Roster(r)) if !host => {
+                // Voices of people who left: drop their buffers and decoders.
+                shared
+                    .jitter
+                    .lock()
+                    .unwrap()
+                    .retain(|id| id == 0 || r.iter().any(|(i, _)| *i == id));
                 *shared.roster.lock().unwrap() = r;
             }
             Some(Event::Card(c)) => {
