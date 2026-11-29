@@ -121,3 +121,54 @@ emulated old relay). **Randy: update the relay on the Pi** to get authenticated 
 
 Considered and deliberately not changed (see open questions): relay JOIN source validation
 (cookie), WireGuard-style MAC1 for HS1, hashing stored join codes.
+
+### 00:10 — Pass 1 finished (75e167b, 58afb1e)
+
+- **Safety-number guidance was too weak.** The number depends only on the two static keys,
+  so whoever swaps sigils can grind keys offline to match a prefix: 1–2 groups (~33 bits)
+  fall to a birthday search in seconds, the 12 runes (~55 bits) in minutes on a GPU, six
+  groups (~100 bits) are out of reach. The call screen said "Read the first digits aloud";
+  now call screen, CLI, README and manual say *at least the first six groups*, and
+  `sending party` shows six groups.
+- Group roster: a guest's character card can no longer rename a guest the host named from
+  its own party, and duplicate names get the speaker number ("Alice (3)").
+- Received files: hard-linked into place (never replace a file that appeared meanwhile;
+  dangling symlinks count as taken), and quarantined on macOS (`com.apple.quarantine`), so
+  Gatekeeper checks a received app or script before it runs.
+- `--home` only chmods a folder Sending created (`--home ~` used to chmod your home to 700).
+- UPnP follows a description URL only on the device that answered, at a private address.
+- `identity.key` with loose permissions is made 600 on load; `sending passphrase` notes that
+  older backups still hold the unsealed key.
+
+### 00:15 — Pass 2 (robustness), pass 3 (call quality), pass 4 (UX)
+
+Pass 2:
+- **Dropped hosted calls often couldn't reconnect**: `attune` re-bound port 7600 right away
+  while the hub and door threads still held the socket → "Address already in use". The hub
+  now joins its thread on stop and the app joins the door thread (test
+  `hosting_frees_the_port_as_soon_as_the_call_ends` reproduced the bug).
+- After a hosted call drops, the reconnect wait admits the whole party (not just whoever
+  called first), so everyone in a group call can come back.
+- Relay rooms re-joined every 1 s for 5 s, then every 5 s (was 500 ms per room).
+- Idle calls no longer wake the file thread 500×/s.
+
+Pass 3:
+- Echo: the brief says "no AEC today", but WebRTC AEC3 (pure-Rust `aec3` crate) is already in
+  and on by default (`e` toggles); its tests show >15 dB echo reduction. No change needed.
+- **Jitter buffer latency**: every network stall and any fast sender clock added delay that
+  stayed until 8 extra frames piled up (one 150 ms stall left a 60 ms buffer at 180 ms for
+  the rest of the call). Now surplus held over a whole 2 s window is trimmed, in speech
+  pauses when possible, and the target adapts to measured jitter (95th percentile of
+  lateness over 5 s, drift fitted out), between `--jitter` and 12 frames. Simulation tests
+  for drift, stalls, bursts and non-stop talking (drift/stall tests fail without trimming).
+- **Push-to-talk tail**: 120 ms after letting go (the last syllable was still in the
+  pipeline and got zeroed). Mute still cuts at once.
+- **Push-to-talk focus loss**: switching windows while holding the key left the mic live
+  (the release went to the other window). Focus reporting is now on; losing focus lets go.
+
+Pass 4:
+- Help text for all positional args; `--bitrate`/`--jitter` range-checked; clearer
+  `sending add` errors.
+- TUI walk-through in a detached tmux session (scratch `--home`, no calls, no invite screen
+  since it talks to the router): fixed backdrop stars showing inside the tavern boxes and
+  between buttons, and text running over the dice panel's border.
