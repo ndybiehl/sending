@@ -257,7 +257,7 @@ Keys:
 
 | Key | Action |
 | --- | --- |
-| `m` | Silence (mute) or unmute |
+| `m` | Silence (mute) or unmute. Every call starts silenced; press `m` when you're ready to speak |
 | `v` | Switch between open voice (voice activation) and concentration (push-to-talk) |
 | `space` | Speak. Held while space is down if your terminal reports key releases; otherwise tap to toggle |
 | `n` | Raise or lower the noise ward (noise suppression) |
@@ -309,6 +309,7 @@ These work on both `cast` and `attune` from the command line:
 | `--jitter <n>` | Jitter buffer in 20 ms frames (default 3). Higher is smoother on a bad network, with more delay |
 | `--relay host:port` | Use a courier (blind relay) when a direct connection is impossible. It sees ciphertext only |
 | `--no-card` | Don't show your character card to the other person |
+| `--unmuted` | Start the call with your microphone live instead of silenced |
 | `--save-dir <dir>` | Folder for files you accept (default: your Downloads folder) |
 
 ## Experience and levels

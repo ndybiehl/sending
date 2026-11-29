@@ -42,6 +42,8 @@ pub struct CallSettings {
     pub share_card: bool,
     /// Where accepted files are saved (default: your Downloads folder).
     pub save_dir: Option<std::path::PathBuf>,
+    /// Start the call silenced (muted); press `m` to speak.
+    pub start_muted: bool,
 }
 
 impl Default for CallSettings {
@@ -56,6 +58,7 @@ impl Default for CallSettings {
             relay: None,
             share_card: true,
             save_dir: None,
+            start_muted: true,
         }
     }
 }
@@ -674,6 +677,11 @@ fn call_screen(
     let conn = Arc::new(conn);
     let my_roll = OsDice.roll(20);
     let controls = Controls::new(settings.ptt, settings.denoise);
+    // Calls open silenced so nothing goes out before you choose to speak.
+    // Silent frames still flow, so the traffic looks the same either way.
+    controls
+        .muted
+        .store(settings.start_muted, Ordering::Relaxed);
     // Always send a card packet (empty when sharing is off), so the traffic
     // looks the same whether or not you share your character.
     *controls.card.lock().unwrap() = Some(if settings.share_card {

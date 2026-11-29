@@ -111,6 +111,9 @@ struct CallOpts {
     /// Folder for files you accept during a call (default: your Downloads folder).
     #[arg(long, value_name = "DIR")]
     save_dir: Option<std::path::PathBuf>,
+    /// Start with your microphone live instead of silenced.
+    #[arg(long)]
+    unmuted: bool,
 }
 
 impl CallOpts {
@@ -125,6 +128,7 @@ impl CallOpts {
             relay: self.relay.clone(),
             share_card: !self.no_card,
             save_dir: self.save_dir.clone(),
+            start_muted: !self.unmuted,
         }
     }
 }

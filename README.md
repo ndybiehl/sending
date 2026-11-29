@@ -78,14 +78,14 @@ On the call, compare the **safety number** out loud (both sides see the same
 60 digits; the runic seal is drawn from them). If it matches, you are talking
 to the key you saved, and nobody is in the middle.
 
-Keys during a call: `m` silence (mute) · `v` voice activation / push-to-talk ·
+Calls start silenced. Keys during a call: `m` silence (mute) / unmute · `v` voice activation / push-to-talk ·
 `space` speak (held where the terminal reports key releases, otherwise tap on/off)
 · `n` noise ward · `t` write a missive · `f` send a file or photo (or drag one
 onto the window) · `y`/`x` accept/decline a file · `q` end the spell.
 
 Options: `--ptt`, `--input <device>`, `--output <device>` (see `sending devices`),
 `--no-denoise`, `--bitrate`, `--jitter`, `--relay host:port`, `--no-card`,
-`--save-dir <dir>`, `--home <dir>`.
+`--save-dir <dir>`, `--unmuted`, `--home <dir>`.
 
 macOS will ask once for microphone access for your terminal app.
 
