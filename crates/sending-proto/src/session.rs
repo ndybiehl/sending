@@ -1045,9 +1045,16 @@ impl Connection {
         if pt.first() == Some(&inner::ADDR) {
             let addrs = parse_addr_list(&pt);
             if !addrs.is_empty() {
-                let mut c = self.candidates.lock().unwrap();
-                if *c != addrs {
+                // One lock at a time: `tick` takes `punch` and then
+                // `candidates`, so holding `candidates` while taking `punch`
+                // here could deadlock the send and receive threads.
+                let changed = {
+                    let mut c = self.candidates.lock().unwrap();
+                    let changed = *c != addrs;
                     *c = addrs;
+                    changed
+                };
+                if changed {
                     self.punch.lock().unwrap().fast_until =
                         Instant::now() + Duration::from_secs(20);
                 }
