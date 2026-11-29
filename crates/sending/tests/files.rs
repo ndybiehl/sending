@@ -163,6 +163,7 @@ fn transfer(loss_pct: u64, size: usize, name: &str) {
         id,
         name: got,
         size: sz,
+        ..
     } = wait_for(&p.b, 10, |e| matches!(e, CallEvent::FileOffered { .. }))
     else {
         unreachable!()

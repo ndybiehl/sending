@@ -355,6 +355,33 @@ Keys:
 Missives are only for the current call. Sending does not store chat
 history.
 
+### Group calls
+
+More than two people can be on one call. Whoever is **attuned** (waiting,
+`a` in the tavern) is the **host**. Once their call starts, anyone else in
+their party (or anyone holding one of their unused join codes) can cast
+Sending to them and join the same call, up to 13 people in all. There's
+nothing extra to set up: everyone just calls the host.
+
+- The right-hand card turns into **ON THE LINE**, a list of everyone on the
+  call with a live meter and a ● next to whoever is talking.
+- Messages (`t`) go to everyone, with the writer's name on them.
+- Files (`f`) go to everyone you're connected to: a host's file goes to all
+  guests, a guest's file goes to the host.
+- When a guest leaves, the call goes on for everyone else. When the host
+  leaves, the call ends (guests reconnect if the host's connection only
+  dropped).
+
+**How it works, and what it means for privacy.** Each guest has its own
+end-to-end encrypted link to the host, exactly like a two-person call. The
+host passes each person's voice on to the others, re-encrypted for each
+link (the voice itself isn't decoded or re-encoded), and every computer
+mixes the voices it receives. Guests only need to reach the host, not each
+other, so a group call works anywhere a two-person call to the host does.
+The trade-off: the host hears everyone, as anyone on the call does, and in
+principle a modified host could relabel who said what. Host group calls
+with people you trust.
+
 ### Sending files and photos
 
 During a call, press `f` and type the path of a file, or drag the file from
@@ -827,6 +854,8 @@ into UDP packets.
 - That a call happened, between which IP addresses, and for how long.
 - Your IP address in a direct call (your friend sees it). A relay sees both
   IPs and can tell when the same pair talks again.
+- In a group call, everything said, to the host (who relays the voices),
+  and the host could in principle change who appears to have said what.
 - That you sent a file, and roughly how large it was (to the nearest
   kilobyte), because a transfer adds packets to the call. The name and
   contents stay encrypted.

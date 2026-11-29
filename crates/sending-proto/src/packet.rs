@@ -48,6 +48,12 @@ pub mod inner {
     /// `[ADDR][count][addr...]` zero-padded to 64 bytes: "you can also reach
     /// me directly here" (sent over a relayed call, to try hole punching).
     pub const ADDR: u8 = 12;
+    /// Group call, host to guest: `[13][speaker][seq: u32][opus frame]`.
+    pub const GROUP_AUDIO: u8 = 13;
+    /// Group call, host to guest: `[14][count]{[id][len][name]}`, padded to 512.
+    pub const ROSTER: u8 = 14;
+    /// Group call, host to guest: `[15][speaker][len: u16][utf8]`, padded to 128s.
+    pub const GROUP_TEXT: u8 = 15;
 }
 
 /// Max text message length in bytes (keeps one message in one datagram).

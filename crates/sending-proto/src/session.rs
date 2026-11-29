@@ -17,6 +17,7 @@ use crate::replay::ReplayWindow;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -102,6 +103,19 @@ pub enum Event {
     Keepalive,
     Bye,
     File(FileMsg),
+    /// Group call: the host forwarding someone else's voice.
+    GroupAudio {
+        speaker: u8,
+        seq: u32,
+        data: Vec<u8>,
+    },
+    /// Group call: who is on the line (host's numbering, host is 0).
+    Roster(Vec<(u8, String)>),
+    /// Group call: a message someone else wrote, forwarded by the host.
+    GroupText {
+        speaker: u8,
+        text: String,
+    },
 }
 
 fn now_secs() -> u64 {
@@ -380,6 +394,50 @@ impl Connection {
         timeout: Option<Duration>,
         cancel: &AtomicBool,
     ) -> Result<Connection, SessionError> {
+        Self::accept_core(
+            socket, None, me, allow, tokens, relay, punch, timeout, cancel,
+        )
+    }
+
+    /// Like [`Connection::accept_multi`], but reads datagrams from a [`Hub`]'s
+    /// handshake queue instead of the socket, so new people can join while
+    /// the socket is already carrying a call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_queued(
+        socket: Arc<UdpSocket>,
+        inbox: &Handshakes,
+        me: &Identity,
+        allow: &[PublicId],
+        tokens: &[JoinToken],
+        relay: Option<RelayRooms>,
+        timeout: Option<Duration>,
+        cancel: &AtomicBool,
+    ) -> Result<Connection, SessionError> {
+        Self::accept_core(
+            socket,
+            Some(inbox),
+            me,
+            allow,
+            tokens,
+            relay,
+            &[],
+            timeout,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accept_core(
+        socket: Arc<UdpSocket>,
+        inbox: Option<&Handshakes>,
+        me: &Identity,
+        allow: &[PublicId],
+        tokens: &[JoinToken],
+        relay: Option<RelayRooms>,
+        punch: &[SocketAddr],
+        timeout: Option<Duration>,
+        cancel: &AtomicBool,
+    ) -> Result<Connection, SessionError> {
         let params: snow::params::NoiseParams = crate::NOISE_PARAMS.parse().expect("params");
         let prologue = crate::prologue();
         socket.set_read_timeout(Some(POLL))?;
@@ -414,18 +472,29 @@ impl Connection {
             {
                 pending = None; // never confirmed (e.g. a replayed HS1)
             }
-            let (len, from) = match socket.recv_from(&mut buf) {
-                Ok(v) => v,
-                Err(e) if is_timeout(&e) => continue,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    continue
-                }
-                Err(e) => return Err(e.into()),
+            let (len, from) = match inbox {
+                Some(q) => match q.recv_timeout(POLL) {
+                    Ok((d, f)) => {
+                        let n = d.len().min(buf.len());
+                        buf[..n].copy_from_slice(&d[..n]);
+                        (n, f)
+                    }
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return Err(SessionError::Timeout),
+                },
+                None => match socket.recv_from(&mut buf) {
+                    Ok(v) => v,
+                    Err(e) if is_timeout(&e) => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        continue
+                    }
+                    Err(e) => return Err(e.into()),
+                },
             };
             // Relayed packets arrive tagged with their room; unwrap them.
             let mut via: Option<[u8; 32]> = None;
@@ -673,6 +742,54 @@ impl Connection {
         self.send_inner(&msg.encode())
     }
 
+    /// Group host: forward participant `speaker`'s Opus frame as-is.
+    pub fn send_group_audio(
+        &self,
+        speaker: u8,
+        seq: u32,
+        frame: &[u8],
+    ) -> Result<(), SessionError> {
+        let mut p = Vec::with_capacity(6 + frame.len());
+        p.push(inner::GROUP_AUDIO);
+        p.push(speaker);
+        p.extend_from_slice(&seq.to_be_bytes());
+        p.extend_from_slice(frame);
+        self.send_inner(&p)
+    }
+
+    /// Group host: the list of people on the line, padded to 512 bytes.
+    pub fn send_roster(&self, roster: &[(u8, String)]) -> Result<(), SessionError> {
+        let mut p = vec![inner::ROSTER, 0];
+        for (id, name) in roster.iter().take(16) {
+            let n: String = name.chars().take(24).collect();
+            let b = n.as_bytes();
+            if p.len() + 2 + b.len() > 512 {
+                break;
+            }
+            p.push(*id);
+            p.push(b.len() as u8);
+            p.extend_from_slice(b);
+            p[1] += 1;
+        }
+        p.resize(512, 0);
+        self.send_inner(&p)
+    }
+
+    /// Group host: forward a message `speaker` wrote, padded like TEXT.
+    pub fn send_group_text(&self, speaker: u8, text: &str) -> Result<(), SessionError> {
+        let b = text.as_bytes();
+        if b.len() > packet::MAX_TEXT {
+            return Err(SessionError::TooLarge);
+        }
+        let body = 4 + b.len();
+        let mut p = vec![0u8; body.div_ceil(128) * 128];
+        p[0] = inner::GROUP_TEXT;
+        p[1] = speaker;
+        p[2..4].copy_from_slice(&(b.len() as u16).to_be_bytes());
+        p[4..4 + b.len()].copy_from_slice(b);
+        self.send_inner(&p)
+    }
+
     pub fn send_keepalive(&self) -> Result<(), SessionError> {
         self.send_inner(&[inner::KEEPALIVE])
     }
@@ -702,34 +819,56 @@ impl Connection {
             }
             Err(e) => return Err(e.into()),
         };
-        let mut pkt: &[u8] = &buf[..len];
+        Ok(self.process(&buf[..len], from))
+    }
+
+    /// Does this datagram belong to this connection by its path (peer
+    /// address, relay room, or punched address)? Used by [`Hub`] to route
+    /// datagrams when several calls share one socket.
+    pub fn owns(&self, datagram: &[u8], from: SocketAddr) -> bool {
+        if *self.direct.lock().unwrap() == Some(from) {
+            return true;
+        }
+        match &self.route {
+            Route::Direct(_) => from == *self.peer_addr.lock().unwrap(),
+            Route::Relay { relay, room } => {
+                from == *relay
+                    && (crate::relay::parse_seen(datagram).is_some()
+                        || crate::relay::unwrap(datagram).is_some_and(|(r, _)| r == *room))
+            }
+        }
+    }
+
+    /// Handle one datagram that arrived on the socket (decrypt, replay-check,
+    /// follow roaming / punched paths). `None` for anything that isn't a
+    /// valid packet of this connection.
+    pub fn process(&self, datagram: &[u8], from: SocketAddr) -> Option<Event> {
+        let mut pkt: &[u8] = datagram;
         let mut via_relay = false;
         if let Route::Relay { relay, room } = &self.route {
             if from == *relay {
                 if let Some(me) = crate::relay::parse_seen(pkt) {
                     *self.seen_self.lock().unwrap() = Some(me);
-                    return Ok(None);
+                    return None;
                 }
                 match crate::relay::unwrap(pkt) {
                     Some((r, inner)) if r == *room => {
                         pkt = inner;
                         via_relay = true;
                     }
-                    _ => return Ok(None),
+                    _ => return None,
                 }
             }
         }
         match pkt.first() {
             Some(&packet::HS1) => {
                 self.handle_duplicate_hs1(pkt, from, &self.route);
-                return Ok(None);
+                return None;
             }
             Some(&packet::DATA) => {}
-            _ => return Ok(None),
+            _ => return None,
         }
-        let Some(pt) = self.open(pkt) else {
-            return Ok(None);
-        };
+        let pt = self.open(pkt)?;
         match &self.route {
             // Authenticated: follow the peer if its address changed (NAT
             // rebinding, Wi-Fi -> Ethernet).
@@ -752,9 +891,9 @@ impl Connection {
                         Instant::now() + Duration::from_secs(20);
                 }
             }
-            return Ok(Some(Event::Keepalive));
+            return Some(Event::Keepalive);
         }
-        Ok(parse_inner(&pt))
+        parse_inner(&pt)
     }
 
     /// Housekeeping for relayed calls; call every few tens of milliseconds.
@@ -827,6 +966,11 @@ impl Connection {
         self.direct.lock().unwrap().is_some()
     }
 
+    /// The socket this connection sends on.
+    pub fn socket(&self) -> Arc<UdpSocket> {
+        self.socket.clone()
+    }
+
     pub fn peer_addr(&self) -> SocketAddr {
         *self.peer_addr.lock().unwrap()
     }
@@ -892,6 +1036,126 @@ fn parse_inner(pt: &[u8]) -> Option<Event> {
         }
         inner::BYE => Some(Event::Bye),
         inner::FILE_OFFER..=inner::FILE_DONE => FileMsg::parse(pt).map(Event::File),
+        inner::GROUP_AUDIO if pt.len() >= 6 => Some(Event::GroupAudio {
+            speaker: pt[1],
+            seq: u32::from_be_bytes(pt[2..6].try_into().ok()?),
+            data: pt[6..].to_vec(),
+        }),
+        inner::ROSTER if pt.len() >= 2 => {
+            let mut out = Vec::new();
+            let mut at = 2;
+            for _ in 0..pt[1] {
+                let id = *pt.get(at)?;
+                let n = *pt.get(at + 1)? as usize;
+                let name = String::from_utf8_lossy(pt.get(at + 2..at + 2 + n)?).into_owned();
+                out.push((id, name));
+                at += 2 + n;
+            }
+            Some(Event::Roster(out))
+        }
+        inner::GROUP_TEXT if pt.len() >= 4 => {
+            let n = u16::from_be_bytes([pt[2], pt[3]]) as usize;
+            let s = pt.get(4..4 + n)?;
+            Some(Event::GroupText {
+                speaker: pt[1],
+                text: String::from_utf8_lossy(s).into_owned(),
+            })
+        }
         _ => None,
+    }
+}
+
+/// Datagrams nobody claimed yet (new people's handshakes), with their source.
+pub type Handshakes = Receiver<(Vec<u8>, SocketAddr)>;
+
+/// Shares one UDP socket among several calls (a group call's host has one
+/// connection per guest, all on its listening port). A background thread
+/// reads the socket and hands each datagram to the connection whose path it
+/// came on; anything unclaimed (a new person's handshake) goes to the queue
+/// returned by [`Hub::start`], for [`Connection::accept_queued`].
+pub struct Hub {
+    socket: Arc<UdpSocket>,
+    legs: Mutex<Vec<(Arc<Connection>, Sender<Event>)>>,
+    stop: AtomicBool,
+}
+
+impl Hub {
+    pub fn start(socket: Arc<UdpSocket>) -> io::Result<(Arc<Hub>, Handshakes)> {
+        socket.set_read_timeout(Some(POLL))?;
+        let hub = Arc::new(Hub {
+            socket,
+            legs: Mutex::new(Vec::new()),
+            stop: AtomicBool::new(false),
+        });
+        let (hs_tx, hs_rx) = mpsc::channel();
+        let h = hub.clone();
+        std::thread::Builder::new()
+            .name("hub".into())
+            .spawn(move || h.run(hs_tx))?;
+        Ok((hub, hs_rx))
+    }
+
+    pub fn socket(&self) -> Arc<UdpSocket> {
+        self.socket.clone()
+    }
+
+    /// Route this connection's datagrams to the returned receiver.
+    pub fn add(&self, conn: Arc<Connection>) -> Receiver<Event> {
+        let (tx, rx) = mpsc::channel();
+        self.legs.lock().unwrap().push((conn, tx));
+        rx
+    }
+
+    pub fn remove(&self, conn: &Arc<Connection>) {
+        self.legs
+            .lock()
+            .unwrap()
+            .retain(|(c, _)| !Arc::ptr_eq(c, conn));
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    fn run(&self, handshakes: Sender<(Vec<u8>, SocketAddr)>) {
+        let mut buf = vec![0u8; MAX_PACKET + 64];
+        while !self.stop.load(Ordering::Relaxed) {
+            let (len, from) = match self.socket.recv_from(&mut buf) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let pkt = &buf[..len];
+            let legs = self.legs.lock().unwrap();
+            // SEEN from a relay concerns every connection using it.
+            if crate::relay::parse_seen(pkt).is_some() {
+                for (c, _) in legs.iter().filter(|(c, _)| c.owns(pkt, from)) {
+                    c.process(pkt, from);
+                }
+                continue;
+            }
+            if let Some((c, tx)) = legs.iter().find(|(c, _)| c.owns(pkt, from)) {
+                if let Some(ev) = c.process(pkt, from) {
+                    let _ = tx.send(ev);
+                }
+                continue;
+            }
+            // A known peer on a new path (NAT rebinding, punched hole): only
+            // its keys can authenticate the packet.
+            if pkt.first() == Some(&packet::DATA) {
+                let mut claimed = false;
+                for (c, tx) in legs.iter() {
+                    if let Some(ev) = c.process(pkt, from) {
+                        let _ = tx.send(ev);
+                        claimed = true;
+                        break;
+                    }
+                }
+                if claimed {
+                    continue;
+                }
+            }
+            drop(legs);
+            let _ = handshakes.send((pkt.to_vec(), from));
+        }
     }
 }

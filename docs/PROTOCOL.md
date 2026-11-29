@@ -60,6 +60,9 @@ authenticates. The receiver keeps a 1024-packet sliding replay window.
 | `8` FILE_CANCEL | `id: u32`, `reason: u8` (0 declined, 1 cancelled, 2 failed); sent 3× |
 | `9` FILE_CHUNK | `id: u32`, `index: u32`, exactly 1024 bytes (last chunk zero-padded) |
 | `10` FILE_ACK | `id: u32`, `base: u32`, `bitmap: [u8; 32]` |
+| `13` GROUP_AUDIO | host → guest: `speaker: u8`, `seq: u32 BE`, one Opus frame (another participant's, forwarded unchanged) |
+| `14` ROSTER | host → guest: `count: u8`, then `[id: u8][len: u8][name]` per participant (host is id 0), zero-padded to 512 bytes |
+| `15` GROUP_TEXT | host → guest: `speaker: u8`, `len: u16 BE`, UTF-8, zero-padded to a multiple of 128 bytes |
 | `11` FILE_DONE | `id: u32`, `ok: u8` (1 if the whole-file hash matched) |
 
 All integers are big-endian.
@@ -117,6 +120,24 @@ and class must be known keys, numbers must be in range (level 1-20, scores
 1-30, hp ≤ 999, d20 1-20), and the name is reduced to letters, digits, space
 and `' - .`. Anything else is ignored. The card is cosmetic and never affects
 the call.
+
+## Group calls
+
+A group call is a star of ordinary two-party sessions. The host keeps its
+listening socket open for more callers; a dispatcher hands each datagram to the
+session whose path it came on (peer address, relay room, or punched address),
+tries authenticating unclaimed DATA against each session (a peer that roamed),
+and passes anything left (new handshakes) to the acceptor, which applies the
+usual allow-list and join-code rules. Each guest is numbered 1, 2, ...
+
+The host sends its own voice as AUDIO on every session and, for every AUDIO it
+receives from guest *n*, sends GROUP_AUDIO with `speaker = n` to every other
+guest (same Opus bytes, re-encrypted per session). Guests keep one jitter
+buffer and decoder per speaker (the host's own voice is speaker 0) and mix them.
+The host sends ROSTER on every change and every 5 s, and turns each guest's TEXT
+into GROUP_TEXT for the others. Each guest sends its CARD to the host as in a
+1:1 call; the host uses the name in the roster. Guests cannot authenticate
+which participant produced a forwarded frame; they trust the host for that.
 
 ## Roaming
 

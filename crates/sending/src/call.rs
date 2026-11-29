@@ -1,21 +1,32 @@
-//! Call engine: microphone frames in -> denoise/VAD -> Opus -> encrypted
-//! UDP, and encrypted UDP -> jitter buffer -> speaker. No audio devices here,
-//! so it is fully testable.
+//! Call engine: microphone frames in -> echo cancel / denoise / VAD -> Opus
+//! -> encrypted UDP, and encrypted UDP -> per-speaker jitter buffers ->
+//! mixed -> speaker. No audio devices here, so it is fully testable.
+//!
+//! A call has one or more *legs* (encrypted connections). In a 1:1 call, or
+//! for a guest in a group call, there is one leg: to the other person, or to
+//! the host. The host of a group call has one leg per guest; it sends its own
+//! voice to every leg and forwards each guest's voice (the Opus frames as
+//! they are, re-encrypted for each leg) to all the others, along with the
+//! list of who is on the line. Every leg is end-to-end encrypted between its
+//! two ends; the host, being in the call, hears everyone.
 
 use crate::codec::{Encoder, FRAME};
 use crate::dsp::{rms, Denoiser, VoiceGate};
 use crate::jitter::JitterBuffer;
-use crate::transfer::{Direction, Transfers};
-use sending_proto::session::{Connection, Event};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use crate::transfer::{Direction, Progress, TransferError, Transfers};
+use sending_proto::identity::{JoinToken, PublicId};
+use sending_proto::session::{Connection, Event, Hub, SessionError};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// If nothing authenticated arrives for this long, the call is over.
+/// If nothing authenticated arrives for this long, a leg is gone.
 pub const DEAD_AFTER: Duration = Duration::from_secs(15);
+/// Most guests one host takes.
+pub const MAX_GUESTS: usize = 12;
 
 /// Live call controls, shared with the UI.
 pub struct Controls {
@@ -34,13 +45,13 @@ pub struct Controls {
     pub transmitting: AtomicBool,
     /// Status out: mic peak level (f32 bits).
     pub mic_level: AtomicU32,
-    /// Your character card, sent a few times at the start of the call (set it
-    /// before `Call::start`). `None` shares nothing.
+    /// Your character card, sent a few times at the start of each leg (set
+    /// it before `Call::start`). `None` shares nothing.
     pub card: Mutex<Option<String>>,
 }
 
-/// Mic frames (20 ms each) at which the card is (re)sent: 0 s, 0.5 s, 2 s, 5 s.
-/// Repeats only because UDP is lossy; the receiver keeps the first good one.
+/// Mic frames (20 ms each) at which the card is (re)sent on a new leg:
+/// 0 s, 0.5 s, 2 s, 5 s. Repeats only because UDP is lossy.
 const CARD_FRAMES: [u64; 4] = [0, 25, 100, 250];
 
 impl Controls {
@@ -68,14 +79,33 @@ impl Controls {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallEvent {
+    /// A message from the other person (1:1) or the host.
     Text(String),
-    /// The peer's character card (raw; parse with `hero::PeerCard`).
+    /// A message from someone else in a group call.
+    GroupText {
+        from: String,
+        text: String,
+    },
+    /// The first leg's character card (raw; parse with `hero::PeerCard`).
     Card(String),
+    /// Host: someone joined the call. `code` is the join code they used, if
+    /// they aren't in your party yet.
+    Joined {
+        id: u8,
+        remote: PublicId,
+        code: Option<JoinToken>,
+    },
+    /// Host: someone left (or their connection died).
+    Left {
+        name: String,
+        reason: String,
+    },
     PeerHungUp,
     TimedOut,
     Error(String),
-    /// The peer wants to send a file; accept or decline it via `Call::files`.
+    /// Someone wants to send a file; accept or decline it via the `Call`.
     FileOffered {
+        leg: u8,
         id: u32,
         name: String,
         size: u64,
@@ -94,19 +124,104 @@ pub enum CallEvent {
     },
 }
 
+/// One encrypted connection in the call.
+pub struct Leg {
+    /// Speaker number: 1, 2, ... for a host's guests; 0 for a 1:1 peer or a
+    /// guest's link to the host.
+    pub id: u8,
+    pub conn: Arc<Connection>,
+    pub files: Arc<Transfers>,
+    pub name: Mutex<String>,
+    frames: AtomicU64,
+    gone: AtomicBool,
+}
+
+struct Shared {
+    controls: Arc<Controls>,
+    jitter: Arc<Mutex<JitterBuffer>>,
+    legs: Mutex<Vec<Arc<Leg>>>,
+    ev_tx: Mutex<Sender<CallEvent>>,
+    hub: Option<Arc<Hub>>,
+    my_name: Mutex<String>,
+    /// Guest: who the host says is on the line.
+    roster: Mutex<Vec<(u8, String)>>,
+    roster_dirty: AtomicBool,
+    next_id: AtomicU8,
+    save_dir: PathBuf,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Shared {
+    fn host(&self) -> bool {
+        self.hub.is_some()
+    }
+    fn emit(&self, e: CallEvent) {
+        let _ = self.ev_tx.lock().unwrap().send(e);
+    }
+    fn legs(&self) -> Vec<Arc<Leg>> {
+        self.legs.lock().unwrap().clone()
+    }
+    /// Host: everyone on the line, host first.
+    fn host_roster(&self) -> Vec<(u8, String)> {
+        let mut r = vec![(0, self.my_name.lock().unwrap().clone())];
+        for l in self.legs() {
+            r.push((l.id, l.name.lock().unwrap().clone()));
+        }
+        r
+    }
+    fn name_of(&self, speaker: u8) -> String {
+        self.roster
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| *id == speaker)
+            .map(|(_, n)| n.clone())
+            .unwrap_or_else(|| format!("guest {speaker}"))
+    }
+}
+
+/// Add a leg and start its receive thread.
+fn add_leg(
+    shared: &Arc<Shared>,
+    conn: Arc<Connection>,
+    inbound: Option<Receiver<Event>>,
+) -> anyhow::Result<Arc<Leg>> {
+    let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+    let ev_tx = shared.ev_tx.lock().unwrap().clone();
+    let leg = Arc::new(Leg {
+        id,
+        conn: conn.clone(),
+        files: Transfers::for_leg(id, conn, shared.save_dir.clone(), ev_tx),
+        name: Mutex::new(format!("guest {id}")),
+        frames: AtomicU64::new(0),
+        gone: AtomicBool::new(false),
+    });
+    shared.legs.lock().unwrap().push(leg.clone());
+    shared.roster_dirty.store(true, Ordering::Relaxed);
+    let (s, l) = (shared.clone(), leg.clone());
+    let h = thread::Builder::new()
+        .name(format!("rx{id}"))
+        .spawn(move || leg_rx(s, l, inbound))?;
+    shared.threads.lock().unwrap().push(h);
+    Ok(leg)
+}
+
 pub struct Call {
+    /// The first leg's connection (the only one in a 1:1 call).
     pub conn: Arc<Connection>,
     pub controls: Arc<Controls>,
     pub jitter: Arc<Mutex<JitterBuffer>>,
+    /// The first leg's file transfers (the only ones in a 1:1 call).
     pub files: Arc<Transfers>,
     pub events: Receiver<CallEvent>,
-    threads: Vec<JoinHandle<()>>,
+    shared: Arc<Shared>,
 }
 
 impl Call {
-    /// Start transmitting `capture` frames (48 kHz mono, FRAME samples each) and
-    /// receiving into `jitter`. Pull audio for the speaker from `jitter`.
-    /// Files the peer sends (once accepted) are saved into `save_dir`.
+    /// Start a 1:1 call (or a guest's link to a group host) on `conn`, which
+    /// reads its own socket. Transmits `capture` frames (48 kHz mono, FRAME
+    /// samples each); pull speaker audio from `jitter`. Files the peer sends
+    /// (once accepted) are saved into `save_dir`.
     pub fn start(
         conn: Arc<Connection>,
         capture: Receiver<Vec<f32>>,
@@ -115,163 +230,465 @@ impl Call {
         jitter_frames: usize,
         save_dir: PathBuf,
     ) -> anyhow::Result<Call> {
+        Self::start_inner(
+            conn,
+            None,
+            capture,
+            controls,
+            bitrate,
+            jitter_frames,
+            save_dir,
+            String::new(),
+        )
+    }
+
+    /// Start as the host of a (possibly group) call. `conn` is the first
+    /// guest; datagrams come through `hub`, which shares the socket so more
+    /// guests can join with [`Call::add_guest`]. `my_name` is shown to guests
+    /// in the list of who is on the line.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_hosted(
+        hub: Arc<Hub>,
+        conn: Arc<Connection>,
+        capture: Receiver<Vec<f32>>,
+        controls: Arc<Controls>,
+        bitrate: i32,
+        jitter_frames: usize,
+        save_dir: PathBuf,
+        my_name: String,
+    ) -> anyhow::Result<Call> {
+        Self::start_inner(
+            conn,
+            Some(hub),
+            capture,
+            controls,
+            bitrate,
+            jitter_frames,
+            save_dir,
+            my_name,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        conn: Arc<Connection>,
+        hub: Option<Arc<Hub>>,
+        capture: Receiver<Vec<f32>>,
+        controls: Arc<Controls>,
+        bitrate: i32,
+        jitter_frames: usize,
+        save_dir: PathBuf,
+        my_name: String,
+    ) -> anyhow::Result<Call> {
         let jitter = Arc::new(Mutex::new(JitterBuffer::new(jitter_frames)));
         let (ev_tx, events) = mpsc::channel();
-        let files = Transfers::new(conn.clone(), save_dir, ev_tx.clone());
         // What the speaker plays, for the echo canceller on the send path.
         let (render_tx, render_rx) = mpsc::sync_channel::<Vec<f32>>(64);
         jitter.lock().unwrap().tap = Some(render_tx);
-        let mut threads = Vec::new();
+        let host = hub.is_some();
+        let shared = Arc::new(Shared {
+            controls: controls.clone(),
+            jitter: jitter.clone(),
+            legs: Mutex::new(Vec::new()),
+            ev_tx: Mutex::new(ev_tx),
+            hub: hub.clone(),
+            my_name: Mutex::new(my_name),
+            roster: Mutex::new(Vec::new()),
+            roster_dirty: AtomicBool::new(false),
+            next_id: AtomicU8::new(if host { 1 } else { 0 }),
+            save_dir,
+            threads: Mutex::new(Vec::new()),
+        });
+        let inbound = hub.as_ref().map(|h| h.add(conn.clone()));
+        let first = add_leg(&shared, conn.clone(), inbound)?;
 
         // --- file transfer timers (sending chunks, retransmits, acks) ---
         {
-            let files = files.clone();
-            let ctl = controls.clone();
-            threads.push(thread::Builder::new().name("files".into()).spawn(move || {
-                while !ctl.stop.load(Ordering::Relaxed) {
-                    files.tick();
+            let s = shared.clone();
+            let h = thread::Builder::new().name("files".into()).spawn(move || {
+                while !s.controls.stop.load(Ordering::Relaxed) {
+                    for l in s.legs() {
+                        l.files.tick();
+                    }
                     thread::sleep(Duration::from_millis(2));
                 }
-            })?);
+            })?;
+            shared.threads.lock().unwrap().push(h);
         }
 
-        // --- send path ---
+        // --- send path: one encoding of your mic, sent on every leg ---
         {
-            let conn = conn.clone();
-            let ctl = controls.clone();
-            let ev_tx = ev_tx.clone();
+            let s = shared.clone();
             let mut enc = Encoder::new(bitrate)?;
-            threads.push(thread::Builder::new().name("tx".into()).spawn(move || {
-                let mut den = Denoiser::new();
-                let mut aec = crate::echo::EchoCanceller::new().ok();
-                let mut gate = VoiceGate::default();
-                let mut last_send = Instant::now();
-                let mut frames: u64 = 0;
-                while !ctl.stop.load(Ordering::Relaxed) {
-                    // Relay upkeep and hole punching (no-op on direct calls).
-                    conn.tick();
-                    let mut frame = match capture.recv_timeout(Duration::from_millis(100)) {
-                        Ok(f) if f.len() == FRAME => f,
-                        Ok(_) => continue,
-                        Err(RecvTimeoutError::Timeout) => {
-                            if last_send.elapsed() > Duration::from_secs(1) {
-                                let _ = conn.send_keepalive();
-                                last_send = Instant::now();
-                            }
-                            continue;
-                        }
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    };
-                    if CARD_FRAMES.contains(&frames) {
-                        if let Some(card) = ctl.card.lock().unwrap().as_deref() {
-                            let _ = conn.send_card(card);
-                        }
-                    }
-                    frames += 1;
-                    // Echo first (it needs the raw mic), then noise suppression.
-                    while let Ok(r) = render_rx.try_recv() {
-                        if let Some(a) = aec.as_mut() {
-                            a.render(&r);
-                        }
-                    }
-                    if ctl.echo_cancel.load(Ordering::Relaxed) {
-                        if let Some(a) = aec.as_mut() {
-                            a.capture(&mut frame);
-                        }
-                    }
-                    let score = if ctl.denoise.load(Ordering::Relaxed) {
-                        den.process(&mut frame)
-                    } else {
-                        (rms(&frame) * 20.0).min(1.0)
-                    };
-                    let peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-                    ctl.mic_level.store(peak.to_bits(), Ordering::Relaxed);
-                    let voice = gate.update(score);
-                    let tx = !ctl.muted.load(Ordering::Relaxed)
-                        && if ctl.ptt_mode.load(Ordering::Relaxed) {
-                            ctl.talk.load(Ordering::Relaxed)
-                        } else {
-                            voice
-                        };
-                    ctl.transmitting.store(tx, Ordering::Relaxed);
-                    if !tx {
-                        // Keep transmitting (silent) frames: a constant packet
-                        // stream hides *when* you talk from network observers.
-                        frame.fill(0.0);
-                    }
-                    match enc.encode(&frame) {
-                        Ok(pkt) => {
-                            if let Err(e) = conn.send_audio(&pkt) {
-                                let _ = ev_tx.send(CallEvent::Error(e.to_string()));
-                                break;
-                            }
-                            last_send = Instant::now();
-                        }
-                        Err(e) => {
-                            let _ = ev_tx.send(CallEvent::Error(format!("opus: {e}")));
-                            break;
-                        }
-                    }
-                }
-            })?);
+            let h = thread::Builder::new()
+                .name("tx".into())
+                .spawn(move || tx_loop(s, capture, render_rx, &mut enc))?;
+            shared.threads.lock().unwrap().push(h);
         }
-
-        // --- receive path ---
-        {
-            let conn = conn.clone();
-            let ctl = controls.clone();
-            let jitter = jitter.clone();
-            let files = files.clone();
-            threads.push(thread::Builder::new().name("rx".into()).spawn(move || {
-                while !ctl.stop.load(Ordering::Relaxed) {
-                    match conn.recv() {
-                        Ok(Some(Event::Audio { seq, data })) => {
-                            jitter.lock().unwrap().push(seq, data)
-                        }
-                        Ok(Some(Event::Text(t))) => {
-                            let _ = ev_tx.send(CallEvent::Text(t));
-                        }
-                        Ok(Some(Event::Card(c))) => {
-                            let _ = ev_tx.send(CallEvent::Card(c));
-                        }
-                        Ok(Some(Event::Bye)) => {
-                            let _ = ev_tx.send(CallEvent::PeerHungUp);
-                            ctl.stop.store(true, Ordering::Relaxed);
-                        }
-                        Ok(Some(Event::File(m))) => files.on_message(m),
-                        Ok(Some(Event::Keepalive)) => {}
-                        Ok(None) => {
-                            if conn.idle() > DEAD_AFTER {
-                                let _ = ev_tx.send(CallEvent::TimedOut);
-                                ctl.stop.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        Err(e) => {
-                            let _ = ev_tx.send(CallEvent::Error(e.to_string()));
-                            ctl.stop.store(true, Ordering::Relaxed);
-                        }
-                    }
-                }
-            })?);
-        }
-
         Ok(Call {
             conn,
             controls,
             jitter,
-            files,
+            files: first.files.clone(),
             events,
-            threads,
+            shared,
         })
+    }
+
+    /// Host: let another person into the call (accepted on the hub's
+    /// socket, e.g. with `Connection::accept_queued`). Returns their speaker
+    /// number.
+    pub fn add_guest(&self, conn: Connection) -> anyhow::Result<u8> {
+        match self.door() {
+            Some(d) => d.admit(conn),
+            None => anyhow::bail!("only the host can add people"),
+        }
+    }
+
+    /// Host: a handle another thread can use to admit people.
+    pub fn door(&self) -> Option<Door> {
+        self.shared.hub.as_ref().map(|_| Door {
+            shared: self.shared.clone(),
+        })
+    }
+
+    /// Is this the host of the call?
+    pub fn is_host(&self) -> bool {
+        self.shared.host()
+    }
+
+    /// Everyone on the line, as (speaker number, name). For a host: itself
+    /// (0) and its guests. For a guest: the host's list (empty in 1:1 until
+    /// a host sends one).
+    pub fn roster(&self) -> Vec<(u8, String)> {
+        if self.shared.host() {
+            self.shared.host_roster()
+        } else {
+            self.shared.roster.lock().unwrap().clone()
+        }
+    }
+
+    /// Host: how many guests are connected.
+    pub fn guests(&self) -> usize {
+        self.shared.legs().len()
+    }
+
+    /// Host: name a guest (from your party list).
+    pub fn set_leg_name(&self, id: u8, name: &str) {
+        if let Some(l) = self.shared.legs().into_iter().find(|l| l.id == id) {
+            *l.name.lock().unwrap() = name.to_string();
+            self.shared.roster_dirty.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Send a message to everyone on the line.
+    pub fn send_text(&self, text: &str) -> Result<(), SessionError> {
+        for l in self.shared.legs() {
+            l.conn.send_text(text)?;
+        }
+        Ok(())
+    }
+
+    /// Offer a file to everyone you're directly connected to (all guests if
+    /// you host; the host if you're a guest). Returns how many got the offer.
+    pub fn send_file(&self, path: &Path) -> Result<usize, TransferError> {
+        let legs = self.shared.legs();
+        for l in &legs {
+            l.files.send_file(path)?;
+        }
+        Ok(legs.len())
+    }
+
+    /// Incoming offers still waiting for a yes or no, as (leg, offer).
+    pub fn pending_offers(&self) -> Vec<(u8, Progress)> {
+        self.shared
+            .legs()
+            .iter()
+            .flat_map(|l| l.files.pending_offers().into_iter().map(move |p| (l.id, p)))
+            .collect()
+    }
+
+    pub fn accept_file(&self, leg: u8, id: u32) -> Result<(), TransferError> {
+        self.leg_files(leg)?.accept(id)
+    }
+
+    pub fn cancel_file(&self, leg: u8, id: u32) -> Result<(), TransferError> {
+        self.leg_files(leg)?.cancel(id)
+    }
+
+    /// Every transfer in progress, on every leg.
+    pub fn file_progress(&self) -> Vec<Progress> {
+        self.shared
+            .legs()
+            .iter()
+            .flat_map(|l| l.files.progress())
+            .collect()
+    }
+
+    fn leg_files(&self, leg: u8) -> Result<Arc<Transfers>, TransferError> {
+        self.shared
+            .legs()
+            .into_iter()
+            .find(|l| l.id == leg)
+            .map(|l| l.files.clone())
+            .ok_or(TransferError::Unknown)
     }
 
     /// Hang up (politely) and wait for the worker threads.
     pub fn hang_up(self) {
-        let _ = self.conn.send_bye();
+        for l in self.shared.legs() {
+            let _ = l.conn.send_bye();
+        }
         self.controls.stop.store(true, Ordering::Relaxed);
-        for t in self.threads {
+        let threads = std::mem::take(&mut *self.shared.threads.lock().unwrap());
+        for t in threads {
             let _ = t.join();
         }
-        self.files.shutdown();
+        for l in self.shared.legs() {
+            l.files.shutdown();
+        }
+        if let Some(h) = &self.shared.hub {
+            h.stop();
+        }
     }
+}
+
+/// Lets a background thread admit new guests into a hosted call.
+#[derive(Clone)]
+pub struct Door {
+    shared: Arc<Shared>,
+}
+
+impl Door {
+    pub fn admit(&self, conn: Connection) -> anyhow::Result<u8> {
+        let hub = self
+            .shared
+            .hub
+            .as_ref()
+            .expect("door only exists for hosts");
+        let conn = Arc::new(conn);
+        if self.shared.legs().len() >= MAX_GUESTS {
+            let _ = conn.send_bye();
+            anyhow::bail!("the call is full");
+        }
+        let inbound = hub.add(conn.clone());
+        let (remote, code) = (conn.remote, conn.joined_with);
+        let id = add_leg(&self.shared, conn, Some(inbound))?.id;
+        self.shared.emit(CallEvent::Joined { id, remote, code });
+        Ok(id)
+    }
+}
+
+fn tx_loop(
+    shared: Arc<Shared>,
+    capture: Receiver<Vec<f32>>,
+    render_rx: Receiver<Vec<f32>>,
+    enc: &mut Encoder,
+) {
+    let ctl = shared.controls.clone();
+    let mut den = Denoiser::new();
+    let mut aec = crate::echo::EchoCanceller::new().ok();
+    let mut gate = VoiceGate::default();
+    let mut last_send = Instant::now();
+    let mut last_roster = Instant::now();
+    while !ctl.stop.load(Ordering::Relaxed) {
+        let legs = shared.legs();
+        // Relay upkeep and hole punching (no-op on direct legs).
+        for l in &legs {
+            l.conn.tick();
+        }
+        if shared.host()
+            && (shared.roster_dirty.swap(false, Ordering::Relaxed)
+                || last_roster.elapsed() > Duration::from_secs(5))
+        {
+            let roster = shared.host_roster();
+            for l in &legs {
+                let _ = l.conn.send_roster(&roster);
+            }
+            last_roster = Instant::now();
+        }
+        let mut frame = match capture.recv_timeout(Duration::from_millis(100)) {
+            Ok(f) if f.len() == FRAME => f,
+            Ok(_) => continue,
+            Err(RecvTimeoutError::Timeout) => {
+                if last_send.elapsed() > Duration::from_secs(1) {
+                    for l in &legs {
+                        let _ = l.conn.send_keepalive();
+                    }
+                    last_send = Instant::now();
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let card = ctl.card.lock().unwrap().clone();
+        for l in &legs {
+            let n = l.frames.fetch_add(1, Ordering::Relaxed);
+            if CARD_FRAMES.contains(&n) {
+                if let Some(c) = card.as_deref() {
+                    let _ = l.conn.send_card(c);
+                }
+            }
+        }
+        // Echo first (it needs the raw mic), then noise suppression.
+        while let Ok(r) = render_rx.try_recv() {
+            if let Some(a) = aec.as_mut() {
+                a.render(&r);
+            }
+        }
+        if ctl.echo_cancel.load(Ordering::Relaxed) {
+            if let Some(a) = aec.as_mut() {
+                a.capture(&mut frame);
+            }
+        }
+        let score = if ctl.denoise.load(Ordering::Relaxed) {
+            den.process(&mut frame)
+        } else {
+            (rms(&frame) * 20.0).min(1.0)
+        };
+        let peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        ctl.mic_level.store(peak.to_bits(), Ordering::Relaxed);
+        let voice = gate.update(score);
+        let tx = !ctl.muted.load(Ordering::Relaxed)
+            && if ctl.ptt_mode.load(Ordering::Relaxed) {
+                ctl.talk.load(Ordering::Relaxed)
+            } else {
+                voice
+            };
+        ctl.transmitting.store(tx, Ordering::Relaxed);
+        if !tx {
+            // Keep transmitting (silent) frames: a constant packet stream
+            // hides *when* you talk from network observers.
+            frame.fill(0.0);
+        }
+        match enc.encode(&frame) {
+            Ok(pkt) => {
+                for l in &legs {
+                    if let Err(e) = l.conn.send_audio(&pkt) {
+                        if !shared.host() {
+                            shared.emit(CallEvent::Error(e.to_string()));
+                            ctl.stop.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+                last_send = Instant::now();
+            }
+            Err(e) => {
+                shared.emit(CallEvent::Error(format!("opus: {e}")));
+                ctl.stop.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Receive loop for one leg.
+fn leg_rx(shared: Arc<Shared>, leg: Arc<Leg>, inbound: Option<Receiver<Event>>) {
+    let ctl = shared.controls.clone();
+    let host = shared.host();
+    let first = leg.id <= 1;
+    let mut why_gone: Option<&str> = None;
+    while !ctl.stop.load(Ordering::Relaxed) && !leg.gone.load(Ordering::Relaxed) {
+        let ev = match &inbound {
+            Some(rx) => match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(e) => Some(e),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => {
+                    why_gone = Some("connection closed");
+                    break;
+                }
+            },
+            None => match leg.conn.recv() {
+                Ok(e) => e,
+                Err(e) => {
+                    shared.emit(CallEvent::Error(e.to_string()));
+                    ctl.stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+            },
+        };
+        match ev {
+            Some(Event::Audio { seq, data }) => {
+                if host {
+                    // Pass this voice on to everyone else, untouched.
+                    for other in shared.legs().iter().filter(|o| o.id != leg.id) {
+                        let _ = other.conn.send_group_audio(leg.id, seq, &data);
+                    }
+                }
+                shared.jitter.lock().unwrap().push_from(leg.id, seq, data);
+            }
+            // Never let a forwarded voice collide with the host's own (0).
+            Some(Event::GroupAudio { speaker, seq, data }) if !host && speaker != 0 => {
+                shared.jitter.lock().unwrap().push_from(speaker, seq, data);
+            }
+            Some(Event::Text(t)) => {
+                if host && shared.legs().len() > 1 {
+                    for other in shared.legs().iter().filter(|o| o.id != leg.id) {
+                        let _ = other.conn.send_group_text(leg.id, &t);
+                    }
+                    let from = leg.name.lock().unwrap().clone();
+                    shared.emit(CallEvent::GroupText { from, text: t });
+                } else {
+                    shared.emit(CallEvent::Text(t));
+                }
+            }
+            Some(Event::GroupText { speaker, text }) if !host => {
+                let from = shared.name_of(speaker);
+                shared.emit(CallEvent::GroupText { from, text });
+            }
+            Some(Event::Roster(r)) if !host => {
+                *shared.roster.lock().unwrap() = r;
+            }
+            Some(Event::Card(c)) => {
+                if let Some(p) = crate::hero::PeerCard::parse(&c) {
+                    *leg.name.lock().unwrap() = p.name.clone();
+                    shared.roster_dirty.store(true, Ordering::Relaxed);
+                }
+                if first {
+                    shared.emit(CallEvent::Card(c));
+                }
+            }
+            Some(Event::Bye) => {
+                why_gone = Some("hung up");
+                break;
+            }
+            Some(Event::File(m)) => leg.files.on_message(m),
+            Some(_) => {}
+            None => {
+                if leg.conn.idle() > DEAD_AFTER {
+                    why_gone = Some("connection lost");
+                    break;
+                }
+            }
+        }
+    }
+    let Some(why) = why_gone else {
+        return; // the call is ending anyway
+    };
+    leg.gone.store(true, Ordering::Relaxed);
+    leg.files.shutdown();
+    if let Some(h) = &shared.hub {
+        h.remove(&leg.conn);
+    }
+    let remaining = {
+        let mut legs = shared.legs.lock().unwrap();
+        legs.retain(|l| l.id != leg.id);
+        legs.len()
+    };
+    shared.jitter.lock().unwrap().remove(leg.id);
+    shared.roster_dirty.store(true, Ordering::Relaxed);
+    if host && remaining > 0 {
+        let name = leg.name.lock().unwrap().clone();
+        shared.emit(CallEvent::Left {
+            name,
+            reason: why.into(),
+        });
+        return;
+    }
+    // The only other person (or the host) is gone: the call is over.
+    shared.emit(if why == "connection lost" {
+        CallEvent::TimedOut
+    } else {
+        CallEvent::PeerHungUp
+    });
+    ctl.stop.store(true, Ordering::Relaxed);
 }

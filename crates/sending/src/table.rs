@@ -807,6 +807,7 @@ pub fn cast(
             settings,
             new_contact.take(),
             &mut link,
+            None,
         )? {
             CallEnd::Done(msg) => return Ok(msg),
             CallEnd::Lost => {}
@@ -971,6 +972,13 @@ pub fn attune(
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel2 = cancel.clone();
     let me2 = Arc::clone(me);
+    // Kept for letting more people into the call once it starts.
+    let host_base = HostSetup {
+        me: Arc::clone(me),
+        allow: ids.clone(),
+        tokens: tokens.clone(),
+        relay: rooms.clone(),
+    };
     let res = wait_screen(
         term,
         "ATTUNED",
@@ -1017,6 +1025,11 @@ pub fn attune(
             }
         };
         let peer = conn.remote;
+        let mut host = host_base.clone();
+        // The code this person used is spent; others still work.
+        host.tokens.retain(|t| Some(*t) != conn.joined_with);
+        host.tokens
+            .retain(|t| home.join_tokens().unwrap_or_default().contains(t));
         match call_screen(
             term,
             home,
@@ -1026,6 +1039,7 @@ pub fn attune(
             settings,
             new_contact,
             &mut link,
+            Some(host),
         )? {
             CallEnd::Done(msg) => break Ok(msg),
             CallEnd::Lost => {}
@@ -1091,6 +1105,8 @@ struct Missive {
     from_me: bool,
     /// A note from the app itself (file offers, arrivals), not a chat line.
     note: bool,
+    /// In a group call, who wrote it (otherwise the call's other person).
+    who: Option<String>,
     text: String,
 }
 
@@ -1099,9 +1115,21 @@ impl Missive {
         Missive {
             from_me: false,
             note: true,
+            who: None,
             text,
         }
     }
+}
+
+/// What a host needs to keep letting people into an ongoing call.
+#[derive(Clone)]
+pub struct HostSetup {
+    pub me: Arc<Identity>,
+    /// Party members who may join.
+    pub allow: Vec<PublicId>,
+    /// Unused join codes (each works once).
+    pub tokens: Vec<sending_proto::identity::JoinToken>,
+    pub relay: Option<RelayRooms>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1114,7 +1142,9 @@ fn call_screen(
     settings: &CallSettings,
     mut new_contact: Option<Invite>,
     link: &mut Link,
+    host: Option<HostSetup>,
 ) -> Result<CallEnd> {
+    let sock = conn.socket();
     let conn = Arc::new(conn);
     let mut name = name.to_string();
     let mut save_new = |home: &Home, wanted: &str, log: &mut VecDeque<Missive>| -> Option<String> {
@@ -1157,17 +1187,60 @@ fn call_screen(
     });
     let (tx, rx) = mpsc::sync_channel(16);
     let mic = audio::open_input(settings.input.as_deref(), tx)?;
-    let call = Call::start(
-        conn,
-        rx,
-        controls.clone(),
-        settings.bitrate,
-        settings.jitter,
-        settings
-            .save_dir
-            .clone()
-            .unwrap_or_else(crate::transfer::default_save_dir),
-    )?;
+    let save_dir = settings
+        .save_dir
+        .clone()
+        .unwrap_or_else(crate::transfer::default_save_dir);
+    let call = match &host {
+        // Hosting: share the port, and keep the door open for more people.
+        Some(h) => {
+            let (hub, joins) = sending_proto::session::Hub::start(sock.clone())?;
+            let call = Call::start_hosted(
+                hub,
+                conn,
+                rx,
+                controls.clone(),
+                settings.bitrate,
+                settings.jitter,
+                save_dir,
+                hero.name.clone(),
+            )?;
+            let door = call.door().expect("hosted");
+            let (ctl, h) = (controls.clone(), h.clone());
+            thread::Builder::new().name("door".into()).spawn(move || {
+                let mut tokens = h.tokens;
+                while !ctl.stop.load(Ordering::Relaxed) {
+                    if let Ok(c) = Connection::accept_queued(
+                        sock.clone(),
+                        &joins,
+                        &h.me,
+                        &h.allow,
+                        &tokens,
+                        h.relay.clone(),
+                        Some(Duration::from_secs(1)),
+                        &ctl.stop,
+                    ) {
+                        // A join code works once, even within one call.
+                        if let Some(t) = c.joined_with {
+                            tokens.retain(|k| *k != t);
+                        }
+                        let _ = door.admit(c);
+                    }
+                }
+            })?;
+            call
+        }
+        None => Call::start(
+            conn,
+            rx,
+            controls.clone(),
+            settings.bitrate,
+            settings.jitter,
+            save_dir,
+        )?,
+    };
+    // Guests who joined with a code: added to the party once their name is known.
+    let mut pending_saves: Vec<(u8, PublicId)> = Vec::new();
     call.jitter.lock().unwrap().silence_output = link.deafened;
     let spk = audio::open_output(settings.output.as_deref(), call.jitter.clone())?;
     let devices = format!("Mic: {}   Speaker: {}", clean(&mic.name), clean(&spk.name));
@@ -1196,6 +1269,35 @@ fn call_screen(
             term.title(&title);
             last_title = title;
         }
+        // Name newcomers who joined with a code once their card arrives.
+        if !pending_saves.is_empty() {
+            let roster = call.roster();
+            pending_saves.retain(|(id, remote)| {
+                let Some((_, n)) = roster.iter().find(|(r, _)| r == id) else {
+                    return true;
+                };
+                if *n == format!("guest {id}") {
+                    return true;
+                }
+                if let Ok(u) = home.unique_contact_name(n) {
+                    let invite = Invite {
+                        id: *remote,
+                        addr: None,
+                        token: None,
+                    };
+                    if home
+                        .save_contact(Contact {
+                            name: u.clone(),
+                            invite,
+                        })
+                        .is_ok()
+                    {
+                        log.push_back(Missive::note(format!("Added {u} to your party.")));
+                    }
+                }
+                false
+            });
+        }
         let mut ended: Option<String> = None;
         while let Ok(ev) = call.events.try_recv() {
             match ev {
@@ -1203,8 +1305,43 @@ fn call_screen(
                     log.push_back(Missive {
                         from_me: false,
                         note: false,
+                        who: None,
                         text: clean(&t),
                     });
+                }
+                CallEvent::GroupText { from, text } => {
+                    log.push_back(Missive {
+                        from_me: false,
+                        note: false,
+                        who: Some(clean(&from)),
+                        text: clean(&text),
+                    });
+                }
+                CallEvent::Joined { id, remote, code } => {
+                    let known = home
+                        .contacts()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|c| c.invite.id == remote)
+                        .map(|c| c.name);
+                    match known {
+                        Some(n) => {
+                            call.set_leg_name(id, &n);
+                            log.push_back(Missive::note(format!("{n} joined the call.")));
+                        }
+                        None => {
+                            if let Some(t) = code {
+                                let _ = home.use_join_token(&t);
+                            }
+                            pending_saves.push((id, remote));
+                            log.push_back(Missive::note(
+                                "Someone joined with one of your join codes.".into(),
+                            ));
+                        }
+                    }
+                }
+                CallEvent::Left { name: who, reason } => {
+                    log.push_back(Missive::note(format!("{} left ({reason}).", clean(&who))));
                 }
                 CallEvent::Card(c) => {
                     if peer.is_none() {
@@ -1309,8 +1446,9 @@ fn call_screen(
                 if !raw.trim().is_empty() {
                     let path = crate::transfer::clean_typed_path(&raw);
                     let shown = clean(&path.display().to_string());
-                    log.push_back(Missive::note(match call.files.send_file(&path) {
-                        Ok(_) => format!("Offered {shown} to {name}; waiting for them to accept."),
+                    log.push_back(Missive::note(match call.send_file(&path) {
+                        Ok(1) => format!("Offered {shown} to {name}; waiting for them to accept."),
+                        Ok(n) => format!("Offered {shown} to all {n} people on the line."),
                         Err(e) => format!("Not sent: {}", clean(&e.to_string())),
                     }));
                 }
@@ -1324,15 +1462,17 @@ fn call_screen(
                 let msg = f.value.trim().to_string();
                 typing = None;
                 if !msg.is_empty() {
-                    match call.conn.send_text(&msg) {
+                    match call.send_text(&msg) {
                         Ok(()) => log.push_back(Missive {
                             from_me: true,
                             note: false,
+                            who: None,
                             text: clean(&msg),
                         }),
                         Err(e) => log.push_back(Missive {
                             from_me: true,
                             note: false,
+                            who: None,
                             text: format!("(not sent: {e})"),
                         }),
                     }
@@ -1345,8 +1485,9 @@ fn call_screen(
             let path = crate::transfer::clean_typed_path(&clean(p));
             if path.is_file() {
                 let shown = clean(&path.display().to_string());
-                log.push_back(Missive::note(match call.files.send_file(&path) {
-                    Ok(_) => format!("Offered {shown} to {name}; waiting for them to accept."),
+                log.push_back(Missive::note(match call.send_file(&path) {
+                    Ok(1) => format!("Offered {shown} to {name}; waiting for them to accept."),
+                    Ok(n) => format!("Offered {shown} to all {n} people on the line."),
                     Err(e) => format!("Not sent: {}", clean(&e.to_string())),
                 }));
             }
@@ -1370,16 +1511,16 @@ fn call_screen(
             (KeyCode::Char('t'), _) => typing = Some(Field::new(sending_proto::packet::MAX_TEXT)),
             (KeyCode::Char('f'), _) => picking = Some(Field::new(4096)),
             (KeyCode::Char('y'), _) => {
-                if let Some(o) = call.files.pending_offers().first() {
-                    log.push_back(Missive::note(match call.files.accept(o.id) {
+                if let Some((leg, o)) = call.pending_offers().first() {
+                    log.push_back(Missive::note(match call.accept_file(*leg, o.id) {
                         Ok(()) => format!("Receiving {}...", clean(&o.name)),
                         Err(e) => format!("Can't accept: {}", clean(&e.to_string())),
                     }));
                 }
             }
             (KeyCode::Char('x'), _) => {
-                if let Some(o) = call.files.pending_offers().first() {
-                    let _ = call.files.cancel(o.id);
+                if let Some((leg, o)) = call.pending_offers().first() {
+                    let _ = call.cancel_file(*leg, o.id);
                     log.push_back(Missive::note(format!("Declined {}.", clean(&o.name))));
                 }
             }
@@ -1395,6 +1536,16 @@ fn call_screen(
     term.title("");
     // Joined with a code but their card never arrived: still keep them.
     let _ = save_new(home, "friend", &mut log);
+    for (_, remote) in pending_saves {
+        if let Ok(u) = home.unique_contact_name("friend") {
+            let invite = Invite {
+                id: remote,
+                addr: None,
+                token: None,
+            };
+            let _ = home.save_contact(Contact { name: u, invite });
+        }
+    }
 
     let secs = started.elapsed().as_secs();
     let reward = hero.award(secs, my_roll);
@@ -1508,75 +1659,8 @@ fn draw_status_bars(c: &mut Canvas, x0: u16, y: u16, w: u16, v: &CallView) {
     }
 }
 
-struct CallView<'a> {
-    hero: &'a Hero,
-    peer: Option<&'a PeerCard>,
-    name: &'a str,
-    route: &'a str,
-    sn: &'a str,
-    seal: &'a str,
-    my_roll: u32,
-    since: Duration,
-    call: &'a Call,
-    controls: &'a Controls,
-    log: &'a VecDeque<Missive>,
-    typing: Option<&'a Field>,
-    picking: Option<&'a Field>,
-    devices: &'a str,
-    hold_ptt: bool,
-    ptt_key: String,
-    ptt_code: KeyCode,
-    tick: u64,
-}
-
-fn meter(v: f32, width: usize) -> String {
-    let n = ((v.clamp(0.0, 1.0)).sqrt() * width as f32) as usize;
-    format!("{}{}", "▮".repeat(n), "·".repeat(width - n.min(width)))
-}
-
-fn draw_call(c: &mut Canvas, v: &CallView) {
-    let w = c.w.min(100);
-    let x0 = c.w.saturating_sub(w) / 2;
-    let secs = v.since.as_secs();
-    c.center(
-        0,
-        &format!(
-            "✦ SENDING ✦  linked with {} · {} · {:02}:{:02}",
-            v.name,
-            v.route,
-            secs / 60,
-            secs % 60
-        ),
-        Style::bold(GOLD),
-    );
-
-    draw_status_bars(c, x0, 2, w, v);
-
-    // Two cards.
-    let cw = (w / 2).saturating_sub(1);
-    let top = 6u16;
-    c.frame(x0, top, cw, 9, "YOU", Style::fg(GOLD));
-    let h = v.hero;
-    let col = TIER_COLORS[hero::tier(h.level())];
-    for (i, l) in h.class.portrait().iter().enumerate() {
-        c.text(x0 + 2, top + 2 + i as u16, l, Style::fg(col));
-    }
-    c.text(x0 + 13, top + 1, &h.name, Style::bold(col));
-    c.text(
-        x0 + 13,
-        top + 2,
-        &format!("{} {} {}", h.ancestry.name(), h.class.name(), h.level()),
-        Style::fg(PARCHMENT),
-    );
-    c.text(x0 + 13, top + 3, h.title(), Style::fg(col));
-    c.text(
-        x0 + 13,
-        top + 4,
-        &format!("HP {}  AC {}", h.hp(), h.ac()),
-        Style::fg(INK),
-    );
-
-    let px = x0 + cw + 2;
+/// The other person's character card (1:1 calls).
+fn draw_peer_card(c: &mut Canvas, px: u16, top: u16, cw: u16, v: &CallView) {
     c.frame(px, top, cw, 9, v.name, Style::fg(GOLD));
     match v.peer {
         Some(p) => {
@@ -1614,7 +1698,137 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
             );
         }
     }
+}
 
+struct CallView<'a> {
+    hero: &'a Hero,
+    peer: Option<&'a PeerCard>,
+    name: &'a str,
+    route: &'a str,
+    sn: &'a str,
+    seal: &'a str,
+    my_roll: u32,
+    since: Duration,
+    call: &'a Call,
+    controls: &'a Controls,
+    log: &'a VecDeque<Missive>,
+    typing: Option<&'a Field>,
+    picking: Option<&'a Field>,
+    devices: &'a str,
+    hold_ptt: bool,
+    ptt_key: String,
+    ptt_code: KeyCode,
+    tick: u64,
+}
+
+fn meter(v: f32, width: usize) -> String {
+    let n = ((v.clamp(0.0, 1.0)).sqrt() * width as f32) as usize;
+    format!("{}{}", "▮".repeat(n), "·".repeat(width - n.min(width)))
+}
+
+fn draw_call(c: &mut Canvas, v: &CallView) {
+    let w = c.w.min(100);
+    let x0 = c.w.saturating_sub(w) / 2;
+    let secs = v.since.as_secs();
+    let roster_len = v.call.roster().len();
+    c.center(
+        0,
+        &format!(
+            "✦ SENDING ✦  linked with {} · {} · {:02}:{:02}",
+            if roster_len > 2 {
+                format!("a party of {roster_len}")
+            } else {
+                v.name.to_string()
+            },
+            v.route,
+            secs / 60,
+            secs % 60
+        ),
+        Style::bold(GOLD),
+    );
+
+    draw_status_bars(c, x0, 2, w, v);
+
+    // Two cards.
+    let cw = (w / 2).saturating_sub(1);
+    let top = 6u16;
+    c.frame(x0, top, cw, 9, "YOU", Style::fg(GOLD));
+    let h = v.hero;
+    let col = TIER_COLORS[hero::tier(h.level())];
+    for (i, l) in h.class.portrait().iter().enumerate() {
+        c.text(x0 + 2, top + 2 + i as u16, l, Style::fg(col));
+    }
+    c.text(x0 + 13, top + 1, &h.name, Style::bold(col));
+    c.text(
+        x0 + 13,
+        top + 2,
+        &format!("{} {} {}", h.ancestry.name(), h.class.name(), h.level()),
+        Style::fg(PARCHMENT),
+    );
+    c.text(x0 + 13, top + 3, h.title(), Style::fg(col));
+    c.text(
+        x0 + 13,
+        top + 4,
+        &format!("HP {}  AC {}", h.hp(), h.ac()),
+        Style::fg(INK),
+    );
+
+    let px = x0 + cw + 2;
+    let roster = v.call.roster();
+    if roster.len() > 2 {
+        // Group call: everyone on the line, with a live "talking" meter.
+        c.frame(
+            px,
+            top,
+            cw,
+            9,
+            &format!("ON THE LINE ({})", roster.len()),
+            Style::fg(GOLD),
+        );
+        let levels = v.call.jitter.lock().unwrap().levels();
+        let me_id = if v.call.is_host() { Some(0) } else { None };
+        for (i, (id, n)) in roster.iter().take(7).enumerate() {
+            let y = top + 1 + i as u16;
+            let you = Some(*id) == me_id || (me_id.is_none() && *n == v.hero.name);
+            let label: String = clean(n).chars().take(18).collect();
+            let level = if you {
+                v.controls.mic_level()
+            } else {
+                levels
+                    .iter()
+                    .find(|(s, _)| s == id)
+                    .map(|(_, l)| *l)
+                    .unwrap_or(0.0)
+            };
+            let talking = level > 0.05;
+            let style = if talking {
+                Style::bold(EMERALD)
+            } else if you {
+                Style::fg(GOLD)
+            } else {
+                Style::fg(INK)
+            };
+            let mark = if talking { "●" } else { " " };
+            let suffix = if you { " (you)" } else { "" };
+            c.text(px + 2, y, &format!("{mark} {label}{suffix}"), style);
+            c.text(
+                px + cw.saturating_sub(12),
+                y,
+                &meter(level, 8),
+                Style::fg(if talking { EMERALD } else { DIM }),
+            );
+        }
+        if roster.len() > 7 {
+            c.text(
+                px + 2,
+                top + 8,
+                &format!("...and {} more", roster.len() - 7),
+                Style::fg(DIM),
+            );
+        }
+    } else {
+        draw_peer_card(c, px, top, cw, v);
+    }
     // Opening rolls.
     let ry = top + 10;
     let tumbling = v.since < Duration::from_millis(1200);
@@ -1715,7 +1929,7 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
     );
 
     // Files in flight, one bar each, just above the footer.
-    let files = v.call.files.progress();
+    let files = v.call.file_progress();
     let moving: Vec<_> = files
         .iter()
         .filter(|p| !(p.dir == Direction::Down && p.phase == Phase::Offered))
@@ -1775,6 +1989,8 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
             }
             let (who, st) = if m.from_me {
                 ("you", Style::fg(GOLD))
+            } else if let Some(w) = &m.who {
+                (w.as_str(), Style::fg(ARCANE))
             } else {
                 (v.name, Style::fg(SKY))
             };

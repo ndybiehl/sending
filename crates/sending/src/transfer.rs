@@ -201,6 +201,8 @@ struct State {
 
 /// All transfers on one call, in both directions.
 pub struct Transfers {
+    /// Which participant this is with (0 in a 1:1 call).
+    pub leg: u8,
     conn: Arc<Connection>,
     save_dir: PathBuf,
     events: Mutex<Sender<CallEvent>>,
@@ -209,7 +211,18 @@ pub struct Transfers {
 
 impl Transfers {
     pub fn new(conn: Arc<Connection>, save_dir: PathBuf, events: Sender<CallEvent>) -> Arc<Self> {
+        Self::for_leg(0, conn, save_dir, events)
+    }
+
+    /// Transfers with one participant of a group call (`leg` says which).
+    pub fn for_leg(
+        leg: u8,
+        conn: Arc<Connection>,
+        save_dir: PathBuf,
+        events: Sender<CallEvent>,
+    ) -> Arc<Self> {
         Arc::new(Transfers {
+            leg,
             conn,
             save_dir,
             events: Mutex::new(events),
@@ -501,7 +514,12 @@ impl Transfers {
             },
         );
         drop(st);
-        self.emit(CallEvent::FileOffered { id, name, size });
+        self.emit(CallEvent::FileOffered {
+            leg: self.leg,
+            id,
+            name,
+            size,
+        });
     }
 
     fn on_chunk(&self, id: u32, index: u32, data: &[u8]) {

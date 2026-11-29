@@ -271,6 +271,8 @@ libopus. Fully hermetic builds (e.g. Nix) are on the roadmap.
       Raspberry Pi, hardened systemd service); `sending relay host:port`.
       Calls fall back to it and then punch through to direct by themselves.
 - [x] **Push-to-talk by default**, with your choice of key (`sending ptt-key`).
+- [x] **Group calls:** party members call the host and join the same call
+      (up to 13); per-speaker mixing, who's-talking list, group messages.
 - [ ] **M3:** signed release binaries, Nix build.
 
 Speakers work: echo cancellation is on by default (`e` toggles it during a

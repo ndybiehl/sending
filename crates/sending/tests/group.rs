@@ -1,0 +1,206 @@
+//! A three-person group call over localhost: the host forwards each guest's
+//! voice to the others, sends the list of who is on the line, and passes
+//! group messages on with the sender's name.
+
+use sending::call::{Call, CallEvent, Controls};
+use sending::codec::{DEFAULT_BITRATE, FRAME};
+use sending_proto::identity::Identity;
+use sending_proto::session::{Connection, Hub, Route};
+use std::net::UdpSocket;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn tone(k: usize) -> Vec<f32> {
+    (0..FRAME)
+        .map(|i| (((k * FRAME + i) as f32) * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.4)
+        .collect()
+}
+
+fn rms(x: &[f32]) -> f32 {
+    (x.iter().map(|s| s * s).sum::<f32>() / x.len().max(1) as f32).sqrt()
+}
+
+fn freq(x: &[f32]) -> f32 {
+    let zc = x
+        .windows(2)
+        .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+        .count();
+    zc as f32 / 2.0 / (x.len() as f32 / 48_000.0)
+}
+
+fn sock() -> Arc<UdpSocket> {
+    Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap())
+}
+
+fn guest(
+    me: &Identity,
+    host: sending_proto::identity::PublicId,
+    addr: std::net::SocketAddr,
+) -> Connection {
+    Connection::connect(
+        sock(),
+        me,
+        host,
+        Route::Direct(addr),
+        Duration::from_secs(5),
+    )
+    .unwrap()
+}
+
+#[test]
+fn three_people_hear_each_other_through_the_host() {
+    let host_id = Identity::generate();
+    let alice = Identity::generate();
+    let carol = Identity::generate();
+    let (h_pub, a_pub, c_pub) = (host_id.public, alice.public, carol.public);
+    let hs = sock();
+    let haddr = hs.local_addr().unwrap();
+
+    // Alice calls first; the host accepts her the usual way.
+    let hs2 = hs.clone();
+    let host_thread = thread::spawn(move || {
+        let first = Connection::accept(
+            hs2.clone(),
+            &host_id,
+            &[a_pub, c_pub],
+            None,
+            &[],
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        (host_id, first)
+    });
+    let a_conn = guest(&alice, h_pub, haddr);
+    let (host_id, first) = host_thread.join().unwrap();
+
+    // The host starts a shared-port call and keeps the door open.
+    let (hub, joins) = Hub::start(hs.clone()).unwrap();
+    let (h_mic, h_rx) = mpsc::sync_channel::<Vec<f32>>(16);
+    let h_ctl = Controls::new(false, false);
+    let host = Call::start_hosted(
+        hub,
+        Arc::new(first),
+        h_rx,
+        h_ctl.clone(),
+        DEFAULT_BITRATE,
+        3,
+        std::env::temp_dir(),
+        "Host".into(),
+    )
+    .unwrap();
+    let door = host.door().unwrap();
+    let (ctl, hs3) = (h_ctl.clone(), hs.clone());
+    let door_thread = thread::spawn(move || {
+        while !ctl.stop.load(Ordering::Relaxed) {
+            if let Ok(c) = Connection::accept_queued(
+                hs3.clone(),
+                &joins,
+                &host_id,
+                &[a_pub, c_pub],
+                &[],
+                None,
+                Some(Duration::from_millis(500)),
+                &ctl.stop,
+            ) {
+                door.admit(c).unwrap();
+            }
+        }
+    });
+
+    let (a_mic, a_rx) = mpsc::sync_channel::<Vec<f32>>(16);
+    let alice_call = Call::start(
+        Arc::new(a_conn),
+        a_rx,
+        Controls::new(false, false),
+        DEFAULT_BITRATE,
+        3,
+        std::env::temp_dir(),
+    )
+    .unwrap();
+
+    // Carol joins the call already in progress.
+    thread::sleep(Duration::from_millis(200));
+    let c_conn = guest(&carol, h_pub, haddr);
+    let (c_mic, c_rx) = mpsc::sync_channel::<Vec<f32>>(16);
+    let carol_call = Call::start(
+        Arc::new(c_conn),
+        c_rx,
+        Controls::new(false, false),
+        DEFAULT_BITRATE,
+        3,
+        std::env::temp_dir(),
+    )
+    .unwrap();
+
+    // Alice talks for 1.5 s; the host and Carol "play" what arrives.
+    let start = Instant::now();
+    let (mut at_host, mut at_carol) = (Vec::new(), Vec::new());
+    let mut frame = vec![0.0f32; FRAME];
+    for k in 0..75 {
+        a_mic.send(tone(k)).unwrap();
+        let _ = h_mic.try_send(vec![0.0; FRAME]);
+        let _ = c_mic.try_send(vec![0.0; FRAME]);
+        let tick = start + Duration::from_millis(20 * (k as u64 + 1));
+        if let Some(d) = tick.checked_duration_since(Instant::now()) {
+            thread::sleep(d);
+        }
+        host.jitter.lock().unwrap().pop(&mut frame);
+        at_host.extend_from_slice(&frame);
+        carol_call.jitter.lock().unwrap().pop(&mut frame);
+        at_carol.extend_from_slice(&frame);
+    }
+    for (who, out) in [("host", &at_host), ("Carol", &at_carol)] {
+        let tail = &out[FRAME * 25..];
+        assert!(rms(tail) > 0.1, "{who} didn't hear Alice: {}", rms(tail));
+        assert!(
+            (freq(tail) - 440.0).abs() < 30.0,
+            "{who} heard the wrong pitch: {}",
+            freq(tail)
+        );
+    }
+
+    // Carol sees all three on the line.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while carol_call.roster().len() < 3 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+    }
+    let names: Vec<String> = carol_call.roster().into_iter().map(|(_, n)| n).collect();
+    assert_eq!(names.len(), 3, "roster: {names:?}");
+    assert_eq!(names[0], "Host");
+
+    // A message from Carol reaches Alice with Carol's name on it.
+    carol_call.send_text("hello party").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got = None;
+    while got.is_none() && Instant::now() < deadline {
+        if let Ok(CallEvent::GroupText { from, text }) =
+            alice_call.events.recv_timeout(Duration::from_millis(100))
+        {
+            got = Some((from, text));
+        }
+    }
+    let (from, text) = got.expect("Alice never got Carol's message");
+    assert_eq!(text, "hello party");
+    assert!(from.starts_with("guest"), "from {from}");
+
+    // Carol hangs up: the call goes on for the others.
+    carol_call.hang_up();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut left = false;
+    while !left && Instant::now() < deadline {
+        left = matches!(
+            host.events.recv_timeout(Duration::from_millis(100)),
+            Ok(CallEvent::Left { .. })
+        );
+    }
+    assert!(left, "host never noticed Carol leave");
+    assert_eq!(host.guests(), 1);
+    assert!(!h_ctl.stop.load(Ordering::Relaxed), "call should continue");
+
+    alice_call.hang_up();
+    host.hang_up();
+    door_thread.join().unwrap();
+}
