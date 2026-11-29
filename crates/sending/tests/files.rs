@@ -255,3 +255,37 @@ fn a_flood_of_offers_is_capped() {
     assert_eq!(p.b.pending_offers().len(), 32);
     let _ = fs::remove_dir_all(src_dir);
 }
+
+#[test]
+fn offering_a_big_file_does_not_wait_for_its_hash() {
+    // Hashing a big file takes a while; the call screen must not freeze for
+    // it. (40 MB is plenty to show it: unoptimised test builds hash slowly.)
+    let src_dir = tmpdir("big-src");
+    let big = src_dir.join("big.bin");
+    fs::File::create(&big)
+        .unwrap()
+        .set_len(40 * 1024 * 1024)
+        .unwrap();
+    let p = start_pair(0, tmpdir("big-a"), tmpdir("big-b"));
+    let t = Instant::now();
+    let id = p.a.files.send_file(&big).unwrap();
+    assert!(
+        t.elapsed() < Duration::from_millis(100),
+        "send_file took {:?}",
+        t.elapsed()
+    );
+    // It shows as being prepared, and the offer follows once it's hashed.
+    assert!(p
+        .a
+        .files
+        .progress()
+        .iter()
+        .any(|x| x.id == id && x.phase == sending::transfer::Phase::Preparing));
+    let CallEvent::FileOffered { size, .. } =
+        wait_for(&p.b, 30, |e| matches!(e, CallEvent::FileOffered { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(size, 40 * 1024 * 1024);
+    let _ = fs::remove_dir_all(src_dir);
+}

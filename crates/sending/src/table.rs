@@ -2190,6 +2190,7 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
         );
         x += bw + 1;
         let status = match p.phase {
+            Phase::Preparing => "sealing it...".to_string(),
             Phase::Offered => "awaiting their yes".to_string(),
             Phase::Verifying => "checking seal...".to_string(),
             Phase::Moving => format!(

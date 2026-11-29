@@ -57,6 +57,8 @@ pub enum Direction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
+    /// Sender: hashing the file before offering it.
+    Preparing,
     /// Offered, waiting for the receiver to say yes.
     Offered,
     Moving,
@@ -203,6 +205,10 @@ struct State {
     finished_in: HashMap<u32, bool>,
     /// Incoming ids we declined or gave up on, to re-answer re-offers.
     refused_in: HashSet<u32>,
+    /// Outgoing files still being hashed: id -> (name, size so far known).
+    preparing: HashMap<u32, (String, u64)>,
+    /// Incoming files whose hash is being checked: id -> (name, size).
+    verifying_in: HashMap<u32, (String, u64)>,
 }
 
 /// All transfers on one call, in both directions.
@@ -212,7 +218,10 @@ pub struct Transfers {
     conn: Arc<Connection>,
     save_dir: PathBuf,
     events: Mutex<Sender<CallEvent>>,
-    state: Mutex<State>,
+    /// Shared with the short-lived threads that hash files, so the receive
+    /// thread (which carries the audio) and the screen never wait on a
+    /// multi-gigabyte hash.
+    state: Arc<Mutex<State>>,
 }
 
 impl Transfers {
@@ -232,10 +241,10 @@ impl Transfers {
             conn,
             save_dir,
             events: Mutex::new(events),
-            state: Mutex::new(State {
+            state: Arc::new(Mutex::new(State {
                 next_id: 1,
                 ..Default::default()
-            }),
+            })),
         })
     }
 
@@ -247,7 +256,8 @@ impl Transfers {
         let _ = self.events.lock().unwrap().send(e);
     }
 
-    /// Offer a file to the other side. Returns its transfer id.
+    /// Offer a file to the other side. Returns its transfer id at once;
+    /// the file is hashed in the background and offered when that is done.
     pub fn send_file(&self, path: &Path) -> Result<u32, TransferError> {
         let shown = path.display().to_string();
         let meta = fs::metadata(path).map_err(|e| TransferError::Io(shown.clone(), e))?;
@@ -258,61 +268,85 @@ impl Transfers {
             return Err(TransferError::TooLarge(shown));
         }
         let mut file = File::open(path).map_err(|e| TransferError::Io(shown.clone(), e))?;
-        let mut h = Blake2s256::new();
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut size = 0u64;
-        loop {
-            let n = file
-                .read(&mut buf)
-                .map_err(|e| TransferError::Io(shown.clone(), e))?;
-            if n == 0 {
-                break;
-            }
-            h.update(&buf[..n]);
-            size += n as u64;
-        }
-        let hash: [u8; HASH_LEN] = h.finalize().into();
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".into());
-        let total = chunk_count(size);
-        let now = Instant::now();
-        let mut st = self.state.lock().unwrap();
-        let id = st.next_id;
-        st.next_id += 1;
-        let offer = FileMsg::Offer {
-            id,
-            size,
-            hash,
-            name: name.clone(),
+        let id = {
+            let mut st = self.state.lock().unwrap();
+            let id = st.next_id;
+            st.next_id += 1;
+            st.preparing.insert(id, (name.clone(), meta.len()));
+            id
         };
-        st.outgoing.insert(
-            id,
-            Outgoing {
-                file,
-                name,
-                size,
-                hash,
-                total,
-                phase: Phase::Offered,
-                created: now,
-                last_offer: now,
-                last_heard: now,
-                acked: vec![false; total as usize],
-                acked_count: 0,
-                base: 0,
-                sent_at: vec![None; total as usize],
-                resent: vec![false; total as usize],
-                cwnd: CWND_START,
-                ssthresh: CWND_MAX,
-                srtt: None,
-                last_backoff: now,
-                rate: Rate::new(),
-            },
-        );
-        drop(st);
-        let _ = self.conn.send_file(&offer);
+        let state = self.state.clone();
+        let conn = self.conn.clone();
+        let events = self.events.lock().unwrap().clone();
+        std::thread::Builder::new()
+            .name(format!("hash-{id}"))
+            .spawn(move || {
+                let hashed = hash_file(&mut file);
+                let mut st = state.lock().unwrap();
+                if st.preparing.remove(&id).is_none() {
+                    return; // cancelled meanwhile
+                }
+                let (size, hash) = match hashed {
+                    Ok((size, _)) if size > MAX_FILE => {
+                        drop(st);
+                        let _ = events.send(CallEvent::FileFailed {
+                            dir: Direction::Up,
+                            name,
+                            reason: "it grew past the 16 GiB limit".into(),
+                        });
+                        return;
+                    }
+                    Ok(v) => v,
+                    Err(e) => {
+                        drop(st);
+                        let _ = events.send(CallEvent::FileFailed {
+                            dir: Direction::Up,
+                            name,
+                            reason: format!("could not read it: {e}"),
+                        });
+                        return;
+                    }
+                };
+                let total = chunk_count(size);
+                let now = Instant::now();
+                let offer = FileMsg::Offer {
+                    id,
+                    size,
+                    hash,
+                    name: name.clone(),
+                };
+                st.outgoing.insert(
+                    id,
+                    Outgoing {
+                        file,
+                        name,
+                        size,
+                        hash,
+                        total,
+                        phase: Phase::Offered,
+                        created: now,
+                        last_offer: now,
+                        last_heard: now,
+                        acked: vec![false; total as usize],
+                        acked_count: 0,
+                        base: 0,
+                        sent_at: vec![None; total as usize],
+                        resent: vec![false; total as usize],
+                        cwnd: CWND_START,
+                        ssthresh: CWND_MAX,
+                        srtt: None,
+                        last_backoff: now,
+                        rate: Rate::new(),
+                    },
+                );
+                drop(st);
+                let _ = conn.send_file(&offer);
+            })
+            .map_err(|e| TransferError::Io(shown, e))?;
         Ok(id)
     }
 
@@ -351,6 +385,8 @@ impl Transfers {
             r
         } else if st.outgoing.remove(&id).is_some() {
             CancelReason::Cancelled
+        } else if st.preparing.remove(&id).is_some() {
+            return Ok(()); // never offered: nothing to tell them
         } else {
             return Err(TransferError::Unknown);
         };
@@ -400,6 +436,28 @@ impl Transfers {
                 done_bytes: (i.got_count as u64 * CHUNK as u64).min(i.size),
                 phase: i.phase,
                 rate: i.rate.value,
+            });
+        }
+        for (&id, (name, size)) in &st.preparing {
+            v.push(Progress {
+                id,
+                dir: Direction::Up,
+                name: name.clone(),
+                size: *size,
+                done_bytes: 0,
+                phase: Phase::Preparing,
+                rate: 0.0,
+            });
+        }
+        for (&id, (name, size)) in &st.verifying_in {
+            v.push(Progress {
+                id,
+                dir: Direction::Down,
+                name: name.clone(),
+                size: *size,
+                done_bytes: *size,
+                phase: Phase::Verifying,
+                rate: 0.0,
             });
         }
         v.sort_by_key(|p| (p.dir == Direction::Down, p.id));
@@ -580,25 +638,40 @@ impl Transfers {
             inc.ack(id)
         });
         if complete {
+            // Check the hash on a thread of its own: this one carries the
+            // call's audio, and a big file takes seconds to hash.
             let inc = st.incoming.remove(&id).unwrap();
-            let result = finish(&self.save_dir, inc);
-            remember_done(&mut st.finished_in, id, result.is_ok());
+            st.verifying_in.insert(id, (inc.name.clone(), inc.size));
             drop(st);
             if let Some(a) = ack {
                 let _ = self.conn.send_file(&a);
             }
-            let _ = self.conn.send_file(&FileMsg::Done {
-                id,
-                ok: result.is_ok(),
-            });
-            self.emit(match result {
-                Ok((name, path)) => CallEvent::FileReceived { name, path },
-                Err((name, reason)) => CallEvent::FileFailed {
-                    dir: Direction::Down,
-                    name,
-                    reason,
-                },
-            });
+            let state = self.state.clone();
+            let conn = self.conn.clone();
+            let events = self.events.lock().unwrap().clone();
+            let dir = self.save_dir.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("check-{id}"))
+                .spawn(move || {
+                    let result = finish(&dir, inc);
+                    {
+                        let mut st = state.lock().unwrap();
+                        st.verifying_in.remove(&id);
+                        remember_done(&mut st.finished_in, id, result.is_ok());
+                    }
+                    let _ = conn.send_file(&FileMsg::Done {
+                        id,
+                        ok: result.is_ok(),
+                    });
+                    let _ = events.send(match result {
+                        Ok((name, path)) => CallEvent::FileReceived { name, path },
+                        Err((name, reason)) => CallEvent::FileFailed {
+                            dir: Direction::Down,
+                            name,
+                            reason,
+                        },
+                    });
+                });
             return;
         }
         drop(st);
@@ -672,6 +745,8 @@ impl Transfers {
 
         for (&id, o) in st.outgoing.iter_mut() {
             match o.phase {
+                // Never in `outgoing`: hashing files live in `preparing`.
+                Phase::Preparing => continue,
                 Phase::Offered => {
                     if now.duration_since(o.created) > OFFER_TIMEOUT {
                         failed.push((id, Direction::Up, o.name.clone(), "no answer".into(), true));
@@ -845,6 +920,22 @@ fn remember_done(map: &mut HashMap<u32, bool>, id: u32, ok: bool) {
         }
     }
     map.insert(id, ok);
+}
+
+/// Size and BLAKE2s-256 of everything readable from `file`.
+fn hash_file(file: &mut File) -> io::Result<(u64, [u8; HASH_LEN])> {
+    let mut h = Blake2s256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        size += n as u64;
+    }
+    Ok((size, h.finalize().into()))
 }
 
 fn read_chunk(o: &Outgoing, c: u32, id: u32) -> Option<FileMsg> {
