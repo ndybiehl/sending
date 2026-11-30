@@ -9,7 +9,8 @@ pub fn paint(painter: &Painter, rect: Rect, kind: u8, color: Color32) {
     if r < 2.0 {
         return;
     }
-    let stroke = Stroke::new(2.0_f32, color);
+    let weight = (r * 0.09).clamp(1.6_f32, 5.0_f32);
+    let stroke = Stroke::new(weight, color);
     match kind % 12 {
         0 => cross(painter, c, r, stroke),
         1 => diamond(painter, c, r, stroke),

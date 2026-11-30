@@ -306,8 +306,8 @@ pub enum ThemeChoice {
 impl ThemeChoice {
     fn parse(s: &str) -> Option<Self> {
         match s {
-            "light" => Some(ThemeChoice::Light),
-            "dark" => Some(ThemeChoice::Dark),
+            "light" | "parchment" => Some(ThemeChoice::Light),
+            "dark" | "obsidian" => Some(ThemeChoice::Dark),
             _ => None,
         }
     }
@@ -324,7 +324,7 @@ impl ThemeChoice {
 /// the terminal app already reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuiSettings {
-    /// `None` until the first explicit choice: follow the operating system.
+    /// `None` is the obsidian war-room (the default). `Light` is parchment.
     pub theme: Option<ThemeChoice>,
     pub input: Option<String>,
     pub output: Option<String>,
@@ -534,7 +534,8 @@ pub fn normalize_relay(raw: &str) -> RelayEdit {
     }
 }
 
-/// Light or dark, from the operating system, when the user has not chosen.
+/// The operating system's light or dark appearance. The window itself
+/// defaults to obsidian until someone picks parchment.
 pub fn os_prefers_dark() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -699,6 +700,14 @@ mod tests {
         assert_eq!(back, s);
         let loose = GuiSettings::parse("# hi\nnope\ntheme=light\ninput=\nptt=yes\necho=off\n");
         assert_eq!(loose.theme, Some(ThemeChoice::Light));
+        assert_eq!(
+            GuiSettings::parse("theme=obsidian\n").theme,
+            Some(ThemeChoice::Dark)
+        );
+        assert_eq!(
+            GuiSettings::parse("theme=parchment\n").theme,
+            Some(ThemeChoice::Light)
+        );
         assert_eq!(loose.input, None);
         assert!(loose.ptt);
         assert!(!loose.echo_cancel);

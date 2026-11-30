@@ -9,8 +9,11 @@
 mod app;
 mod character;
 mod hotkey;
+mod look;
+mod png;
 mod session;
 mod sigil;
 pub mod state;
+mod theme;
 
 pub use app::run;

@@ -5,6 +5,10 @@
 #
 #   scripts/build-macos-app.sh
 #   scripts/build-macos-app.sh --dry-run
+#   scripts/build-macos-app.sh --zip-only
+#
+# --zip-only builds, signs, and zips, and does not copy anything into
+# /Applications. Use it when Sending.app is already running.
 #
 # Never signs ad hoc and never falls back to another identity. Installing
 # removes the old bundle and copies a new one (a new inode), so a running
@@ -24,9 +28,11 @@ PASSWORD_FILE="${SENDING_SIGN_PASSWORD_FILE:-$HOME/.grokbar-signing/.kcpass}"
 ZIP="${SENDING_APP_ZIP:-$HOME/.sending-merge/Sending-GUI-latest.zip}"
 
 dry=0
+zip_only=0
 for a in "$@"; do
     case "$a" in
     --dry-run) dry=1 ;;
+    --zip-only) zip_only=1 ;;
     -h | --help)
         sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
         exit 0
@@ -56,7 +62,11 @@ if [ "$dry" = 1 ]; then
     echo "    would unlock:  $KEYCHAIN (password from $PASSWORD_FILE)"
     echo "    would require: a code-signing identity named \"$IDENTITY\" in it (no ad-hoc fallback)"
     echo "    would sign:    target/Sending.app (binary, then the bundle; no hardened runtime)"
-    echo "    would install: /Applications/Sending.app (remove, then copy)"
+    if [ "$zip_only" = 1 ]; then
+        echo "    would install: (skipped, --zip-only)"
+    else
+        echo "    would install: /Applications/Sending.app (remove, then copy)"
+    fi
     echo "    would zip:     $ZIP"
     exit 0
 fi
@@ -88,21 +98,26 @@ sign "$APP"
 codesign --verify --strict --deep "$APP"
 codesign -dv "$APP" 2>&1 | grep -E '^(Identifier|Authority|Signature)' || true
 
-if [ ! -w /Applications ]; then
+if [ "$zip_only" = 1 ]; then
+    say "Skipping /Applications (--zip-only)."
+elif [ ! -w /Applications ]; then
     die "/Applications is not writable from this account. The signed app is at $APP"
+elif pgrep -f "/Applications/Sending.app/Contents/MacOS/sending-gui" >/dev/null 2>&1; then
+    die "Sending.app is running. Quit it, then run this again, or pass --zip-only. A running copy is not replaced."
+else
+    say "Installing /Applications/Sending.app..."
+    rm -rf /Applications/Sending.app
+    cp -R "$APP" /Applications/Sending.app
+    codesign --verify --strict --deep /Applications/Sending.app
 fi
-if pgrep -f "/Applications/Sending.app/Contents/MacOS/sending-gui" >/dev/null 2>&1; then
-    die "Sending.app is running. Quit it, then run this again. A running copy is not replaced."
-fi
-
-say "Installing /Applications/Sending.app..."
-rm -rf /Applications/Sending.app
-cp -R "$APP" /Applications/Sending.app
-codesign --verify --strict --deep /Applications/Sending.app
 
 say "Zipping $ZIP..."
 mkdir -p "$(dirname "$ZIP")"
 rm -f "$ZIP"
 ditto -c -k --keepParent "$APP" "$ZIP"
-say "Installed /Applications/Sending.app"
+if [ "$zip_only" = 1 ]; then
+    say "Left /Applications/Sending.app alone."
+else
+    say "Installed /Applications/Sending.app"
+fi
 say "Zip: $ZIP"

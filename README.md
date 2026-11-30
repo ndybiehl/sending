@@ -267,13 +267,19 @@ the files in `~/.local/bin` without disturbing a copy that is running.
 uses the same identity, party, character sheet, and relay as the terminal
 app, and the same protocol, so a window can call a terminal and the other
 way around. Echo cancellation, noise suppression, and automatic gain are on
-by default. Each one has a switch in the lobby and on the call screen.
+by default. Each one is a rune toggle in Settings and on the call screen.
 
-The first launch with no character asks for a name, ancestry, class, a
-drawn sigil, and an ink colour. That sheet is the same file the terminal
-uses. On a call, each person is a card with a live speaking meter. The Roll
-menu sends the result as an ordinary text line (if the send fails, the line
-stays on your screen and says so). Time spent on a call still grants XP.
+The window opens on an obsidian war-room. Parchment is the light theme in
+Settings, not the default. The first launch with no character walks through
+name, ancestry, class, a drawn sigil, and an ink colour, with a live preview.
+That sheet is the same file the terminal uses. On a call, each person is a
+portrait card with a speaking ring. The dice button plays the roll, then
+sends it as an ordinary text line (if the send fails, the line stays on your
+screen and says so). Time spent on a call still grants XP.
+
+`sending-gui --shots DIR` draws the lobby, each character step, a call, a
+dice roll, and Settings, and writes one PNG per screen. It does not open a
+microphone and it does not read or write your identity.
 
 Push to talk is the Space bar inside the window, or the Hold to talk button.
 A global key (Right Alt unless you pick another) is off until you turn it
