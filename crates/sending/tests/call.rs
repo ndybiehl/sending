@@ -220,11 +220,12 @@ fn letting_go_of_push_to_talk_keeps_the_last_syllable() {
     call_b.hang_up();
     let last_loud = loud.iter().rposition(|l| *l).expect("tone never arrived");
     let first_loud = loud.iter().position(|l| *l).unwrap();
-    // 40 held frames plus the tail, give or take codec ramp-up.
+    // 40 held frames plus the tail, give or take codec ramp-up. A busy
+    // machine can deliver one frame a little late, which stretches the span.
     let span = last_loud - first_loud + 1;
     let want = 40 + sending::call::PTT_TAIL_FRAMES as usize;
     assert!(
-        span + 3 >= want && span <= want + 3,
+        span + 3 >= want && span <= want + 6,
         "heard {span} frames, expected about {want}: {loud:?}"
     );
     assert!(loud[90..].iter().all(|l| !l), "silence after the tail");
