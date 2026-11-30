@@ -33,9 +33,13 @@ jobs:
             target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
-      - name: Linux deps (ALSA headers; Opus is vendored and built from source)
+      - name: Linux deps (ALSA, Opus via CMake, and the desktop window's Wayland/X11/GL libraries)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev cmake pkg-config
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev cmake pkg-config libssl-dev \
+            libwayland-dev libxcb1-dev libxkbcommon-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev libxinerama-dev libxfixes-dev
       - name: macOS deps
         if: runner.os == 'macOS'
         run: brew list cmake >/dev/null 2>&1 || brew install cmake
@@ -60,14 +64,27 @@ jobs:
         shell: bash
         run: |
           cd target/${{ matrix.target }}/release
-          (sha256sum sending sending-relay 2>/dev/null || shasum -a 256 sending sending-relay) | tee SHA256SUMS
+          (sha256sum sending sending-relay sending-gui 2>/dev/null || shasum -a 256 sending sending-relay sending-gui) | tee SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: sending-${{ matrix.target }}
           path: |
             target/${{ matrix.target }}/release/sending
             target/${{ matrix.target }}/release/sending-relay
+            target/${{ matrix.target }}/release/sending-gui
             target/${{ matrix.target }}/release/SHA256SUMS
+
+  windows:
+    name: Windows x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --all
 
   audit:
     name: Dependency audit

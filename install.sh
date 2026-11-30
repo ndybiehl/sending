@@ -4,7 +4,9 @@
 #   curl -fsSL https://raw.githubusercontent.com/ndybiehl/sending/main/install.sh | sh
 #
 # Builds from source (so you run exactly what is in the public repo) and puts
-# `sending` and `sending-relay` in ~/.local/bin. Run it again to update.
+# `sending`, `sending-gui`, and `sending-relay` in ~/.local/bin. Run it again
+# to update. Windows users: download the desktop zip from the GitHub releases
+# page instead of this script.
 # Nothing is installed system-wide except build tools your package manager
 # provides (on Linux it may ask for your password for that step).
 #
@@ -41,7 +43,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 os=$(uname -s)
 case "$os" in
 Darwin | Linux) ;;
-*) die "Sending runs on macOS and Linux only." ;;
+*) die "This installer builds on macOS and Linux. On Windows, download the desktop zip from https://github.com/ndybiehl/sending/releases" ;;
 esac
 
 # ---------------------------------------------------------------- tools ---
@@ -74,6 +76,10 @@ else
         if have pkg-config && ! pkg-config --exists alsa 2>/dev/null; then
             missing="$missing alsa-headers"
         fi
+        # The desktop window (glow) links Wayland or X11, plus OpenGL.
+        if have pkg-config && ! pkg-config --exists x11 wayland-client 2>/dev/null; then
+            missing="$missing gui"
+        fi
     fi
     if [ -n "$missing" ]; then
         say "Installing build tools:$missing"
@@ -84,17 +90,26 @@ else
         fi
         if have apt-get; then
             $SUDO apt-get update -qq
-            $SUDO apt-get install -y -qq build-essential cmake pkg-config libasound2-dev git curl
+            $SUDO apt-get install -y -qq build-essential cmake pkg-config libasound2-dev libssl-dev \
+                libwayland-dev libxcb1-dev libxkbcommon-dev libx11-dev libxcursor-dev \
+                libxrandr-dev libxi-dev libgl1-mesa-dev libxinerama-dev libxfixes-dev git curl
         elif have dnf; then
-            $SUDO dnf install -y -q gcc gcc-c++ make cmake pkgconf-pkg-config alsa-lib-devel git curl
+            $SUDO dnf install -y -q gcc gcc-c++ make cmake pkgconf-pkg-config alsa-lib-devel openssl-devel \
+                wayland-devel libxcb-devel libxkbcommon-devel libX11-devel libXcursor-devel \
+                libXrandr-devel libXi-devel mesa-libGL-devel libXinerama-devel libXfixes-devel git curl
         elif have pacman; then
-            $SUDO pacman -S --needed --noconfirm base-devel cmake pkgconf alsa-lib git curl
+            $SUDO pacman -S --needed --noconfirm base-devel cmake pkgconf alsa-lib openssl \
+                wayland libxcb libxkbcommon libx11 libxcursor libxrandr libxi mesa libxinerama libxfixes git curl
         elif have zypper; then
-            $SUDO zypper --non-interactive install gcc gcc-c++ make cmake pkg-config alsa-devel git curl
+            $SUDO zypper --non-interactive install gcc gcc-c++ make cmake pkg-config alsa-devel libopenssl-devel \
+                wayland-devel libxcb-devel libxkbcommon-devel libX11-devel libXcursor-devel \
+                libXrandr-devel libXi-devel Mesa-libGL-devel libXinerama-devel libXfixes-devel git curl
         elif have apk; then
-            $SUDO apk add build-base cmake pkgconf alsa-lib-dev git curl
+            $SUDO apk add build-base cmake pkgconf alsa-lib-dev openssl-dev \
+                wayland-dev libxcb-dev libxkbcommon-dev libx11-dev libxcursor-dev \
+                libxrandr-dev libxi-dev mesa-dev libxinerama-dev libxfixes-dev git curl
         else
-            die "Please install a C compiler, cmake, pkg-config, git and the ALSA development headers, then run this again."
+            die "Please install a C compiler, cmake, pkg-config, git, the ALSA headers, and the X11/OpenGL headers, then run this again."
         fi
     fi
 fi
@@ -136,7 +151,7 @@ if [ "$RELAY_ONLY" = 1 ]; then
     progs="sending-relay"
 else
     cargo build --release --locked --quiet
-    progs="sending sending-relay"
+    progs="sending sending-relay sending-gui"
 fi
 mkdir -p "$BIN"
 # Replace (not overwrite) so macOS never runs a binary with a stale signature.
@@ -190,8 +205,16 @@ if [ "$RELAY_ONLY" = 1 ]; then
     exit 0
 fi
 
+if [ "$os" = Linux ]; then
+    deskdir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    mkdir -p "$deskdir"
+    sed "s|^Exec=.*|Exec=$BIN/sending-gui|" "$SRC/packaging/sending-gui.desktop" \
+        >"$deskdir/sending-gui.desktop"
+fi
+
 echo
 say "Sending $("$BIN/sending" --version | awk '{print $2}') is installed."
+echo "    Desktop window: $BIN/sending-gui"
 if [ "$on_path" = no ]; then
     echo "    Open a NEW terminal window, then paste the 'sending join ...' line you were sent."
     echo "    (Or right now, in this window: $BIN/sending join '...')"
@@ -199,3 +222,4 @@ else
     echo "    Now paste the 'sending join ...' line you were sent."
 fi
 echo "    The first call asks for microphone access for your terminal app."
+echo "    The desktop window asks for the microphone once, for Sending itself."

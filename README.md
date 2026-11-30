@@ -240,10 +240,13 @@ vendored source).
 ```sh
 # macOS
 brew install cmake            # plus Rust from rustup.rs or `brew install rust`
-# Debian/Ubuntu
-sudo apt install build-essential cmake pkg-config libasound2-dev
+# Debian/Ubuntu (ALSA for the terminal app; X11/GL for the desktop window)
+sudo apt install build-essential cmake pkg-config libasound2-dev libssl-dev \
+  libxcb1-dev libxkbcommon-dev libx11-dev libxcursor-dev libxrandr-dev \
+  libxi-dev libgl1-mesa-dev libxinerama-dev libxfixes-dev
 # Fedora
-sudo dnf install gcc cmake pkgconf alsa-lib-devel
+sudo dnf install gcc cmake pkgconf alsa-lib-devel openssl-devel libxcb-devel \
+  libxkbcommon-devel libX11-devel mesa-libGL-devel
 
 cargo build --release --locked
 ./target/release/sending --help
@@ -253,10 +256,39 @@ Run two copies on one machine with separate identities:
 `sending --home /tmp/a ...` and `sending --home /tmp/b ...`.
 
 On your own Mac, `scripts/build-macos-local.sh [--install]` builds and signs
-with one stable local code-signing certificate (never ad hoc), so the
-signature is the same on every rebuild; `--install` replaces the files in
-`~/.local/bin` without disturbing a copy that is running. `--dry-run` shows
-what it would do.
+the terminal programs with one stable local code-signing certificate (never
+ad hoc), so the signature is the same on every rebuild; `--install` replaces
+the files in `~/.local/bin` without disturbing a copy that is running.
+`--dry-run` shows what it would do.
+
+### Desktop window
+
+`sending-gui` is the same calls in a window (macOS, Windows, and Linux). It
+uses the same identity, party, and relay as the terminal app, and the same
+protocol, so a window can call a terminal and the other way around. Push to
+talk is the Space bar inside the window, or the Hold to talk button. There
+is no global hotkey. The window does not receive files; an offer is declined
+so the other person is not left waiting.
+
+```sh
+cargo build --release --locked -p sending-gui
+./target/release/sending-gui
+```
+
+On a Mac, `scripts/build-macos-app.sh` builds it, signs it with that same
+local certificate (no hardened runtime, microphone only), and installs
+`/Applications/Sending.app`. Quit the app first. The script does not replace
+a running copy.
+
+Windows and Linux builds are published from GitHub Actions (`.github/workflows/gui.yml`)
+on a `v*` tag or a manual run: a zip of `sending-gui.exe`, and a `.tar.gz`
+with the Linux binary plus `sending-gui.desktop`. The macOS artifact from CI
+is an unsigned bundle. The signed app is the one `build-macos-app.sh` makes
+on your Mac.
+
+Settings for the window (theme, devices, push to talk, noise reduction, echo
+cancel) are stored in `gui.txt` next to `identity.key`. The relay stays in
+`relay.txt`, shared with the terminal.
 
 To try the app without any audio device (no microphone permission, nothing
 played), set `SENDING_FAKE_AUDIO=1`: the "microphone" sends a quiet tone and
@@ -306,6 +338,7 @@ libopus. Fully hermetic builds (e.g. Nix) are on the roadmap.
 - [x] **Push-to-talk by default**, with your choice of key (`sending ptt-key`).
 - [x] **Group calls:** party members call the host and join the same call
       (up to 13); per-speaker mixing, who's-talking list, group messages.
+- [x] **Desktop window:** `sending-gui` on macOS, Windows, and Linux (same protocol as the terminal).
 - [ ] **M3:** signed release binaries, Nix build.
 
 Speakers work: echo cancellation is on by default (`e` toggles it during a

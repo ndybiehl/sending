@@ -1,0 +1,30 @@
+[package]
+name = "sending-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "sending_gui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sending-gui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+egui = "0.33.3"
+# 0.33 is the newest eframe that still builds on this repo's Rust 1.88 pin.
+# glow (not wgpu) so Linux CI only needs the usual X11/Wayland libraries.
+eframe = { version = "0.33.3", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+] }
+sending = { path = "../sending" }
+sending-proto = { path = "../sending-proto" }
+zeroize = "1.9.2"

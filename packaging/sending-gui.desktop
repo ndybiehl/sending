@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Sending
+Comment=Private voice calls
+Exec=sending-gui
+Icon=audio-input-microphone
+Terminal=false
+Categories=Network;AudioVideo;
+StartupWMClass=sending-gui

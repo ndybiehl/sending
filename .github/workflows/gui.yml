@@ -1,0 +1,100 @@
+name: Desktop app
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  SOURCE_DATE_EPOCH: "1700000000"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  windows:
+    name: Windows x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build
+        run: cargo build --locked --release -p sending-gui
+      - name: Zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path target/release/sending-gui.exe -DestinationPath dist/sending-gui-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sending-gui-windows-x86_64
+          path: dist/sending-gui-windows-x86_64.zip
+
+  linux:
+    name: Linux x86_64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev cmake pkg-config libssl-dev \
+            libwayland-dev libxcb1-dev libxkbcommon-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev libxinerama-dev libxfixes-dev
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build
+        run: cargo build --locked --release -p sending-gui
+      - name: Package
+        run: |
+          mkdir -p dist/sending-gui
+          cp target/release/sending-gui dist/sending-gui/sending-gui
+          cp packaging/sending-gui.desktop dist/sending-gui/sending-gui.desktop
+          tar -C dist -czf dist/sending-gui-linux-x86_64.tar.gz sending-gui
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sending-gui-linux-x86_64
+          path: dist/sending-gui-linux-x86_64.tar.gz
+
+  macos:
+    name: macOS unsigned app
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: CMake
+        run: brew list cmake >/dev/null 2>&1 || brew install cmake
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build
+        run: cargo build --locked --release -p sending-gui
+      - name: Unsigned app bundle
+        run: |
+          mkdir -p dist
+          scripts/assemble-macos-app.sh target/release/sending-gui dist/Sending.app
+          tar -C dist -czf dist/Sending-macOS-unsigned.tar.gz Sending.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sending-gui-macos-unsigned
+          path: dist/Sending-macOS-unsigned.tar.gz
+
+  release:
+    name: GitHub release
+    needs: [windows, linux, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/sending-gui-windows-x86_64.zip
+            dist/sending-gui-linux-x86_64.tar.gz
+            dist/Sending-macOS-unsigned.tar.gz

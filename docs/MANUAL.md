@@ -964,13 +964,13 @@ the threat model in the [README](../README.md).
 
 ## Known limits
 
-- There is no iPhone or iOS app. Sending runs on macOS and Linux only.
-- The app runs full-screen in a terminal; there is no separate window.
+- There is no iPhone or iOS app. The terminal app runs on macOS and Linux. The desktop window also runs on Windows.
+- The terminal app runs full-screen in a terminal. `sending-gui` is a separate window on macOS, Windows, and Linux.
 - Prebuilt, signed release binaries are not published yet.
 - Hole punching through your relay works through most home routers, but not
   when both sides are behind "symmetric" NATs (many mobile and carrier
   networks); the call then simply stays on the relay.
-- Windows is not supported.
+- The terminal build is macOS and Linux. On Windows, use the desktop app.
 
 Planned next: richer graphics in the terminal, a global push-to-talk key,
 and signed release binaries.

@@ -1,0 +1,13 @@
+//! Desktop window for Sending.
+//!
+//! The call itself is the same engine and the same protocol 2 wire format as
+//! the terminal app. This crate only draws the window and drives that engine.
+//! egui/eframe is the UI: one Rust toolkit that builds on macOS, Windows, and
+//! Linux, and that uses the screen's own scale so type stays sharp on Retina
+//! and other high-density displays.
+
+mod app;
+mod session;
+pub mod state;
+
+pub use app::run;

@@ -1,0 +1,8 @@
+# RUSTSEC-2026-0620 is an AVX-512 bug in curve25519-dalek's Edwards and
+# Ristretto scalar multiplication. Sending uses 4.1.3 through snow for
+# X25519 (Noise). That version only enables the AVX-512 backend on nightly,
+# and the X25519 path is not affected. Release and CI builds use the stable
+# toolchain in rust-toolchain.toml. Moving to 5.1.0 waits on a snow release
+# that depends on it, without a protocol change.
+[advisories]
+ignore = ["RUSTSEC-2026-0620"]

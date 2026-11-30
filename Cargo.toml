@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/sending-proto", "crates/sending", "crates/sending-relay"]
+members = [
+    "crates/sending-proto",
+    "crates/sending",
+    "crates/sending-relay",
+    "crates/sending-gui",
+]
 
 [workspace.package]
 version = "0.2.0"
