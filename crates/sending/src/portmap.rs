@@ -182,26 +182,75 @@ pub fn open_in_background(port: u16) -> Background {
 pub fn gateway() -> Option<Ipv4Addr> {
     #[cfg(target_os = "linux")]
     {
-        let table = std::fs::read_to_string("/proc/net/route").ok()?;
-        for line in table.lines().skip(1) {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() > 2 && f[1] == "00000000" {
-                let g = u32::from_str_radix(f[2], 16).ok()?;
-                return Some(Ipv4Addr::from(g.to_le_bytes()));
-            }
-        }
+        linux_gateway()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_gateway()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_gateway()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
         None
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let out = std::process::Command::new("/sbin/route")
-            .args(["-n", "get", "default"])
-            .output()
-            .ok()?;
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("gateway:")?.trim().parse().ok())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_gateway() -> Option<Ipv4Addr> {
+    let table = std::fs::read_to_string("/proc/net/route").ok()?;
+    for line in table.lines().skip(1) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() > 2 && f[1] == "00000000" {
+            let g = u32::from_str_radix(f[2], 16).ok()?;
+            return Some(Ipv4Addr::from(g.to_le_bytes()));
+        }
     }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn macos_gateway() -> Option<Ipv4Addr> {
+    let out = std::process::Command::new("/sbin/route")
+        .args(["-n", "get", "default"])
+        .output()
+        .ok()?;
+    parse_bsd_gateway(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_gateway() -> Option<Ipv4Addr> {
+    let out = std::process::Command::new("route")
+        .args(["print", "-4"])
+        .output()
+        .ok()?;
+    parse_windows_route(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `route -n get default` on macOS prints `gateway: 192.168.1.1`.
+pub fn parse_bsd_gateway(text: &str) -> Option<Ipv4Addr> {
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("gateway:")?.trim().parse().ok())
+}
+
+/// `route print -4` on Windows. Several default routes: the lowest metric wins.
+pub fn parse_windows_route(text: &str) -> Option<Ipv4Addr> {
+    let mut best: Option<(u32, Ipv4Addr)> = None;
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() >= 5 && f[0] == "0.0.0.0" && f[1] == "0.0.0.0" {
+            let Ok(gw) = f[2].parse::<Ipv4Addr>() else {
+                continue;
+            };
+            let metric: u32 = f[4].parse().unwrap_or(u32::MAX);
+            if best.map(|(m, _)| metric < m).unwrap_or(true) {
+                best = Some((metric, gw));
+            }
+        }
+    }
+    best.map(|(_, gw)| gw)
 }
 
 // ------------------------------------------------------------ NAT-PMP ---
@@ -474,6 +523,22 @@ fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_gateway_tables() {
+        let bsd = "   route to: default\n   gateway: 192.168.1.1\n";
+        assert_eq!(parse_bsd_gateway(bsd), Some("192.168.1.1".parse().unwrap()));
+        let win = "\
+Network Destination        Netmask          Gateway       Interface  Metric
+          0.0.0.0          0.0.0.0         10.0.0.1         10.0.0.5     50
+          0.0.0.0          0.0.0.0      192.168.1.1      192.168.1.9     25
+";
+        assert_eq!(
+            parse_windows_route(win),
+            Some("192.168.1.1".parse().unwrap())
+        );
+        assert_eq!(parse_windows_route("no table here"), None);
+    }
 
     #[test]
     fn parses_router_xml_and_urls() {

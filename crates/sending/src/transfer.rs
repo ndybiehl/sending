@@ -20,7 +20,6 @@ use sending_proto::session::Connection;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -607,7 +606,7 @@ impl Transfers {
         inc.last_heard = Instant::now();
         if !inc.got[index as usize] {
             let n = chunk_len(inc.size, index);
-            if let Err(e) = file.write_all_at(&data[..n], index as u64 * CHUNK as u64) {
+            if let Err(e) = write_all_at(file, &data[..n], index as u64 * CHUNK as u64) {
                 let inc = st.incoming.remove(&id).unwrap();
                 remember(&mut st.refused_in, id);
                 let name = inc.name.clone();
@@ -941,24 +940,94 @@ fn hash_file(file: &mut File) -> io::Result<(u64, [u8; HASH_LEN])> {
 fn read_chunk(o: &Outgoing, c: u32, id: u32) -> Option<FileMsg> {
     let n = chunk_len(o.size, c);
     let mut data = vec![0u8; n];
-    o.file
-        .read_exact_at(&mut data, c as u64 * CHUNK as u64)
-        .ok()?;
+    read_exact_at(&o.file, &mut data, c as u64 * CHUNK as u64).ok()?;
     Some(FileMsg::Chunk { id, index: c, data })
 }
 
+/// Read exactly `buf` at `offset` without moving the file cursor. Unix has
+/// this on `FileExt`; Windows has `seek_read`, which also leaves the cursor.
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut buf = buf;
+        let mut offset = offset;
+        while !buf.is_empty() {
+            match file.seek_read(buf, offset) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read")),
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, buf, offset);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "positional read",
+        ))
+    }
+}
+
+/// Write all of `data` at `offset` without moving the file cursor.
+fn write_all_at(file: &File, data: &[u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(data, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut data = data;
+        let mut offset = offset;
+        while !data.is_empty() {
+            match file.seek_write(data, offset) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short write")),
+                Ok(n) => {
+                    data = &data[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, data, offset);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "positional write",
+        ))
+    }
+}
+
 fn create_part(dir: &Path, id: u32) -> io::Result<(File, PathBuf)> {
-    use std::os::unix::fs::OpenOptionsExt;
     fs::create_dir_all(dir)?;
     for n in 0..1000u32 {
         let p = dir.join(format!(".{}-incoming-{id}-{n}.part", crate::APP_NAME));
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&p)
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        // Owner-only on Unix. Windows ACLs stay the default for this folder.
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&p) {
             Ok(f) => return Ok((f, p)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
