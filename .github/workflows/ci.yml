@@ -84,7 +84,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
-        run: cargo test --locked --all
+        # One test at a time. Punch tests share localhost UDP, and the
+        # old-client notice is one process-wide value. A parallel run on
+        # this runner drops packets and records the wrong caller.
+        run: cargo test --locked --all -- --test-threads=1
 
   audit:
     name: Dependency audit
