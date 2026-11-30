@@ -158,29 +158,34 @@ mod platform {
 
     fn open() -> Option<X> {
         unsafe {
-            let name = CStr::from_bytes_with_nul(b"libX11.so.6\0").ok()?;
-            let handle = dlopen(name.as_ptr(), RTLD_LAZY);
+            let handle = dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY);
             if handle.is_null() {
                 return None;
             }
-            let sym = |bytes: &[u8]| {
-                let c = CStr::from_bytes_with_nul(bytes).ok()?;
-                let p = dlsym(handle, c.as_ptr());
+            let sym = |name: &CStr| {
+                let p = dlsym(handle, name.as_ptr());
                 if p.is_null() {
                     None
                 } else {
                     Some(p)
                 }
             };
-            let init: Option<unsafe extern "C" fn() -> c_int> =
-                sym(b"XInitThreads\0").map(|p| std::mem::transmute(p));
-            if let Some(init) = init {
+            if let Some(p) = sym(c"XInitThreads") {
+                let init = std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> c_int>(p);
                 init();
             }
-            let open_display: unsafe extern "C" fn(*const c_char) -> *mut c_void =
-                std::mem::transmute(sym(b"XOpenDisplay\0")?);
-            let query = std::mem::transmute(sym(b"XQueryKeymap\0")?);
-            let keycode = std::mem::transmute(sym(b"XKeysymToKeycode\0")?);
+            let open_display = std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(*const c_char) -> *mut c_void,
+            >(sym(c"XOpenDisplay")?);
+            let query = std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(*mut c_void, *mut u8) -> c_int,
+            >(sym(c"XQueryKeymap")?);
+            let keycode = std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(*mut c_void, c_ulong) -> u8,
+            >(sym(c"XKeysymToKeycode")?);
             let display = open_display(std::ptr::null());
             if display.is_null() {
                 return None;
