@@ -264,11 +264,30 @@ the files in `~/.local/bin` without disturbing a copy that is running.
 ### Desktop window
 
 `sending-gui` is the same calls in a window (macOS, Windows, and Linux). It
-uses the same identity, party, and relay as the terminal app, and the same
-protocol, so a window can call a terminal and the other way around. Push to
-talk is the Space bar inside the window, or the Hold to talk button. There
-is no global hotkey. The window does not receive files; an offer is declined
-so the other person is not left waiting.
+uses the same identity, party, character sheet, and relay as the terminal
+app, and the same protocol, so a window can call a terminal and the other
+way around. Echo cancellation, noise suppression, and automatic gain are on
+by default. Each one has a switch in the lobby and on the call screen.
+
+The first launch with no character asks for a name, ancestry, class, a
+drawn sigil, and an ink colour. That sheet is the same file the terminal
+uses. On a call, each person is a card with a live speaking meter. The Roll
+menu sends the result as an ordinary text line (if the send fails, the line
+stays on your screen and says so). Time spent on a call still grants XP.
+
+Push to talk is the Space bar inside the window, or the Hold to talk button.
+A global key (Right Alt unless you pick another) is off until you turn it
+on. It only reads whether that key is down. It does not take the key away
+from other apps, and it does not ask macOS for Accessibility or Input
+Monitoring. If the system hides that read, Space inside the window still
+works. On Linux the global key needs an X11 display (including XWayland).
+A pure Wayland session keeps using Space in the window.
+
+An incoming file asks you to accept or decline it, and which folder to save
+into. The folder has to exist already. Leave it blank to use Downloads.
+
+Sound cues (a roll, a level-up, an incoming file) are off until you turn
+them on.
 
 ```sh
 cargo build --release --locked -p sending-gui
@@ -286,8 +305,9 @@ with the Linux binary plus `sending-gui.desktop`. The macOS artifact from CI
 is an unsigned bundle. The signed app is the one `build-macos-app.sh` makes
 on your Mac.
 
-Settings for the window (theme, devices, push to talk, noise reduction, echo
-cancel) are stored in `gui.txt` next to `identity.key`. The relay stays in
+Settings for the window (theme, devices, echo cancel, noise suppression,
+automatic gain, push to talk, sound cues, the global key, and the save
+folder) are stored in `gui.txt` next to `identity.key`. The relay stays in
 `relay.txt`, shared with the terminal.
 
 To try the app without any audio device (no microphone permission, nothing
@@ -329,7 +349,8 @@ libopus. Fully hermetic builds (e.g. Nix) are on the roadmap.
       work without headphones; band-limited (windowed-sinc) resampling.
 - [x] **Mouse:** every on-screen key is a clickable button; click the MIC/SOUND
       bars; click a friend to choose and call.
-- [ ] **M2:** richer graphics in the terminal, global push-to-talk hotkey.
+- [x] **Global push-to-talk in the window** (opt-in, off by default; see Desktop window).
+- [ ] **M2:** richer graphics in the terminal.
 - [x] **Passphrase:** `sending passphrase` seals the identity key
       (Argon2id 64 MiB + ChaCha20-Poly1305).
 - [x] **Relay rendezvous:** run your own relay (one install line on a

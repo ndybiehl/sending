@@ -1,17 +1,20 @@
 //! Background call: the same connect, accept, and audio path as the terminal,
 //! without a terminal. The window only reads [`Snapshot`] and sends commands.
 
-use crate::state::{self, CallFlags, PersonLevel, Screen, WaitingKind};
+use crate::state::{self, CallFlags, Offer, PersonLevel, Screen, WaitingKind};
 use sending::call::{Call, CallEvent, Controls, Door};
 use sending::config::{Contact, Home, JoinCode};
-use sending::hero::{self, Hero};
+use sending::cue::Cue;
+use sending::hero::{self, Hero, PeerCard};
 use sending::table::{self, CallSettings, HostSetup};
+use sending::transfer::{self, Progress};
 use sending::tui::clean;
 use sending::{audio, portmap};
 use sending_proto::identity::{join_digest, Identity, Invite, JoinDigest, PublicId};
 use sending_proto::relay::{join_room, room_id};
 use sending_proto::session::{Connection, Handshakes, RelayRooms, Route, SessionError};
 use sending_proto::DEFAULT_PORT;
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +39,18 @@ pub struct Snapshot {
     pub ptt: bool,
     pub elapsed: Duration,
     pub show_people: bool,
+    /// Big word on the call and waiting pages ("Casting", "Attuning").
+    pub flavor: String,
+    pub faces: Vec<state::Face>,
+    pub chat: Vec<String>,
+    pub offer: Option<Offer>,
+    pub transfers: Vec<String>,
+    /// Bumps when a chime should play. The window remembers the last value.
+    pub chime: u64,
+    pub chime_kind: Cue,
+    pub echo: bool,
+    pub denoise: bool,
+    pub agc: bool,
 }
 
 impl Default for Snapshot {
@@ -55,6 +70,16 @@ impl Default for Snapshot {
             ptt: true,
             elapsed: Duration::ZERO,
             show_people: false,
+            flavor: String::new(),
+            faces: Vec::new(),
+            chat: Vec::new(),
+            offer: None,
+            transfers: Vec::new(),
+            chime: 0,
+            chime_kind: Cue::Dice,
+            echo: true,
+            denoise: true,
+            agc: true,
         }
     }
 }
@@ -73,6 +98,9 @@ pub struct Job {
     pub hero_name: String,
     pub have_hero: bool,
     pub roll: u32,
+    pub sigil: u8,
+    pub ink: [u8; 3],
+    pub blurb: String,
 }
 
 enum Cmd {
@@ -80,6 +108,14 @@ enum Cmd {
     Mute(bool),
     Deafen(bool),
     Talk(bool),
+    Echo(bool),
+    Denoise(bool),
+    Agc(bool),
+    Ptt(bool),
+    Say(String),
+    Accept { leg: u8, id: u32 },
+    Decline { leg: u8, id: u32 },
+    SaveTo(PathBuf),
     Cancel,
     Leave,
     Shutdown,
@@ -152,6 +188,38 @@ impl Session {
         let _ = self.tx.send(Cmd::Talk(on));
     }
 
+    pub fn set_echo(&self, on: bool) {
+        let _ = self.tx.send(Cmd::Echo(on));
+    }
+
+    pub fn set_denoise(&self, on: bool) {
+        let _ = self.tx.send(Cmd::Denoise(on));
+    }
+
+    pub fn set_agc(&self, on: bool) {
+        let _ = self.tx.send(Cmd::Agc(on));
+    }
+
+    pub fn set_ptt(&self, on: bool) {
+        let _ = self.tx.send(Cmd::Ptt(on));
+    }
+
+    pub fn say(&self, text: String) {
+        let _ = self.tx.send(Cmd::Say(text));
+    }
+
+    pub fn accept_offer(&self, leg: u8, id: u32) {
+        let _ = self.tx.send(Cmd::Accept { leg, id });
+    }
+
+    pub fn decline_offer(&self, leg: u8, id: u32) {
+        let _ = self.tx.send(Cmd::Decline { leg, id });
+    }
+
+    pub fn set_save_dir(&self, dir: PathBuf) {
+        let _ = self.tx.send(Cmd::SaveTo(dir));
+    }
+
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.leave.store(true, Ordering::Relaxed);
@@ -211,20 +279,32 @@ fn run_job(shared: &Shared, job: Job) {
         JobIntent::Wait { only } => run_wait(shared, &job, only.as_deref()),
     };
     if let Err(message) = err {
-        show_ended(shared, &message);
+        show_ended(shared, &message, "", false);
     }
 }
 
-fn show_ended(shared: &Shared, message: &str) {
+fn show_ended(shared: &Shared, message: &str, reward: &str, leveled: bool) {
     let mut snap = lock_snap(&shared.snap);
+    let chime = if leveled {
+        snap.chime.wrapping_add(1)
+    } else {
+        snap.chime
+    };
     snap.screen = Screen::Ended;
     snap.headline = "CALL ENDED".into();
+    snap.flavor = "The circle closes".into();
     snap.detail = message.to_string();
-    snap.note.clear();
+    snap.note = reward.to_string();
     snap.mic = 0.0;
     snap.speaker = 0.0;
     snap.people.clear();
+    snap.faces.clear();
+    snap.offer = None;
     snap.show_people = false;
+    snap.chime = chime;
+    if leveled {
+        snap.chime_kind = Cue::Level;
+    }
 }
 
 fn lock_snap(snap: &Mutex<Snapshot>) -> std::sync::MutexGuard<'_, Snapshot> {
@@ -249,6 +329,7 @@ fn publish_wait(shared: &Shared, kind: WaitingKind, detail: &str, note: &str, el
     let mut snap = lock_snap(&shared.snap);
     snap.screen = Screen::Waiting;
     snap.headline = kind.headline().into();
+    snap.flavor = kind.flavor().into();
     snap.detail = detail.to_string();
     snap.note = note.to_string();
     snap.elapsed = elapsed;
@@ -456,7 +537,7 @@ fn run_call(shared: &Shared, job: &Job, who: &str) -> Result<(), String> {
         line = out.line;
         match out.end {
             End::Done(message) | End::Left(message) => {
-                show_ended(shared, &message);
+                show_ended(shared, &message, &out.reward, out.leveled);
                 return Ok(());
             }
             End::Lost => {}
@@ -759,7 +840,7 @@ fn run_wait(shared: &Shared, job: &Job, only: Option<&str>) -> Result<(), String
         let name = out.name;
         match out.end {
             End::Done(message) | End::Left(message) => {
-                show_ended(shared, &message);
+                show_ended(shared, &message, &out.reward, out.leveled);
                 return Ok(());
             }
             End::Lost => {}
@@ -812,6 +893,44 @@ struct LiveOut {
     end: End,
     line: Line,
     name: String,
+    reward: String,
+    leveled: bool,
+}
+
+fn stopped(end: End, line: Line, name: String) -> LiveOut {
+    LiveOut {
+        end,
+        line,
+        name,
+        reward: String::new(),
+        leveled: false,
+    }
+}
+
+/// Chat lines, the file waiting for an answer, and the chime counter.
+struct Hud {
+    chat: VecDeque<String>,
+    offer: Option<Offer>,
+    chime: u64,
+    chime_kind: Cue,
+}
+
+impl Hud {
+    fn push(&mut self, line: String) {
+        let line = clean(&line);
+        if line.is_empty() {
+            return;
+        }
+        self.chat.push_back(line);
+        while self.chat.len() > 12 {
+            self.chat.pop_front();
+        }
+    }
+
+    fn ring(&mut self, kind: Cue) {
+        self.chime = self.chime.wrapping_add(1);
+        self.chime_kind = kind;
+    }
 }
 
 struct Book {
@@ -819,6 +938,7 @@ struct Book {
     new_contact: Option<Invite>,
     pending: Vec<(u8, PublicId)>,
     notes: Vec<String>,
+    cards: Vec<PeerCard>,
 }
 
 impl Book {
@@ -839,6 +959,17 @@ impl Book {
     }
 
     fn on_card(&mut self, raw: &str, name: &mut String) {
+        if let Some(card) = PeerCard::parse(raw) {
+            if let Some(slot) = self
+                .cards
+                .iter_mut()
+                .find(|c| c.name.eq_ignore_ascii_case(&card.name))
+            {
+                *slot = card;
+            } else {
+                self.cards.push(card);
+            }
+        }
         let Some(invite) = self.new_contact.clone() else {
             return;
         };
@@ -930,6 +1061,7 @@ fn run_live(mut inn: LiveIn<'_>, conn: Connection) -> LiveOut {
     controls
         .echo_cancel
         .store(inn.job.settings.echo_cancel, Ordering::Relaxed);
+    controls.agc.store(inn.job.settings.agc, Ordering::Relaxed);
     *controls.card.lock().unwrap_or_else(|e| e.into_inner()) = Some(inn.job.card.clone());
 
     let (tx, rx) = mpsc::sync_channel(16);
@@ -937,11 +1069,7 @@ fn run_live(mut inn: LiveIn<'_>, conn: Connection) -> LiveOut {
         Ok(mic) => mic,
         Err(e) => {
             let _ = conn.send_bye();
-            return LiveOut {
-                end: End::Done(format!("No microphone: {e}")),
-                line: inn.line,
-                name: inn.name,
-            };
+            return stopped(End::Done(format!("No microphone: {e}")), inn.line, inn.name);
         }
     };
     let save_dir = inn
@@ -957,11 +1085,7 @@ fn run_live(mut inn: LiveIn<'_>, conn: Connection) -> LiveOut {
         Ok(built) => built,
         Err(message) => {
             drop(mic);
-            return LiveOut {
-                end: End::Done(message),
-                line: inn.line,
-                name: inn.name,
-            };
+            return stopped(End::Done(message), inn.line, inn.name);
         }
     };
     let door_thread = built.door;
@@ -980,11 +1104,7 @@ fn run_live(mut inn: LiveIn<'_>, conn: Connection) -> LiveOut {
         Err(e) => {
             drop(mic);
             close_call(call, door_thread);
-            return LiveOut {
-                end: End::Done(format!("No speaker: {e}")),
-                line: inn.line,
-                name: inn.name,
-            };
+            return stopped(End::Done(format!("No speaker: {e}")), inn.line, inn.name);
         }
     };
 
@@ -993,12 +1113,18 @@ fn run_live(mut inn: LiveIn<'_>, conn: Connection) -> LiveOut {
         new_contact: inn.new_contact.take(),
         pending: Vec::new(),
         notes: Vec::new(),
+        cards: Vec::new(),
     };
     let mut meters = Meters::default();
-    let mut last_text = String::new();
+    let mut hud = Hud {
+        chat: VecDeque::new(),
+        offer: None,
+        chime: 0,
+        chime_kind: Cue::Dice,
+    };
     let end = loop {
         let asked = inn.shared.leave.load(Ordering::Relaxed)
-            || apply_cmds(&inn.shared.cmds, &controls, &mut inn.line);
+            || apply_cmds(&inn.shared.cmds, &controls, &mut inn.line, &call, &mut hud);
         if asked {
             break End::Left("You left the call.".into());
         }
@@ -1011,9 +1137,19 @@ fn run_live(mut inn: LiveIn<'_>, conn: Connection) -> LiveOut {
             inn.host.as_deref_mut(),
             inn.job,
             &mut inn.name,
-            &mut last_text,
+            &mut hud,
         ) {
             break end;
+        }
+        if hud.offer.is_none() {
+            if let Some((leg, offer)) = call.pending_offers().into_iter().next() {
+                hud.offer = Some(Offer {
+                    leg,
+                    id: offer.id,
+                    name: clean(&offer.name),
+                    size: offer.size,
+                });
+            }
         }
         book.flush(&call);
         meters.update(&call, &controls, &inn.name);
@@ -1026,7 +1162,8 @@ fn run_live(mut inn: LiveIn<'_>, conn: Connection) -> LiveOut {
                 name: &inn.name,
                 meters: &meters,
                 book: &book,
-                last_text: &last_text,
+                hud: &hud,
+                job: inn.job,
                 elapsed: started.elapsed(),
             },
         );
@@ -1034,7 +1171,7 @@ fn run_live(mut inn: LiveIn<'_>, conn: Connection) -> LiveOut {
     };
 
     book.finish();
-    bank_xp(inn.job, started.elapsed(), inn.rejoined);
+    let (reward, leveled) = bank_xp(inn.job, started.elapsed(), inn.rejoined);
     drop(mic);
     drop(speaker);
     close_call(call, door_thread);
@@ -1042,6 +1179,8 @@ fn run_live(mut inn: LiveIn<'_>, conn: Connection) -> LiveOut {
         end,
         line: inn.line,
         name: inn.name,
+        reward,
+        leveled,
     }
 }
 
@@ -1174,7 +1313,13 @@ fn door_loop(
 
 /// Apply mute, sound, and talk. A leave, cancel, or shutdown returns true
 /// and is not treated as a dropped line (that would redial).
-fn apply_cmds(cmds: &Receiver<Cmd>, controls: &Controls, line: &mut Line) -> bool {
+fn apply_cmds(
+    cmds: &Receiver<Cmd>,
+    controls: &Controls,
+    line: &mut Line,
+    call: &Call,
+    hud: &mut Hud,
+) -> bool {
     let mut leave = false;
     while let Ok(cmd) = cmds.try_recv() {
         match cmd {
@@ -1190,6 +1335,34 @@ fn apply_cmds(cmds: &Receiver<Cmd>, controls: &Controls, line: &mut Line) -> boo
                 controls.talk.store(on, Ordering::Relaxed);
                 line.talk = on;
             }
+            Cmd::Echo(on) => controls.echo_cancel.store(on, Ordering::Relaxed),
+            Cmd::Denoise(on) => controls.denoise.store(on, Ordering::Relaxed),
+            Cmd::Agc(on) => controls.agc.store(on, Ordering::Relaxed),
+            Cmd::Ptt(on) => controls.ptt_mode.store(on, Ordering::Relaxed),
+            Cmd::Say(text) => {
+                if call.send_text(&text).is_err() {
+                    hud.push(format!("(only on this screen: {text})"));
+                } else {
+                    hud.push(text);
+                }
+            }
+            Cmd::SaveTo(dir) => call.set_save_dir(dir),
+            Cmd::Accept { leg, id } => {
+                let saved = if call.accept_file(leg, id).is_ok() {
+                    hud.offer.take_if(|o| o.leg == leg && o.id == id)
+                } else {
+                    None
+                };
+                if let Some(o) = saved {
+                    hud.push(format!("Saving {}.", o.name));
+                }
+            }
+            Cmd::Decline { leg, id } => {
+                let _ = call.cancel_file(leg, id);
+                if let Some(o) = hud.offer.take_if(|o| o.leg == leg && o.id == id) {
+                    hud.push(format!("Declined {}.", o.name));
+                }
+            }
             Cmd::Leave | Cmd::Cancel | Cmd::Shutdown => leave = true,
             Cmd::Start(_) => {}
         }
@@ -1203,14 +1376,14 @@ fn take_events(
     mut host: Option<&mut HostSetup>,
     job: &Job,
     name: &mut String,
-    last_text: &mut String,
+    hud: &mut Hud,
 ) -> Option<End> {
     let home = home_at(&job.home_dir);
     while let Ok(ev) = call.events.try_recv() {
         match ev {
-            CallEvent::Text(text) => *last_text = clean(&text),
+            CallEvent::Text(text) => hud.push(text),
             CallEvent::GroupText { from, text } => {
-                *last_text = format!("{}: {}", clean(&from), clean(&text));
+                hud.push(format!("{}: {}", clean(&from), clean(&text)));
             }
             CallEvent::Card(raw) => book.on_card(&raw, name),
             CallEvent::Joined { id, remote, code } => {
@@ -1229,17 +1402,35 @@ fn take_events(
                 leg,
                 id,
                 name: file,
-                ..
+                size,
             } => {
-                let _ = call.cancel_file(leg, id);
-                book.notes.push(format!(
-                    "Declined {}. This window does not receive files yet.",
-                    clean(&file)
-                ));
+                let same = hud
+                    .offer
+                    .as_ref()
+                    .is_some_and(|o| o.leg == leg && o.id == id);
+                if hud.offer.is_none() || same {
+                    hud.offer = Some(Offer {
+                        leg,
+                        id,
+                        name: clean(&file),
+                        size,
+                    });
+                }
+                if !same {
+                    hud.ring(Cue::Offer);
+                }
             }
-            CallEvent::FileReceived { .. }
-            | CallEvent::FileSent { .. }
-            | CallEvent::FileFailed { .. } => {}
+            CallEvent::FileReceived { name: file, .. } => {
+                hud.push(format!("Saved {}.", clean(&file)));
+            }
+            CallEvent::FileSent { name: file } => {
+                hud.push(format!("Sent {}.", clean(&file)));
+            }
+            CallEvent::FileFailed {
+                name: file, reason, ..
+            } => {
+                hud.push(format!("{}: {}", clean(&file), clean(&reason)));
+            }
         }
     }
     None
@@ -1333,7 +1524,8 @@ struct LivePaint<'a> {
     name: &'a str,
     meters: &'a Meters,
     book: &'a Book,
-    last_text: &'a str,
+    hud: &'a Hud,
+    job: &'a Job,
     elapsed: Duration,
 }
 
@@ -1345,47 +1537,96 @@ fn publish_live(shared: &Shared, view: &LivePaint<'_>) {
         talk: view.line.talk,
         transmitting: view.controls.transmitting.load(Ordering::Relaxed),
     };
-    let mut note = view.book.notes.last().cloned().unwrap_or_default();
-    if !view.last_text.is_empty() {
-        if note.is_empty() {
-            note = view.last_text.to_string();
-        } else {
-            note = format!("{}  {note}", view.last_text);
-        }
-    }
+    let note = view.book.notes.last().cloned().unwrap_or_default();
     let route = route_line(&view.call.conn);
+    let known: Vec<state::KnownFace> = view
+        .book
+        .cards
+        .iter()
+        .map(|c| state::KnownFace {
+            name: c.name.clone(),
+            blurb: c.blurb(),
+            sigil: hero::mark_for(&c.name),
+            ink: hero::class_ink(c.class),
+        })
+        .collect();
+    let me = state::MeLook {
+        name: view.job.hero_name.clone(),
+        blurb: view.job.blurb.clone(),
+        sigil: view.job.sigil,
+        ink: view.job.ink,
+    };
+    let faces = state::party_faces(&view.meters.people, &known, &me);
+    let transfers = view
+        .call
+        .file_progress()
+        .iter()
+        .map(transfer_line)
+        .collect::<Vec<_>>();
     let mut snap = lock_snap(&shared.snap);
     snap.screen = Screen::Live;
     snap.headline = state::headline(&flags).into();
+    snap.flavor = state::flavor(&flags).into();
     snap.detail = format!("{} · {route} · {}", view.name, state::clock(view.elapsed));
     snap.note = note;
     snap.mic = view.meters.mic;
     snap.speaker = view.meters.speaker;
     snap.people = view.meters.people.clone();
+    snap.faces = faces;
+    snap.chat = view.hud.chat.iter().cloned().collect();
+    snap.offer = view.hud.offer.clone();
+    snap.transfers = transfers;
+    snap.chime = view.hud.chime;
+    snap.chime_kind = view.hud.chime_kind;
     snap.route = route;
     snap.safety = safety_line(view.call);
     snap.muted = view.line.muted;
     snap.deafened = view.line.deafened;
     snap.ptt = flags.ptt;
+    snap.echo = view.controls.echo_cancel.load(Ordering::Relaxed);
+    snap.denoise = view.controls.denoise.load(Ordering::Relaxed);
+    snap.agc = view.controls.agc.load(Ordering::Relaxed);
     snap.elapsed = view.elapsed;
     snap.show_people = state::show_people(view.meters.roster_len, view.meters.remote_voices);
 }
 
-fn bank_xp(job: &Job, elapsed: Duration, rejoined: bool) {
+fn transfer_line(p: &Progress) -> String {
+    let way = match p.dir {
+        transfer::Direction::Down => "in",
+        transfer::Direction::Up => "out",
+    };
+    format!(
+        "{way} {} {} / {}",
+        p.name,
+        transfer::human_size(p.done_bytes),
+        transfer::human_size(p.size)
+    )
+}
+
+fn bank_xp(job: &Job, elapsed: Duration, rejoined: bool) -> (String, bool) {
     if !job.have_hero {
-        return;
+        return (String::new(), false);
     }
     let home = home_at(&job.home_dir);
     let Ok(Some(mut hero)) = Hero::load(&home.sheet_path()) else {
-        return;
+        return (String::new(), false);
     };
     if !hero.is_complete() {
-        return;
+        return (String::new(), false);
     }
-    if rejoined {
-        hero.award_more(elapsed.as_secs());
+    let reward = if rejoined {
+        hero.award_more(elapsed.as_secs())
     } else {
-        hero.award(elapsed.as_secs(), job.roll);
-    }
+        hero.award(elapsed.as_secs(), job.roll)
+    };
     let _ = sending::config::write_private(&home.sheet_path(), &hero.to_file_string());
+    let leveled = reward.new_level > reward.old_level;
+    let line = if leveled {
+        format!("Level {}!  +{} XP", reward.new_level, reward.xp)
+    } else if reward.xp > 0 {
+        format!("+{} XP", reward.xp)
+    } else {
+        String::new()
+    };
+    (line, leveled)
 }

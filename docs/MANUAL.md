@@ -351,6 +351,7 @@ Keys:
 | `m` | Mic on or off. Every call starts with the mic off |
 | `s` | Sound on or off. Every call starts with sound off |
 | `e` | Echo cancellation on or off (on by default, so speakers work) |
+| `g` | Automatic gain on or off (on by default: a quiet mic comes up, a loud one does not clip) |
 | `v` | Switch between push-to-talk (the default) and voice activation |
 | `space` (or your key) | Push-to-talk: hold to talk if your terminal reports key releases (Ghostty, kitty, WezTerm); otherwise tap to turn talking on and off |
 | `n` | Raise or lower the noise ward (noise suppression) |
@@ -439,6 +440,7 @@ These work on both `cast` and `attune` from the command line:
 | `--unmuted` | Start the call with your microphone live instead of off |
 | `--sound-on` | Start the call with sound on instead of off |
 | `--no-echo-cancel` | Turn off echo cancellation (only if you always use headphones) |
+| `--no-agc` | Turn off automatic gain (a quiet microphone stays quiet) |
 | `--no-router` | Don't ask your router to open the port while attuning |
 | `--save-dir <dir>` | Folder for files you accept (default: your Downloads folder) |
 
@@ -614,7 +616,9 @@ That folder holds three files:
 - `join-codes.txt`: one-time join codes you've handed out and not yet used.
 - `contacts.txt`: your party (names and sigils).
 - `character.txt`: your character sheet (name, ancestry, class, the six
-  dice rolls, assigned scores, XP, and a few counters). It holds no secrets.
+  dice rolls, assigned scores, XP, a few counters, and the sigil and ink
+  the window draws). The sigil and ink are not sent to the other person.
+  It holds no secrets.
 
 On macOS and Linux all three are created readable only by you (`0600`), and
 the folder is set to `0700`. Nothing else is stored: no call history, no
@@ -635,7 +639,7 @@ sending ptt-key          # then press the key you want
 sending ptt-key f13      # or name it: space, tab, f1-f24, or a symbol like `
 ```
 
-Keys the call screen already uses (m s v e n t f q y x) can't be chosen.
+Keys the call screen already uses (m s v e n t f q y x w g) can't be chosen.
 Press `v` during a call for voice activation instead, or start that way
 with `--vox`.
 
@@ -962,6 +966,42 @@ Report vulnerabilities privately through GitHub's Security tab on the
 repository, not in a public issue. See [SECURITY.md](../SECURITY.md) and
 the threat model in the [README](../README.md).
 
+## Desktop window
+
+`sending-gui` is the same call in a window. It shares the identity, the
+party, the relay, and `character.txt` with the terminal app, and it speaks
+protocol 2, so either side can call the other.
+
+The first time there is no finished character, the window asks you to make
+one: name, ancestry, class, a sigil drawn from simple shapes, and an ink
+colour. Character in the lobby edits that sheet later. Rolls and XP stay
+when you edit. On a call, you and each person you have a card for show up
+as a card with a speaking meter. Words on the big line are the table's:
+Casting while you speak, Silenced with the mic off, Attuning while you wait.
+
+Roll (d4 through d100) sends one text line on the call's existing chat.
+Everyone on a current Sending sees it. If the line cannot be sent, it stays
+on your screen and says so. Sound cues for a roll, a level-up, and an
+incoming file are off until you check Sound cues.
+
+Echo cancel, Noise suppression, and Auto gain are on by default. The same
+switches are in the lobby and on the call screen, and they take effect
+during the call. The terminal uses the same three (keys `e`, `n`, and `g`).
+
+An incoming file shows the name and size, a save folder, and Accept /
+Decline. The folder must already exist. Blank uses Downloads.
+
+Global push-to-talk is off by default. Turn it on in the lobby and pick
+Right Alt, Right Ctrl, Space, or F13. The window then notices that key
+while another app is in front. It does not steal the key. On macOS this is
+a read of the key state, not an event tap, and the app does not ask for
+Accessibility or Input Monitoring. If a future macOS hides that read until
+you grant Input Monitoring, Sending will not request it: leave the option
+off and hold Space in the window. On Linux the read uses X11
+(`XQueryKeymap` via XWayland counts). A pure Wayland session with no X11
+display cannot see the key, and Space inside the window is the fallback.
+Windows uses `GetAsyncKeyState`, which does not install a keyboard hook.
+
 ## Known limits
 
 - There is no iPhone or iOS app. The terminal app runs on macOS and Linux. The desktop window also runs on Windows.
@@ -972,8 +1012,8 @@ the threat model in the [README](../README.md).
   networks); the call then simply stays on the relay.
 - The terminal build is macOS and Linux. On Windows, use the desktop app.
 
-Planned next: richer graphics in the terminal, a global push-to-talk key,
-and signed release binaries.
+Planned next: richer graphics in the terminal, and signed release binaries.
+The window already has an opt-in global push-to-talk key (off by default).
 
 ## License
 

@@ -28,6 +28,16 @@ impl WaitingKind {
             WaitingKind::Reconnecting => "RECONNECTING",
         }
     }
+
+    /// The big word on the waiting page. The small line under it stays
+    /// [`Self::headline`], which is what the colour key is matched on.
+    pub fn flavor(self) -> &'static str {
+        match self {
+            WaitingKind::Attuning => "Attuning",
+            WaitingKind::Calling => "Calling",
+            WaitingKind::Reconnecting => "Reconnecting",
+        }
+    }
 }
 
 /// Live-call switches that decide the big headline. Same order as the
@@ -39,6 +49,24 @@ pub struct CallFlags {
     pub ptt: bool,
     pub talk: bool,
     pub transmitting: bool,
+}
+
+/// Table words for the big line. The plain [`headline`] stays underneath
+/// so the colour still means the same thing it does in the terminal.
+pub fn flavor(f: &CallFlags) -> &'static str {
+    let talking = f.transmitting && !f.muted;
+    let ready = f.ptt && !f.talk && !f.muted;
+    if talking {
+        "Casting"
+    } else if f.muted {
+        "Silenced"
+    } else if f.deafened {
+        "Muffled"
+    } else if ready {
+        "Ready"
+    } else {
+        "In the circle"
+    }
 }
 
 pub fn headline(f: &CallFlags) -> &'static str {
@@ -170,6 +198,105 @@ pub fn show_people(roster_len: usize, remote_voices: usize) -> bool {
     roster_len > 2 || remote_voices > 1
 }
 
+/// One character card on the call screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Face {
+    pub name: String,
+    pub subtitle: String,
+    pub meter: f32,
+    pub me: bool,
+    pub sigil: u8,
+    pub ink: [u8; 3],
+}
+
+/// How the local hero is drawn. Portrait and ink are not on the wire.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeLook {
+    pub name: String,
+    pub blurb: String,
+    pub sigil: u8,
+    pub ink: [u8; 3],
+}
+
+/// A card we have already parsed from someone on the call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownFace {
+    pub name: String,
+    pub blurb: String,
+    pub sigil: u8,
+    pub ink: [u8; 3],
+}
+
+/// An incoming file still waiting for a yes or no.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub leg: u8,
+    pub id: u32,
+    pub name: String,
+    pub size: u64,
+}
+
+/// `Alice (3)` is the same person as the card named `Alice`.
+pub fn same_person(roster_name: &str, card_name: &str) -> bool {
+    let roster = roster_name.trim();
+    let card = card_name.trim();
+    if card.is_empty() {
+        return false;
+    }
+    if roster.eq_ignore_ascii_case(card) {
+        return true;
+    }
+    let n = card.len();
+    if roster.len() > n + 2 && roster.is_char_boundary(n) {
+        let (head, tail) = roster.split_at(n);
+        if head.eq_ignore_ascii_case(card) && tail.starts_with(" (") && tail.ends_with(')') {
+            return true;
+        }
+    }
+    false
+}
+
+/// One card per person already on the meter list, including a 1:1 call.
+pub fn party_faces(people: &[PersonLevel], known: &[KnownFace], me: &MeLook) -> Vec<Face> {
+    people
+        .iter()
+        .map(|p| {
+            if p.me {
+                Face {
+                    name: if me.name.is_empty() {
+                        "You".into()
+                    } else {
+                        me.name.clone()
+                    },
+                    subtitle: me.blurb.clone(),
+                    meter: p.level,
+                    me: true,
+                    sigil: me.sigil,
+                    ink: me.ink,
+                }
+            } else if let Some(k) = known.iter().find(|k| same_person(&p.name, &k.name)) {
+                Face {
+                    name: p.name.clone(),
+                    subtitle: k.blurb.clone(),
+                    meter: p.level,
+                    me: false,
+                    sigil: k.sigil,
+                    ink: k.ink,
+                }
+            } else {
+                Face {
+                    name: p.name.clone(),
+                    subtitle: String::new(),
+                    meter: p.level,
+                    me: false,
+                    sigil: sending::hero::mark_for(&p.name),
+                    ink: [120, 96, 64],
+                }
+            }
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeChoice {
     Light,
@@ -204,6 +331,17 @@ pub struct GuiSettings {
     pub ptt: bool,
     pub denoise: bool,
     pub echo_cancel: bool,
+    /// Bring a quiet microphone up. On unless the file says otherwise.
+    pub agc: bool,
+    /// Short tones for a roll, a level, and an incoming file. Off until asked.
+    pub cues: bool,
+    /// Watch a key while another app is in front. Off until asked, because
+    /// some systems only allow that read after an extra permission.
+    pub global_ptt: bool,
+    /// `alt`, `ctrl`, `space`, or `f13`. See [`crate::hotkey::GlobalKey`].
+    pub global_key: String,
+    /// Folder for accepted files. Empty uses Downloads.
+    pub save_dir: Option<String>,
 }
 
 impl Default for GuiSettings {
@@ -215,6 +353,11 @@ impl Default for GuiSettings {
             ptt: true,
             denoise: true,
             echo_cancel: true,
+            agc: true,
+            cues: false,
+            global_ptt: false,
+            global_key: "alt".into(),
+            save_dir: None,
         }
     }
 }
@@ -238,6 +381,15 @@ impl GuiSettings {
                 "ptt" => s.ptt = flag(v, s.ptt),
                 "denoise" => s.denoise = flag(v, s.denoise),
                 "echo" => s.echo_cancel = flag(v, s.echo_cancel),
+                "agc" => s.agc = flag(v, s.agc),
+                "cues" => s.cues = flag(v, s.cues),
+                "global_ptt" => s.global_ptt = flag(v, s.global_ptt),
+                "global_key" => {
+                    if !v.is_empty() {
+                        s.global_key = v.to_string();
+                    }
+                }
+                "save_dir" => s.save_dir = nonempty(v),
                 _ => {}
             }
         }
@@ -258,6 +410,13 @@ impl GuiSettings {
         out.push_str(&format!("ptt={}\n", bit(self.ptt)));
         out.push_str(&format!("denoise={}\n", bit(self.denoise)));
         out.push_str(&format!("echo={}\n", bit(self.echo_cancel)));
+        out.push_str(&format!("agc={}\n", bit(self.agc)));
+        out.push_str(&format!("cues={}\n", bit(self.cues)));
+        out.push_str(&format!("global_ptt={}\n", bit(self.global_ptt)));
+        out.push_str(&format!("global_key={}\n", self.global_key));
+        if let Some(dir) = &self.save_dir {
+            out.push_str(&format!("save_dir={dir}\n"));
+        }
         out
     }
 }
@@ -461,6 +620,15 @@ mod tests {
         );
         assert_eq!(headline(&flags(false, false, true, false, false)), "READY");
         assert_eq!(headline(&flags(false, false, false, false, false)), "LIVE");
+        assert_eq!(flavor(&flags(false, false, true, true, true)), "Casting");
+        assert_eq!(flavor(&flags(true, false, true, false, false)), "Silenced");
+        assert_eq!(flavor(&flags(false, true, false, false, false)), "Muffled");
+        assert_eq!(flavor(&flags(false, false, true, false, false)), "Ready");
+        assert_eq!(
+            flavor(&flags(false, false, false, false, false)),
+            "In the circle"
+        );
+        assert_eq!(WaitingKind::Attuning.flavor(), "Attuning");
         // Mute wins over a stale "transmitting" flag.
         assert_eq!(headline(&flags(true, false, true, true, true)), "MIC OFF");
         assert_eq!(
@@ -521,6 +689,11 @@ mod tests {
             ptt: false,
             denoise: true,
             echo_cancel: false,
+            agc: false,
+            cues: true,
+            global_ptt: true,
+            global_key: "f13".into(),
+            save_dir: Some("/tmp/sending".into()),
         };
         let back = GuiSettings::parse(&s.to_file());
         assert_eq!(back, s);
@@ -530,6 +703,47 @@ mod tests {
         assert!(loose.ptt);
         assert!(!loose.echo_cancel);
         assert!(loose.denoise);
+        assert!(loose.agc);
+        assert!(!loose.cues);
+        assert!(!loose.global_ptt);
+        assert_eq!(loose.global_key, "alt");
+    }
+
+    #[test]
+    fn faces_follow_the_roster_and_match_a_suffixed_name() {
+        assert!(same_person("Alice (3)", "Alice"));
+        assert!(same_person("alice", "Alice"));
+        assert!(!same_person("Alicia", "Ali"));
+        let people = vec![
+            PersonLevel {
+                name: "You".into(),
+                level: 0.4,
+                me: true,
+            },
+            PersonLevel {
+                name: "Alice (2)".into(),
+                level: 0.7,
+                me: false,
+            },
+        ];
+        let known = vec![KnownFace {
+            name: "Alice".into(),
+            blurb: "Elf Bard 1 (Rhymer)".into(),
+            sigil: 3,
+            ink: [1, 2, 3],
+        }];
+        let me = MeLook {
+            name: "Thalia".into(),
+            blurb: "Human Wizard 1 (Adept)".into(),
+            sigil: 9,
+            ink: [9, 8, 7],
+        };
+        let faces = party_faces(&people, &known, &me);
+        assert_eq!(faces[0].name, "Thalia");
+        assert_eq!(faces[0].sigil, 9);
+        assert_eq!(faces[1].subtitle, "Elf Bard 1 (Rhymer)");
+        assert_eq!(faces[1].ink, [1, 2, 3]);
+        assert!((faces[1].meter - 0.7).abs() < f32::EPSILON);
     }
 
     #[test]

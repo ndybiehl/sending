@@ -7,7 +7,10 @@
 //! and other high-density displays.
 
 mod app;
+mod character;
+mod hotkey;
 mod session;
+mod sigil;
 pub mod state;
 
 pub use app::run;
