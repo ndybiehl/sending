@@ -177,6 +177,9 @@ struct CallOpts {
     /// Turn off echo cancellation (only if you always use headphones).
     #[arg(long)]
     no_echo_cancel: bool,
+    /// Turn off automatic gain (quiet mics stay quiet).
+    #[arg(long)]
+    no_agc: bool,
     /// Start with sound on (hear them right away) instead of off.
     #[arg(long)]
     sound_on: bool,
@@ -201,6 +204,7 @@ impl CallOpts {
             start_muted: !self.unmuted,
             start_deafened: !self.sound_on,
             echo_cancel: !self.no_echo_cancel,
+            agc: !self.no_agc,
             open_router_port: !self.no_router,
         };
         table::apply_prefs(home, &mut s);

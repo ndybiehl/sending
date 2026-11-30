@@ -215,7 +215,7 @@ pub struct Transfers {
     /// Which participant this is with (0 in a 1:1 call).
     pub leg: u8,
     conn: Arc<Connection>,
-    save_dir: PathBuf,
+    save_dir: Mutex<PathBuf>,
     events: Mutex<Sender<CallEvent>>,
     /// Shared with the short-lived threads that hash files, so the receive
     /// thread (which carries the audio) and the screen never wait on a
@@ -238,7 +238,7 @@ impl Transfers {
         Arc::new(Transfers {
             leg,
             conn,
-            save_dir,
+            save_dir: Mutex::new(save_dir),
             events: Mutex::new(events),
             state: Arc::new(Mutex::new(State {
                 next_id: 1,
@@ -247,8 +247,16 @@ impl Transfers {
         })
     }
 
-    pub fn save_dir(&self) -> &Path {
-        &self.save_dir
+    pub fn save_dir(&self) -> PathBuf {
+        self.save_dir.lock().unwrap().clone()
+    }
+
+    /// Where later accepts on this leg are written. A transfer already
+    /// started keeps the folder it began in.
+    pub fn set_save_dir(&self, dir: PathBuf) {
+        if !dir.as_os_str().is_empty() {
+            *self.save_dir.lock().unwrap() = dir;
+        }
     }
 
     fn emit(&self, e: CallEvent) {
@@ -354,8 +362,9 @@ impl Transfers {
         let mut st = self.state.lock().unwrap();
         let inc = st.incoming.get_mut(&id).ok_or(TransferError::Unknown)?;
         if inc.part.is_none() {
-            let (f, p) = create_part(&self.save_dir, id)
-                .map_err(|e| TransferError::Io(self.save_dir.display().to_string(), e))?;
+            let dir = self.save_dir();
+            let (f, p) = create_part(&dir, id)
+                .map_err(|e| TransferError::Io(dir.display().to_string(), e))?;
             if let Err(e) = f.set_len(inc.size) {
                 let _ = fs::remove_file(&p);
                 return Err(TransferError::Io(p.display().to_string(), e));
@@ -648,7 +657,7 @@ impl Transfers {
             let state = self.state.clone();
             let conn = self.conn.clone();
             let events = self.events.lock().unwrap().clone();
-            let dir = self.save_dir.clone();
+            let dir = self.save_dir();
             let _ = std::thread::Builder::new()
                 .name(format!("check-{id}"))
                 .spawn(move || {

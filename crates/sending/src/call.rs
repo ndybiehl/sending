@@ -1,4 +1,4 @@
-//! Call engine: microphone frames in -> echo cancel / denoise / VAD -> Opus
+//! Call engine: microphone frames in -> echo cancel / denoise / gain / VAD -> Opus
 //! -> encrypted UDP, and encrypted UDP -> per-speaker jitter buffers ->
 //! mixed -> speaker. No audio devices here, so it is fully testable.
 //!
@@ -12,6 +12,7 @@
 
 use crate::codec::{Encoder, FRAME};
 use crate::dsp::{rms, Denoiser, VoiceGate};
+use crate::gain::AutoGain;
 use crate::jitter::JitterBuffer;
 use crate::transfer::{Direction, Progress, TransferError, Transfers};
 use sending_proto::identity::{JoinToken, PublicId};
@@ -40,6 +41,8 @@ pub struct Controls {
     /// PTT key currently held (or toggled on).
     pub talk: AtomicBool,
     pub denoise: AtomicBool,
+    /// Raise a quiet mic and limit a loud one (WebRTC AGC2).
+    pub agc: AtomicBool,
     pub stop: AtomicBool,
     /// Status out: are we transmitting voice right now.
     pub transmitting: AtomicBool,
@@ -69,6 +72,7 @@ impl Controls {
             ptt_mode: AtomicBool::new(ptt),
             talk: AtomicBool::new(false),
             denoise: AtomicBool::new(denoise),
+            agc: AtomicBool::new(true),
             stop: AtomicBool::new(false),
             transmitting: AtomicBool::new(false),
             mic_level: AtomicU32::new(0),
@@ -92,7 +96,8 @@ pub enum CallEvent {
         from: String,
         text: String,
     },
-    /// The first leg's character card (raw; parse with `hero::PeerCard`).
+    /// A character card from someone on this call (raw; parse with
+    /// `hero::PeerCard`). The wire format is unchanged.
     Card(String),
     /// Host: someone joined the call. `code` is the join code they used, if
     /// they aren't in your party yet.
@@ -160,7 +165,7 @@ struct Shared {
     my_id: Mutex<Option<u8>>,
     roster_dirty: AtomicBool,
     next_id: AtomicU8,
-    save_dir: PathBuf,
+    save_dir: Mutex<PathBuf>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -223,10 +228,11 @@ fn add_leg(
         0
     };
     let ev_tx = shared.ev_tx.lock().unwrap().clone();
+    let save_dir = shared.save_dir.lock().unwrap().clone();
     let leg = Arc::new(Leg {
         id,
         conn: conn.clone(),
-        files: Transfers::for_leg(id, conn, shared.save_dir.clone(), ev_tx),
+        files: Transfers::for_leg(id, conn, save_dir, ev_tx),
         name: Mutex::new(format!("guest {id}")),
         safety_number,
         pinned: AtomicBool::new(false),
@@ -335,7 +341,7 @@ impl Call {
             my_id: Mutex::new(None),
             roster_dirty: AtomicBool::new(false),
             next_id: AtomicU8::new(if host { 1 } else { 0 }),
-            save_dir,
+            save_dir: Mutex::new(save_dir),
             threads: Mutex::new(Vec::new()),
         });
         let inbound = hub.as_ref().map(|h| h.add(conn.clone()));
@@ -491,6 +497,17 @@ impl Call {
         self.leg_files(leg)?.cancel(id)
     }
 
+    /// Folder for files accepted from here on, including people who join later.
+    pub fn set_save_dir(&self, dir: PathBuf) {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        *self.shared.save_dir.lock().unwrap() = dir.clone();
+        for leg in self.shared.legs() {
+            leg.files.set_save_dir(dir.clone());
+        }
+    }
+
     /// Every transfer in progress, on every leg.
     pub fn file_progress(&self) -> Vec<Progress> {
         self.shared
@@ -576,6 +593,7 @@ fn tx_loop(
 ) {
     let ctl = shared.controls.clone();
     let mut den = Denoiser::new();
+    let mut gain = AutoGain::new();
     let mut aec = crate::echo::EchoCanceller::new().ok();
     let mut gate = VoiceGate::default();
     let mut ptt_tail = 0u32;
@@ -620,7 +638,9 @@ fn tx_loop(
                 }
             }
         }
-        // Echo first (it needs the raw mic), then noise suppression.
+        // Echo first (it needs the raw mic), then noise suppression, then
+        // level. Gain sees the cleaned signal, so it does not boost the
+        // noise the suppressor just removed.
         while let Ok(r) = render_rx.try_recv() {
             if let Some(a) = aec.as_mut() {
                 a.render(&r);
@@ -636,6 +656,9 @@ fn tx_loop(
         } else {
             (rms(&frame) * 20.0).min(1.0)
         };
+        if ctl.agc.load(Ordering::Relaxed) {
+            gain.process(&mut frame);
+        }
         let peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         ctl.mic_level.store(peak.to_bits(), Ordering::Relaxed);
         let voice = gate.update(score);
@@ -736,7 +759,6 @@ fn retire_leg(shared: &Shared, leg: &Leg) -> bool {
 fn leg_rx(shared: Arc<Shared>, leg: Arc<Leg>, inbound: Option<Receiver<Event>>) {
     let ctl = shared.controls.clone();
     let host = shared.host();
-    let first = leg.id <= 1;
     let mut why_gone: Option<&str> = None;
     while !ctl.stop.load(Ordering::Relaxed) && !leg.gone.load(Ordering::Relaxed) {
         let ev = match &inbound {
@@ -807,9 +829,7 @@ fn leg_rx(shared: Arc<Shared>, leg: Arc<Leg>, inbound: Option<Receiver<Event>>) 
                         shared.roster_dirty.store(true, Ordering::Relaxed);
                     }
                 }
-                if first {
-                    shared.emit(CallEvent::Card(c));
-                }
+                shared.emit(CallEvent::Card(c));
             }
             Some(Event::Bye) => {
                 why_gone = Some("hung up");

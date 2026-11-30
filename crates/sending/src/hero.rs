@@ -28,6 +28,8 @@ const CHA: usize = 5;
 
 pub const MAX_LEVEL: u32 = 20;
 pub const MAX_NAME: usize = 24;
+/// Procedural marks the desktop window can draw. No pictures on disk.
+pub const SIGIL_COUNT: u8 = 12;
 
 // ---------------------------------------------------------------- dice ---
 
@@ -403,6 +405,64 @@ impl Class {
     pub fn from_key(k: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|c| c.key() == k)
     }
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|c| *c == self).unwrap_or(0)
+    }
+}
+
+/// A stable ink colour for a class, used when a sheet has no chosen colour.
+pub fn class_ink(class: Class) -> [u8; 3] {
+    match class {
+        Class::Barbarian => [140, 52, 40],
+        Class::Bard => [122, 74, 150],
+        Class::Cleric => [176, 148, 72],
+        Class::Druid => [58, 110, 72],
+        Class::Fighter => [72, 86, 112],
+        Class::Monk => [120, 92, 64],
+        Class::Paladin => [168, 132, 48],
+        Class::Ranger => [64, 104, 78],
+        Class::Rogue => [72, 64, 96],
+        Class::Sorcerer => [150, 64, 96],
+        Class::Warlock => [88, 62, 130],
+        Class::Wizard => [56, 88, 150],
+    }
+}
+
+/// A mark in `0..SIGIL_COUNT` derived from a name. Same name, same mark.
+/// Friends do not send a portrait (the card format stays as it is), so the
+/// window draws this instead.
+pub fn mark_for(name: &str) -> u8 {
+    let mut h: u32 = 2_166_136_261;
+    for b in name.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(16_777_619);
+    }
+    (h % u32::from(SIGIL_COUNT)) as u8
+}
+
+pub fn parse_ink(s: &str) -> Option<[u8; 3]> {
+    let s = s.trim().trim_start_matches('#');
+    if s.len() != 6 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let n = u32::from_str_radix(s, 16).ok()?;
+    Some([(n >> 16) as u8, ((n >> 8) & 0xff) as u8, (n & 0xff) as u8])
+}
+
+pub fn ink_hex(ink: [u8; 3]) -> String {
+    format!("{:02x}{:02x}{:02x}", ink[0], ink[1], ink[2])
+}
+
+/// One line for the call's text channel. The call already carries text, so
+/// a roll needs no new packet type.
+pub fn roll_line(who: &str, sides: u32, face: u32) -> String {
+    let who = if who.is_empty() { "Someone" } else { who };
+    let mark = match (sides, face) {
+        (20, 20) => " Natural 20.",
+        (20, 1) => " Natural 1.",
+        _ => "",
+    };
+    format!("{who} rolls 1d{sides}: {face}.{mark}")
 }
 
 // --------------------------------------------------------------- levels ---
@@ -463,6 +523,10 @@ pub struct Hero {
     pub xp: u32,
     pub casts: u32,
     pub natural_20s: u32,
+    /// Which procedural mark the desktop window draws. Not sent on the wire.
+    pub sigil: u8,
+    /// Chosen ink, `rrggbb` in the sheet. Not sent on the wire.
+    pub ink: [u8; 3],
 }
 
 /// Outcome of finishing a call.
@@ -503,7 +567,38 @@ impl Hero {
             xp: 0,
             casts: 0,
             natural_20s: 0,
+            sigil: (class.index() as u8) % SIGIL_COUNT,
+            ink: class_ink(class),
         })
+    }
+
+    /// A finished hero: stats rolled once and assigned the way the class likes.
+    pub fn seat(
+        name: &str,
+        ancestry: Ancestry,
+        class: Class,
+        sigil: u8,
+        ink: [u8; 3],
+        dice: &mut dyn Dice,
+    ) -> Result<Self> {
+        let mut hero = Self::new(name, ancestry, class)?;
+        hero.sigil = sigil % SIGIL_COUNT;
+        hero.ink = ink;
+        hero.roll_stats(dice)?;
+        let order = hero.suggested_order();
+        hero.assign(order)?;
+        Ok(hero)
+    }
+
+    /// Short line under the name on a card: "Elf Bard 1 (Rhymer)".
+    pub fn blurb(&self) -> String {
+        format!(
+            "{} {} {} ({})",
+            self.ancestry.name(),
+            self.class.name(),
+            self.level(),
+            self.title()
+        )
     }
 
     /// Roll all six abilities. Refuses if they were already rolled.
@@ -637,8 +732,12 @@ impl Hero {
             s.push_str(&format!("base={}\n", b.map(|x| x.to_string()).join(",")));
         }
         s.push_str(&format!(
-            "xp={}\ncasts={}\nnatural_20s={}\n",
-            self.xp, self.casts, self.natural_20s
+            "xp={}\ncasts={}\nnatural_20s={}\nsigil={}\nink={}\n",
+            self.xp,
+            self.casts,
+            self.natural_20s,
+            self.sigil % SIGIL_COUNT,
+            ink_hex(self.ink)
         ));
         s
     }
@@ -698,6 +797,13 @@ impl Hero {
             }
             _ => None,
         };
+        let sigil = get("sigil")
+            .and_then(|v| v.parse::<u8>().ok())
+            .filter(|n| *n < SIGIL_COUNT)
+            .unwrap_or((class.index() as u8) % SIGIL_COUNT);
+        let ink = get("ink")
+            .and_then(|v| parse_ink(&v))
+            .unwrap_or_else(|| class_ink(class));
         Ok(Hero {
             name,
             ancestry,
@@ -707,6 +813,8 @@ impl Hero {
             xp: num("xp")?,
             casts: num("casts")?,
             natural_20s: num("natural_20s")?,
+            sigil,
+            ink,
         })
     }
 
@@ -777,6 +885,16 @@ impl PeerCard {
 
     pub fn title(&self) -> &'static str {
         self.class.titles()[tier(self.level)]
+    }
+
+    pub fn blurb(&self) -> String {
+        format!(
+            "{} {} {} ({})",
+            self.ancestry.name(),
+            self.class.name(),
+            self.level,
+            self.title()
+        )
     }
 }
 
@@ -1045,6 +1163,47 @@ mod tests {
         let more = h.award_more(60);
         assert_eq!(more.xp, 10, "only the time");
         assert_eq!((h.casts, h.natural_20s, h.xp), (casts, nat20s, xp + 10));
+    }
+
+    #[test]
+    fn a_seat_keeps_its_look_and_old_sheets_still_open() {
+        let mut dice = Loaded(
+            vec![
+                6, 5, 4, 3, 6, 5, 4, 3, 6, 5, 4, 3, 6, 5, 4, 3, 6, 5, 4, 3, 6, 5, 4, 3,
+            ],
+            0,
+        );
+        let hero = Hero::seat(
+            "Ada",
+            Ancestry::Human,
+            Class::Wizard,
+            4,
+            [1, 2, 3],
+            &mut dice,
+        )
+        .unwrap();
+        assert!(hero.is_complete());
+        assert_eq!(hero.sigil, 4);
+        assert_eq!(hero.ink, [1, 2, 3]);
+        assert_eq!(
+            Hero::from_file_string(&hero.to_file_string()).unwrap(),
+            hero
+        );
+        let old = hero
+            .to_file_string()
+            .lines()
+            .filter(|l| !l.starts_with("sigil=") && !l.starts_with("ink="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let bare = Hero::from_file_string(&old).unwrap();
+        assert_eq!(bare.sigil, Class::Wizard.index() as u8);
+        assert_eq!(bare.ink, class_ink(Class::Wizard));
+        assert_eq!(bare.scores(), hero.scores());
+        assert_eq!(roll_line("Ada", 20, 20), "Ada rolls 1d20: 20. Natural 20.");
+        assert_eq!(roll_line("Ada", 20, 1), "Ada rolls 1d20: 1. Natural 1.");
+        assert_eq!(roll_line("Ada", 6, 4), "Ada rolls 1d6: 4.");
+        assert_eq!(mark_for("Ada"), mark_for("Ada"));
+        assert!(mark_for("Ada") < SIGIL_COUNT);
     }
 
     #[test]

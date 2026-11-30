@@ -51,6 +51,8 @@ pub struct CallSettings {
     pub start_deafened: bool,
     /// Cancel speaker echo so the call works without headphones.
     pub echo_cancel: bool,
+    /// Bring a quiet microphone up, and keep a loud one from clipping.
+    pub agc: bool,
     /// While waiting for a call, ask the router (NAT-PMP / UPnP) to forward the port.
     pub open_router_port: bool,
 }
@@ -71,6 +73,7 @@ impl Default for CallSettings {
             start_muted: true,
             start_deafened: true,
             echo_cancel: true,
+            agc: true,
             open_router_port: true,
         }
     }
@@ -1454,6 +1457,7 @@ fn call_screen(
     controls
         .echo_cancel
         .store(settings.echo_cancel, Ordering::Relaxed);
+    controls.agc.store(settings.agc, Ordering::Relaxed);
     // Always send a card packet (empty when sharing is off), so the traffic
     // looks the same whether or not you share your character.
     *controls.card.lock().unwrap() = Some(if settings.share_card {
@@ -1554,7 +1558,7 @@ fn call_screen(
     let mut picking: Option<Field> = None;
     log.push_back(Missive::note(format!(
         "Press f to send a file or photo; drag it onto this window to paste its path. Files you accept go to {}.",
-        tilde(call.files.save_dir())
+        tilde(&call.files.save_dir())
     )));
     let mut tick = 0u64;
     let mut mic_s = 0f32;
@@ -1906,6 +1910,7 @@ fn call_screen(
             (KeyCode::Char('n'), _) => Controls::toggle(&controls.denoise),
             (KeyCode::Char('s'), _) => Controls::toggle(&controls.deafened),
             (KeyCode::Char('e'), _) => Controls::toggle(&controls.echo_cancel),
+            (KeyCode::Char('g'), _) => Controls::toggle(&controls.agc),
             (KeyCode::Char('w'), _) => sn_pick = sn_pick.wrapping_add(1),
             (KeyCode::Char('t'), _) => typing = Some(Field::new(sending_proto::packet::MAX_TEXT)),
             (KeyCode::Char('f'), _) => picking = Some(Field::new(4096)),
@@ -2509,7 +2514,7 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
         x0,
         my,
         &format!(
-            "{mode} · noise {} · echo {} · loss {loss:.1}% ",
+            "{mode} · noise {} · echo {} · gain {} · loss {loss:.1}% ",
             if ctl.denoise.load(Ordering::Relaxed) {
                 "on"
             } else {
@@ -2519,6 +2524,11 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
                 "on (speakers OK)"
             } else {
                 "off (use headphones)"
+            },
+            if ctl.agc.load(Ordering::Relaxed) {
+                "on"
+            } else {
+                "off"
             }
         ),
         Style::fg(DIM),
@@ -2652,6 +2662,7 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
         items.extend([
             ("e", "echo", KeyCode::Char('e')),
             ("n", "noise", KeyCode::Char('n')),
+            ("g", "gain", KeyCode::Char('g')),
             ("t", "message", KeyCode::Char('t')),
             ("f", "file", KeyCode::Char('f')),
             ("q", "hang up", KeyCode::Char('q')),
