@@ -7,11 +7,14 @@
 pub mod file;
 pub mod handshake;
 pub mod identity;
+pub mod net;
 pub mod packet;
 pub mod relay;
 pub mod replay;
 pub mod session;
 pub mod stun;
+
+pub use net::bind_udp;
 
 /// Product name. Change it here (and run `scripts/rename.sh`) to rename the app.
 pub const APP_NAME: &str = "sending";

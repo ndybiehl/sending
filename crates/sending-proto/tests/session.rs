@@ -882,7 +882,7 @@ fn punch_run(
 }
 
 fn dual_stack_sock() -> Arc<UdpSocket> {
-    Arc::new(UdpSocket::bind("[::]:0").unwrap())
+    Arc::new(sending_proto::bind_udp("[::]:0").unwrap())
 }
 
 #[test]

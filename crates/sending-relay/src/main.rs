@@ -4,7 +4,6 @@
 
 use clap::Parser;
 use sending_proto::relay::{Action, RelayState};
-use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
 #[derive(Parser)]
@@ -31,7 +30,7 @@ struct Args {
 
 fn main() -> std::io::Result<()> {
     let args = Args::parse();
-    let sock = UdpSocket::bind(&args.listen)?;
+    let sock = sending_proto::bind_udp(&args.listen)?;
     sock.set_read_timeout(Some(Duration::from_secs(1)))?;
     eprintln!(
         "{}-relay listening on {}{}",

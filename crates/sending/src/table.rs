@@ -99,7 +99,11 @@ pub fn map_for(sock: &UdpSocket, a: SocketAddr) -> SocketAddr {
 }
 
 pub fn bind(port: u16) -> Result<Arc<UdpSocket>> {
-    match UdpSocket::bind(("::", port)).or_else(|_| UdpSocket::bind(("0.0.0.0", port))) {
+    // `::` first, and dual-stack on Windows too (IPv4-mapped). Fall back to
+    // IPv4 only when this machine has no IPv6 socket.
+    match sending_proto::bind_udp(("::", port))
+        .or_else(|_| sending_proto::bind_udp(("0.0.0.0", port)))
+    {
         Ok(s) => Ok(Arc::new(s)),
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => bail!(
             "UDP port {port} is already in use: is {APP_NAME} already attuned in another \
