@@ -41,7 +41,6 @@ fn bind_one(addr: SocketAddr) -> io::Result<UdpSocket> {
 /// sees IPv4 and cannot send to a v4-mapped address.
 #[cfg(windows)]
 fn bind_dual_stack(addr: SocketAddr) -> io::Result<UdpSocket> {
-    use std::net::SocketAddrV6;
     use std::os::windows::io::FromRawSocket;
     use std::os::windows::raw::SOCKET;
 
