@@ -182,15 +182,115 @@ pub fn invite_addresses(
     a
 }
 
-/// How the call is travelling, for the header line.
+/// DIRECT or RELAY. A punched call is direct again; the detail says how.
+fn path_word(conn: &Connection) -> &'static str {
+    if conn.is_relayed() {
+        "RELAY"
+    } else {
+        "DIRECT"
+    }
+}
+
+/// How the call is travelling, in words, under the headline.
 fn route_label(conn: &Connection) -> String {
     if conn.is_punched() {
-        "direct (punched through the relay)".into()
+        "punched through the relay".into()
     } else if conn.is_relayed() {
-        "via your relay (trying for direct)".into()
+        "via the relay, still trying for a direct path".into()
     } else {
-        format!("direct {}", shown_addr(conn.peer_addr()))
+        format!("to {}", shown_addr(conn.peer_addr()))
     }
+}
+
+/// Fast attack, slower release, so a level bar eases instead of jumping.
+fn glide(shown: f32, target: f32) -> f32 {
+    let target = target.clamp(0.0, 1.0);
+    let k = if target > shown { 0.55 } else { 0.30 };
+    let n = shown + (target - shown) * k;
+    if (n - target).abs() < 0.004 {
+        target
+    } else {
+        n
+    }
+}
+
+const SPIN: [char; 8] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
+
+fn spin(tick: u64) -> char {
+    SPIN[(tick as usize / 2) % SPIN.len()]
+}
+
+fn tick_of(d: Duration) -> u64 {
+    (d.as_millis() / 80) as u64
+}
+
+/// Attune / cast / reconnect panel. The headline is the letter-spaced state,
+/// and the next line says the phase, the seconds, and that the call is
+/// encrypted once it connects.
+fn draw_wait(c: &mut Canvas, title: &str, lines: &[String], note: Option<&str>, elapsed: Duration) {
+    draw_backdrop(c);
+    let inner = 70u16
+        .min(c.w.saturating_sub(2))
+        .max(20)
+        .saturating_sub(6)
+        .max(1) as usize;
+    let text_rows: u16 = lines
+        .iter()
+        .map(String::as_str)
+        .chain(note)
+        .map(|l| Canvas::wrap(l, inner).len() as u16)
+        .sum();
+    let (x, y, w) = panel(c, 70, (text_rows + 12).max(16), title);
+    let mut row = y;
+    let (word, phase) = phase_headline(title);
+    c.center_in(x, w, row, &word, Style::bold(GOLD));
+    row += 1;
+    c.center_in(
+        x,
+        w,
+        row,
+        &format!(
+            "{phase}  ·  {}s  ·  ENCRYPTED once connected  {}",
+            elapsed.as_secs(),
+            spin(tick_of(elapsed))
+        ),
+        Style::fg(INK),
+    );
+    row += 2;
+    for l in lines {
+        row += c.para(x, row, w, l, Style::fg(PARCHMENT));
+    }
+    if let Some(e) = note {
+        row += c.para(x, row, w, e, Style::fg(DIM));
+    }
+    let t = elapsed.as_millis() as usize / 120;
+    let ring: String = (0..12)
+        .map(|i| "ᚠᚢᚦᚨᚱᚲᚷᚹᚺᚾᛁᛃ".chars().nth((i + t) % 12).unwrap())
+        .collect();
+    c.center_in(x, w, row + 1, &ring, Style::bold(ARCANE));
+    c.buttons(
+        x,
+        (row + 3).max(y + 11),
+        w,
+        &[("Esc", "break off", KeyCode::Esc)],
+    );
+}
+
+/// Big state word (letter-spaced so it reads larger) and a short phase label.
+fn phase_headline(title: &str) -> (String, &'static str) {
+    let (word, phase) = match title {
+        "ATTUNED" => ("ATTUNING", "WAITING"),
+        "CASTING SENDING" => ("CASTING", "CALLING"),
+        "RECONNECTING" => ("RECONNECTING", "CALLING BACK"),
+        other => (other, "WAITING"),
+    };
+    let big: String = word.chars().flat_map(|ch| [ch, ' ']).collect();
+    (big.trim_end().to_string(), phase)
+}
+
+/// Percent that matches an eighth-block meter (perceptual, square-root).
+fn level_pct(v: f32) -> u32 {
+    (v.clamp(0.0, 1.0).sqrt() * 100.0).round() as u32
 }
 
 /// A path for showing: under your home folder it starts with `~`.
@@ -311,16 +411,17 @@ fn draw_tavern(
 ) {
     let w = c.w.min(96);
     let x0 = c.w.saturating_sub(w) / 2;
-    let flame = ["(", "{", "(", "["][(tick / 3 % 4) as usize];
-    c.center(
-        0,
-        &format!("{flame}✦{flame}  THE WHISPERING TAVERN  {flame}✦{flame}"),
-        Style::bold(GOLD),
-    );
-    c.center(
-        1,
-        "~ cast Sending to a friend; no one else will hear ~",
-        Style::fg(DIM),
+    draw_band(
+        c,
+        &Band {
+            x: x0,
+            y: 0,
+            w,
+            h: 3,
+            title: "THE WHISPERING TAVERN",
+            right: &spin(tick).to_string(),
+            detail: "cast a Sending, or press a to attune and wait",
+        },
     );
 
     // Left: you.
@@ -706,46 +807,8 @@ fn wait_screen<T: Send + 'static>(
             return Ok(Some(v));
         }
         let mut c = term.canvas();
-        draw_backdrop(&mut c);
-        // Tall enough for the text (a status note can run to a few lines),
-        // with the rune ring, the timer and the button below it.
         let note = extra();
-        let inner = 70u16
-            .min(c.w.saturating_sub(2))
-            .max(20)
-            .saturating_sub(6)
-            .max(1) as usize;
-        let text_rows: u16 = lines
-            .iter()
-            .chain(note.iter())
-            .map(|l| Canvas::wrap(l, inner).len() as u16)
-            .sum();
-        let (x, y, w) = panel(&mut c, 70, (text_rows + 10).max(14), title);
-        let mut row = y;
-        for l in lines {
-            row += c.para(x, row, w, l, Style::fg(PARCHMENT));
-        }
-        if let Some(e) = &note {
-            row += c.para(x, row, w, e, Style::fg(DIM));
-        }
-        let t = start.elapsed().as_millis() as usize / 120;
-        let ring: String = (0..12)
-            .map(|i| "ᚠᚢᚦᚨᚱᚲᚷᚹᚺᚾᛁᛃ".chars().nth((i + t) % 12).unwrap())
-            .collect();
-        c.center_in(x, w, row + 1, &ring, Style::bold(ARCANE));
-        c.center_in(
-            x,
-            w,
-            row + 3,
-            &format!("{}s", start.elapsed().as_secs()),
-            Style::fg(DIM),
-        );
-        c.buttons(
-            x,
-            (row + 5).max(y + 9),
-            w,
-            &[("Esc", "break off", KeyCode::Esc)],
-        );
+        draw_wait(&mut c, title, lines, note.as_deref(), start.elapsed());
         term.present(c)?;
         if let Some(i) = term.input(Duration::from_millis(80))? {
             if i == Input::Resize {
@@ -1490,6 +1553,9 @@ fn call_screen(
         tilde(call.files.save_dir())
     )));
     let mut tick = 0u64;
+    let mut mic_s = 0f32;
+    let mut peer_s = 0f32;
+    let mut speaker_s: Vec<(u8, f32)> = Vec::new();
     let mut lost = false;
     let mut last_title = String::new();
     // A friend with an older Sending trying to join this call (said once).
@@ -1666,6 +1732,7 @@ fn call_screen(
         }
 
         let route = route_label(&call.conn);
+        let path = path_word(&call.conn);
         let numbers = call.safety_numbers();
         let roster_now = call.roster();
         let (sn_who, sn) = match numbers.len() {
@@ -1686,6 +1753,30 @@ fn call_screen(
             }
         };
         let seal = runes(&sn);
+        let (peer_level, speaker_raw, loss) = {
+            let j = call.jitter.lock().unwrap();
+            let total = (j.stats.played + j.stats.fec + j.stats.concealed).max(1);
+            let loss = 100.0 * (j.stats.fec + j.stats.concealed) as f64 / total as f64;
+            (j.level, j.levels(), loss)
+        };
+        let files = call.file_progress();
+        let roster = call.roster();
+        let is_host = call.is_host();
+        let my_id = call.my_id();
+        mic_s = glide(mic_s, controls.mic_level());
+        peer_s = glide(peer_s, peer_level);
+        let smoothed: Vec<(u8, f32)> = speaker_raw
+            .iter()
+            .map(|(id, lvl)| {
+                let prev = speaker_s
+                    .iter()
+                    .find(|(i, _)| i == id)
+                    .map(|(_, l)| *l)
+                    .unwrap_or(0.0);
+                (*id, glide(prev, *lvl))
+            })
+            .collect();
+        speaker_s = smoothed;
         let mut c = term.canvas();
         draw_call(
             &mut c,
@@ -1693,6 +1784,7 @@ fn call_screen(
                 hero,
                 peer: peer.as_ref(),
                 name: &name,
+                path,
                 route: &route,
                 sn: &sn,
                 sn_who: &sn_who,
@@ -1700,7 +1792,6 @@ fn call_screen(
                 my_roll,
                 rejoined,
                 since: started.elapsed(),
-                call: &call,
                 controls: &controls,
                 log: &log,
                 typing: typing.as_ref(),
@@ -1710,6 +1801,14 @@ fn call_screen(
                 ptt_key: key_name(settings.ptt_key),
                 ptt_code: settings.ptt_key,
                 tick,
+                roster: &roster,
+                is_host,
+                my_id,
+                mic_level: mic_s,
+                peer_level: peer_s,
+                speaker_levels: &speaker_s,
+                loss,
+                files: &files,
             },
         );
         term.present(c)?;
@@ -1879,93 +1978,203 @@ fn status_title(ctl: &Controls, name: &str) -> String {
     } else {
         "SOUND ON"
     };
-    format!("{mic} · {sound} — Sending with {}", clean(name))
+    format!("{mic} · {sound} · Sending with {}", clean(name))
 }
 
-/// Two big coloured bars: is your voice going out, and are you hearing them.
-/// Off is grey; on is loud (red for a live mic, green for sound).
-fn draw_status_bars(c: &mut Canvas, x0: u16, y: u16, w: u16, v: &CallView) {
+struct Voice {
+    word: &'static str,
+    mic: &'static str,
+    sound: &'static str,
+    mic_style: Style,
+    sound_style: Style,
+    hint: String,
+}
+
+/// Call state as words. Colour repeats the word; it never carries it alone.
+fn voice_of(v: &CallView) -> Voice {
     let ctl = v.controls;
-    let white = Color::AnsiValue(231);
-    let grey = Color::AnsiValue(237);
-    let half = w.saturating_sub(2) / 2;
     let muted = ctl.muted.load(Ordering::Relaxed);
-    let ptt = ctl.ptt_mode.load(Ordering::Relaxed);
-    let talking = ctl.transmitting.load(Ordering::Relaxed);
-    let (mic_style, mic_big, mic_small) = if muted {
-        (
-            Style::bold(INK).on(grey),
-            "MIC OFF".to_string(),
-            "they can't hear you · click or press m to talk".to_string(),
-        )
-    } else if ptt && !ctl.talk.load(Ordering::Relaxed) {
-        (
-            Style::bold(Color::AnsiValue(16)).on(Color::AnsiValue(214)),
-            "MIC READY".to_string(),
-            if v.hold_ptt {
-                format!("hold {} to talk · m to turn off", v.ptt_key)
-            } else {
-                format!("tap {} to talk · m to turn off", v.ptt_key)
-            },
-        )
-    } else if talking || (v.tick / 4).is_multiple_of(2) {
-        (
-            Style::bold(white).on(Color::AnsiValue(160)),
-            "● MIC LIVE".to_string(),
-            format!("{} can hear you · m to mute", v.name),
-        )
-    } else {
-        // Live but quiet: pulse between two reds so it never looks idle.
-        (
-            Style::bold(white).on(Color::AnsiValue(124)),
-            "● MIC LIVE".to_string(),
-            format!("{} can hear you · m to mute", v.name),
-        )
-    };
     let deaf = ctl.deafened.load(Ordering::Relaxed);
-    let they_talk = v.call.jitter.lock().unwrap().level > 0.02;
-    let (snd_style, snd_big, snd_small) = if deaf {
-        (
-            Style::bold(INK).on(grey),
-            "SOUND OFF".to_string(),
-            if they_talk {
-                format!("{} is talking · press s to listen", v.name)
-            } else {
-                "you don't hear them · click or press s to listen".to_string()
-            },
-        )
+    let ptt = ctl.ptt_mode.load(Ordering::Relaxed);
+    let talking = ctl.transmitting.load(Ordering::Relaxed) && !muted;
+    let ready = ptt && !ctl.talk.load(Ordering::Relaxed) && !muted;
+    let they = v.peer_level > 0.02;
+    let word = if talking {
+        "SPEAKING"
+    } else if muted && deaf {
+        "SILENT"
+    } else if muted {
+        "MIC OFF"
+    } else if deaf {
+        "SOUND OFF"
+    } else if ready {
+        "READY"
     } else {
-        (
-            Style::bold(Color::AnsiValue(16)).on(Color::AnsiValue(78)),
-            "SOUND ON".to_string(),
-            format!("you hear {} · s to turn off", v.name),
-        )
+        "LIVE"
     };
-    for (x, style, big, small) in [
-        (x0, mic_style, &mic_big, &mic_small),
-        (x0 + half + 2, snd_style, &snd_big, &snd_small),
-    ] {
-        c.fill(x, y, half, 3, style);
-        c.center_in(x, half, y, big, style);
-        let key = if x == x0 { 'm' } else { 's' };
-        c.hit(x, y, half, 3, Hit::Key(KeyCode::Char(key)));
-        let small: String = clean(small).chars().take(half as usize).collect();
-        c.center_in(
-            x,
-            half,
-            y + 1,
-            &small,
-            Style {
-                bold: false,
-                ..style
-            },
+    let mic = if muted {
+        "MIC OFF"
+    } else if ready {
+        "MIC READY"
+    } else if talking {
+        "MIC LIVE"
+    } else {
+        "MIC OPEN"
+    };
+    let sound = if deaf { "SOUND OFF" } else { "SOUND ON" };
+    let mic_style = if muted {
+        Style::bold(WHITE).on(MUTED_BG)
+    } else if talking {
+        Style::bold(WHITE).on(LIVE_BG)
+    } else {
+        // Hot mic that is not currently sending: amber, and the word says so.
+        Style::bold(BLACK).on(READY_BG)
+    };
+    let sound_style = if deaf {
+        Style::bold(WHITE).on(MUTED_BG)
+    } else {
+        Style::bold(BLACK).on(HEAR_BG)
+    };
+    let hint = if muted && deaf {
+        "mic off and sound off · m to talk, s to listen".to_string()
+    } else if muted {
+        if they {
+            format!("{} is talking · m to talk", v.name)
+        } else {
+            "they can't hear you · m to talk".to_string()
+        }
+    } else if ready {
+        if v.hold_ptt {
+            format!("hold {} to talk", v.ptt_key)
+        } else {
+            format!("tap {} to talk", v.ptt_key)
+        }
+    } else if talking {
+        format!("{} can hear you · m to mute", v.name)
+    } else if deaf {
+        if they {
+            format!("{} is talking · s to listen", v.name)
+        } else {
+            "you don't hear them · s to listen".to_string()
+        }
+    } else {
+        "open voice · m to mute".to_string()
+    };
+    Voice {
+        word,
+        mic,
+        sound,
+        mic_style,
+        sound_style,
+        hint,
+    }
+}
+
+/// A ruled band on the dark headline surface. `h` includes the top and bottom
+/// rules. The detail sits on the first inner row; callers draw further rows.
+struct Band<'a> {
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    title: &'a str,
+    right: &'a str,
+    detail: &'a str,
+}
+
+fn draw_band(c: &mut Canvas, b: &Band<'_>) {
+    let Band {
+        x,
+        y,
+        w,
+        h,
+        title,
+        right,
+        detail,
+    } = *b;
+    if w < 4 || h < 3 {
+        return;
+    }
+    let edge = on_hud(HUD_DIM, false);
+    let body = on_hud(HUD_FG, false);
+    c.fill(x, y, w, h, body);
+    let inner = (w - 2) as usize;
+    c.text(x, y, &format!("┌{}┐", "─".repeat(inner)), edge);
+    for row in 1..h - 1 {
+        c.text(x, y + row, "│", edge);
+        c.text(x + w - 1, y + row, "│", edge);
+    }
+    c.text(x, y + h - 1, &format!("└{}┘", "─".repeat(inner)), edge);
+    let label = format!(" {title} ");
+    if (label.chars().count() as u16) + 4 < w {
+        c.text(x + 2, y, &label, on_hud(HUD_GOLD, true));
+    }
+    if !right.is_empty() {
+        let rw = right.chars().count() as u16;
+        if x + 2 + label.chars().count() as u16 + 2 + rw < x + w {
+            c.text(x + w - rw - 2, y, right, on_hud(HUD_GOLD, true));
+        }
+    }
+    let room = w.saturating_sub(4) as usize;
+    let detail: String = detail.chars().take(room).collect();
+    c.text(x + 2, y + 1, &detail, body);
+}
+
+/// Eighth-block meter on the headline band. Returns the column after it.
+fn paint_meter(c: &mut Canvas, x: u16, y: u16, level: f32, width: usize) -> u16 {
+    let s = eighth_bar(level.clamp(0.0, 1.0).sqrt(), width);
+    let mut cx = x;
+    for ch in s.chars() {
+        let st = if ch == '░' {
+            on_hud(HUD_DIM, false)
+        } else {
+            on_hud(HUD_GOLD, true)
+        };
+        cx = c.text(cx, y, &ch.to_string(), st);
+    }
+    cx
+}
+
+fn draw_meter_row(c: &mut Canvas, x0: u16, y: u16, w: u16, v: &CallView, voice: &Voice) {
+    let bar_w = if w >= 78 { 10 } else { 6 };
+    let mut x = x0 + 2;
+    let mic = format!(" {} ", voice.mic);
+    let mic_start = x;
+    x = c.text(x, y, &mic, voice.mic_style);
+    x = paint_meter(c, x + 1, y, v.mic_level, bar_w);
+    x = c.text(
+        x + 1,
+        y,
+        &format!("{:>3}%", level_pct(v.mic_level)),
+        on_hud(HUD_FG, true),
+    );
+    c.hit(mic_start, y, x - mic_start, 1, Hit::Key(KeyCode::Char('m')));
+    let gap = 3u16;
+    if x + gap + 16 < x0 + w {
+        x += gap;
+        let snd = format!(" {} ", voice.sound);
+        let snd_start = x;
+        x = c.text(x, y, &snd, voice.sound_style);
+        c.hit(
+            snd_start,
+            y,
+            (x0 + w).saturating_sub(snd_start),
+            1,
+            Hit::Key(KeyCode::Char('s')),
+        );
+        x = paint_meter(c, x + 1, y, v.peer_level, bar_w);
+        let _ = c.text(
+            x + 1,
+            y,
+            &format!("{:>3}%", level_pct(v.peer_level)),
+            on_hud(HUD_FG, true),
         );
     }
 }
 
 /// The other person's character card (1:1 calls).
-fn draw_peer_card(c: &mut Canvas, px: u16, top: u16, cw: u16, v: &CallView) {
-    c.frame(px, top, cw, 9, v.name, Style::fg(GOLD));
+fn draw_peer_card(c: &mut Canvas, px: u16, top: u16, cw: u16, ch: u16, v: &CallView) {
+    c.frame(px, top, cw, ch, v.name, Style::fg(LINE));
     match v.peer {
         Some(p) => {
             let pc = TIER_COLORS[hero::tier(p.level)];
@@ -2008,6 +2217,8 @@ struct CallView<'a> {
     hero: &'a Hero,
     peer: Option<&'a PeerCard>,
     name: &'a str,
+    /// DIRECT or RELAY.
+    path: &'a str,
     route: &'a str,
     sn: &'a str,
     /// In a group call, whose safety number `sn` is (empty in 1:1).
@@ -2017,7 +2228,6 @@ struct CallView<'a> {
     /// A reconnect of the same casting: the roll is already known.
     rejoined: bool,
     since: Duration,
-    call: &'a Call,
     controls: &'a Controls,
     log: &'a VecDeque<Missive>,
     typing: Option<&'a Field>,
@@ -2027,40 +2237,77 @@ struct CallView<'a> {
     ptt_key: String,
     ptt_code: KeyCode,
     tick: u64,
+    roster: &'a [(u8, String)],
+    is_host: bool,
+    my_id: Option<u8>,
+    /// Smoothed levels, 0.0 to 1.0.
+    mic_level: f32,
+    peer_level: f32,
+    speaker_levels: &'a [(u8, f32)],
+    loss: f64,
+    files: &'a [crate::transfer::Progress],
 }
 
 fn meter(v: f32, width: usize) -> String {
-    let n = ((v.clamp(0.0, 1.0)).sqrt() * width as f32) as usize;
-    format!("{}{}", "▮".repeat(n), "·".repeat(width - n.min(width)))
+    eighth_bar(v.clamp(0.0, 1.0).sqrt(), width)
 }
 
 fn draw_call(c: &mut Canvas, v: &CallView) {
     let w = c.w.min(100);
     let x0 = c.w.saturating_sub(w) / 2;
     let secs = v.since.as_secs();
-    let roster_len = v.call.roster().len();
-    c.center(
-        0,
-        &format!(
-            "✦ SENDING ✦  linked with {} · {} · {:02}:{:02}",
-            if roster_len > 2 {
-                format!("a party of {roster_len}")
-            } else {
-                v.name.to_string()
-            },
-            v.route,
-            secs / 60,
-            secs % 60
-        ),
-        Style::bold(GOLD),
+    let roster_len = v.roster.len();
+    let voice = voice_of(v);
+    let clock = if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
+    } else {
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    };
+    let who = if roster_len > 2 {
+        format!("a party of {roster_len}")
+    } else {
+        v.name.to_string()
+    };
+    let enc = if v.sn.is_empty() {
+        "ENCRYPTING"
+    } else {
+        "ENCRYPTED"
+    };
+    let motion = if voice.word == "SPEAKING" {
+        format!(" {}", spin(v.tick))
+    } else {
+        String::new()
+    };
+    let headline = format!("{}{motion}", voice.word);
+    let detail = format!("with {who}  ·  {} {}  ·  {enc}", v.path, v.route);
+    draw_band(
+        c,
+        &Band {
+            x: x0,
+            y: 0,
+            w,
+            h: 5,
+            title: &headline,
+            right: &clock,
+            detail: &detail,
+        },
     );
-
-    draw_status_bars(c, x0, 2, w, v);
+    draw_meter_row(c, x0, 2, w, v, &voice);
+    let hint: String = voice
+        .hint
+        .chars()
+        .take(w.saturating_sub(4) as usize)
+        .collect();
+    c.text(x0 + 2, 3, &hint, on_hud(HUD_DIM, false));
 
     // Two cards.
     let cw = (w / 2).saturating_sub(1);
-    let top = 6u16;
-    c.frame(x0, top, cw, 9, "YOU", Style::fg(GOLD));
+    let short = c.h < 34;
+    // Portrait is five rows starting at top+2, so a 7-row card paints over its
+    // own bottom rule. Eight rows keeps the rule on a 24-line terminal.
+    let card_h: u16 = if short { 8 } else { 9 };
+    let top = 5u16;
+    c.frame(x0, top, cw, card_h, "YOU", Style::fg(LINE));
     let h = v.hero;
     let col = TIER_COLORS[hero::tier(h.level())];
     for (i, l) in h.class.portrait().iter().enumerate() {
@@ -2082,27 +2329,29 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
     );
 
     let px = x0 + cw + 2;
-    let roster = v.call.roster();
+    let roster = v.roster;
+    let rows = (card_h as usize).saturating_sub(2);
     if roster.len() > 2 {
-        // Group call: everyone on the line, with a live "talking" meter.
+        // Group call: everyone on the line, with a live level (shape and %).
         c.frame(
             px,
             top,
             cw,
-            9,
+            card_h,
             &format!("ON THE LINE ({})", roster.len()),
-            Style::fg(GOLD),
+            Style::fg(LINE),
         );
-        let levels = v.call.jitter.lock().unwrap().levels();
-        let me_id = v.call.my_id();
-        for (i, (id, n)) in roster.iter().take(7).enumerate() {
+        let me_id = v.my_id;
+        let extra = roster.len() > rows;
+        let show = if extra { rows.saturating_sub(1) } else { rows };
+        for (i, (id, n)) in roster.iter().take(show).enumerate() {
             let y = top + 1 + i as u16;
             let you = Some(*id) == me_id || (me_id.is_none() && *n == v.hero.name);
-            let label: String = clean(n).chars().take(18).collect();
+            let label: String = clean(n).chars().take(14).collect();
             let level = if you {
-                v.controls.mic_level()
+                v.mic_level
             } else {
-                levels
+                v.speaker_levels
                     .iter()
                     .find(|(s, _)| s == id)
                     .map(|(_, l)| *l)
@@ -2116,29 +2365,30 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
             } else {
                 Style::fg(INK)
             };
-            let mark = if talking { "●" } else { " " };
+            let mark = if talking { "●" } else { "○" };
             let suffix = if you { " (you)" } else { "" };
             c.text(px + 2, y, &format!("{mark} {label}{suffix}"), style);
+            let bar = format!("{} {:>3}%", meter(level, 6), level_pct(level));
             c.text(
-                px + cw.saturating_sub(12),
+                px + cw.saturating_sub(2 + bar.chars().count() as u16),
                 y,
-                &meter(level, 8),
+                &bar,
                 Style::fg(if talking { EMERALD } else { DIM }),
             );
         }
-        if roster.len() > 7 {
+        if extra {
             c.text(
                 px + 2,
-                top + 8,
-                &format!("...and {} more", roster.len() - 7),
+                top + card_h - 2,
+                &format!("...and {} more", roster.len() - show),
                 Style::fg(DIM),
             );
         }
     } else {
-        draw_peer_card(c, px, top, cw, v);
+        draw_peer_card(c, px, top, cw, card_h, v);
     }
     // Opening rolls.
-    let ry = top + 10;
+    let ry = top + card_h;
     let tumbling = !v.rejoined && v.since < Duration::from_millis(1200);
     if tumbling {
         let f = (v.tick * 7 % 20) + 1;
@@ -2167,104 +2417,112 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
         }
     }
 
-    // The seal.
+    // The seal. Digits stay whole: on a narrow screen they drop to their own
+    // line instead of being clipped, and the instruction wraps.
     let sy = ry + 3;
     c.text(x0, sy, "Runic seal ", Style::fg(DIM));
     c.text(x0 + 11, sy, v.seal, Style::bold(ARCANE));
-    c.text(x0, sy + 1, "Safety no. ", Style::fg(DIM));
-    let end = c.text(x0 + 11, sy + 1, v.sn, Style::bold(INK));
-    if v.sn_who.is_empty() {
-        c.text(
-            x0,
-            sy + 2,
-            "Read the first six groups aloud together. If any differ, an impostor walks among you: hang up.",
-            Style::fg(DIM),
-        );
+    let lock = if v.sn.is_empty() {
+        "ENCRYPTING"
     } else {
-        // Group call: one number per person; check each with that person.
-        c.text(
-            end + 1,
-            sy + 1,
-            &format!("({})", clean(v.sn_who)),
-            Style::fg(GOLD),
-        );
-        if v.call.is_host() {
-            c.hit(x0, sy, w, 2, Hit::Key(KeyCode::Char('w')));
-            c.text(
-                x0,
-                sy + 2,
-                "Each person has their own number: read six groups with them. w: next person.",
-                Style::fg(DIM),
-            );
-        } else {
-            c.text(
-                x0,
-                sy + 2,
-                "This is your number with the host: read six groups with them. If any differ, hang up.",
-                Style::fg(DIM),
-            );
-        }
-    }
-
-    // Meters.
-    let my = sy + 4;
-    let ctl = v.controls;
-    let j = v.call.jitter.lock().unwrap();
-    let st = j.stats;
-    let total = (st.played + st.fec + st.concealed).max(1);
-    let loss = 100.0 * (st.fec + st.concealed) as f64 / total as f64;
-    let (state, sstyle) = if ctl.muted.load(Ordering::Relaxed) {
-        ("SILENCED", Style::bold(BLOOD))
-    } else if ctl.transmitting.load(Ordering::Relaxed) {
-        ("● SPEAKING", Style::bold(EMERALD))
-    } else {
-        ("  quiet", Style::fg(DIM))
+        "ENCRYPTED"
     };
+    let who = if v.sn_who.is_empty() {
+        String::new()
+    } else {
+        format!("({})", clean(v.sn_who))
+    };
+    let beside = w.saturating_sub(11);
+    let digits = v.sn.chars().count() as u16;
+    let who_w = who.chars().count() as u16;
+    let gap = u16::from(!who.is_empty());
+    let number_bottom = if digits + who_w + gap <= beside {
+        c.text(x0, sy + 1, &format!("{lock:<11}"), Style::bold(EMERALD));
+        let end = c.text(x0 + 11, sy + 1, v.sn, Style::bold(INK));
+        if !who.is_empty() {
+            c.text(end + 1, sy + 1, &who, Style::fg(GOLD));
+        }
+        sy + 1
+    } else {
+        c.text(x0, sy + 1, lock, Style::bold(EMERALD));
+        let row = sy + 2;
+        if digits > w {
+            let rows = c.para(x0, row, w, v.sn, Style::bold(INK));
+            let bottom = row + rows.saturating_sub(1);
+            if who.is_empty() {
+                bottom
+            } else {
+                c.text(x0, bottom + 1, &who, Style::fg(GOLD));
+                bottom + 1
+            }
+        } else {
+            let end = c.text(x0, row, v.sn, Style::bold(INK));
+            if !who.is_empty() && end + 1 + who_w <= x0 + w {
+                c.text(end + 1, row, &who, Style::fg(GOLD));
+                row
+            } else if !who.is_empty() {
+                c.text(x0, row + 1, &who, Style::fg(GOLD));
+                row + 1
+            } else {
+                row
+            }
+        }
+    };
+    let instr = if v.sn_who.is_empty() {
+        "Read the first six groups aloud together. If any differ, an impostor walks among you: hang up."
+    } else if v.is_host {
+        "Each person has their own number: read six groups with them. w: next person."
+    } else {
+        "This is your number with the host: read six groups with them. If any differ, hang up."
+    };
+    if !v.sn_who.is_empty() && v.is_host {
+        c.hit(
+            x0,
+            sy,
+            w,
+            number_bottom - sy + 1,
+            Hit::Key(KeyCode::Char('w')),
+        );
+    }
+    let instr_rows = c.para(x0, number_bottom + 1, w, instr, Style::fg(DIM));
+
+    // One line of wards. Levels live in the headline, so this does not repeat them.
+    let my = number_bottom + 1 + instr_rows;
+    let ctl = v.controls;
+    let loss = v.loss;
     let mode = if ctl.ptt_mode.load(Ordering::Relaxed) {
-        "concentration (push-to-talk)"
+        "push-to-talk"
     } else {
         "open voice"
     };
-    let mut x = c.text(x0, my, &format!("{state:<11}"), sstyle);
-    x = c.text(x, my, "you ", Style::fg(DIM));
-    x = c.text(x, my, &meter(ctl.mic_level(), 8), Style::fg(EMERALD));
-    let them = if roster_len > 2 { "others" } else { v.name };
-    x = c.text(x + 2, my, &format!("{them} "), Style::fg(DIM));
-    x = c.text(x, my, &meter(j.level, 8), Style::fg(SKY));
-    drop(j);
-    let weave = if loss > 5.0 {
+    let weave = if loss > 5.0 { "HIGH" } else { "low" };
+    let weave_style = if loss > 5.0 {
         Style::bold(BLOOD)
     } else {
         Style::fg(DIM)
     };
-    x = c.text(x + 2, my, &format!("weave loss {loss:.1}%"), weave);
-    let _ = x;
-    c.text(
+    let x = c.text(
         x0,
-        my + 1,
+        my,
         &format!(
-            "{mode} · noise ward {} · echo ward {} (speakers {})",
+            "{mode} · noise {} · echo {} · loss {loss:.1}% ",
             if ctl.denoise.load(Ordering::Relaxed) {
-                "up"
+                "on"
             } else {
-                "down"
+                "off"
             },
             if ctl.echo_cancel.load(Ordering::Relaxed) {
-                "up"
+                "on (speakers OK)"
             } else {
-                "down"
-            },
-            if ctl.echo_cancel.load(Ordering::Relaxed) {
-                "OK"
-            } else {
-                "will echo: use headphones"
+                "off (use headphones)"
             }
         ),
         Style::fg(DIM),
     );
+    c.text(x, my, weave, weave_style);
 
     // Files in flight, one bar each, just above the footer.
-    let files = v.call.file_progress();
+    let files = v.files;
     let moving: Vec<_> = files
         .iter()
         .filter(|p| !(p.dir == Direction::Down && p.phase == Phase::Offered))
@@ -2304,16 +2562,9 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
     }
 
     // Missives.
-    let ly = my + 3;
+    let ly = my + 1;
     if bottom > ly + 2 {
-        c.frame(
-            x0,
-            ly,
-            w,
-            bottom - ly,
-            "MISSIVES",
-            Style::fg(Color::AnsiValue(94)),
-        );
+        c.frame(x0, ly, w, bottom - ly, "MISSIVES", Style::fg(MISSIVE));
         let rows = (bottom - ly).saturating_sub(2) as usize;
         let mut lines: Vec<(String, Style)> = Vec::new();
         for m in v.log {
@@ -2403,13 +2654,12 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
         ]);
         let rows = c.buttons(x0, fy, w, &items);
         if rows == 1 {
-            c.text(x0, fy + 1, v.devices, Style::fg(Color::AnsiValue(238)));
+            c.text(x0, fy + 1, v.devices, Style::fg(DIM));
         }
     }
 }
 
 use crate::transfer::{human_size, Direction, Phase};
-use crossterm::style::Color;
 
 fn reward_screen(
     term: &mut Term,
@@ -2423,7 +2673,8 @@ fn reward_screen(
         let mut c = term.canvas();
         draw_backdrop(&mut c);
         let (x, y, w) = panel(&mut c, 64, 15, "THE SENDING FADES");
-        c.center_in(x, w, y, why, Style::fg(PARCHMENT));
+        c.center_in(x, w, y, "CALL ENDED", Style::bold(GOLD));
+        c.center_in(x, w, y + 1, why, Style::fg(PARCHMENT));
         c.center_in(
             x,
             w,
@@ -2486,7 +2737,12 @@ pub fn ensure_hero(term: &mut Term, home: &Home) -> Result<Option<Hero>> {
 
 #[cfg(test)]
 mod tests {
+    use super::hero::{Ancestry, Class, PeerCard, StatRoll};
     use super::*;
+    use super::{
+        draw_call, draw_tavern, draw_wait, glide, phase_headline, runes, CallView, Contact,
+        Controls, Hero, Identity, Invite, KeyCode, Missive, Ordering,
+    };
 
     #[test]
     fn a_host_lets_back_in_everyone_it_let_in() {
@@ -2533,5 +2789,242 @@ mod tests {
         );
         let no_relay = HostSetup { relay: None, ..h };
         assert!(no_relay.rooms(&[]).is_none());
+    }
+
+    fn sample_hero(name: &str, class: Class) -> Hero {
+        let mut h = Hero::new(name, Ancestry::Human, class).unwrap();
+        h.base = Some([15, 14, 13, 12, 10, 8]);
+        h.xp = 300;
+        h.rolls = vec![StatRoll { dice: [6, 5, 4, 3] }; 6];
+        h
+    }
+
+    fn paint_call(path: &str, route: &str, tune: impl FnOnce(&Controls)) -> String {
+        paint_call_at(100, 40, path, route, tune)
+    }
+
+    fn paint_call_at(
+        w: u16,
+        h: u16,
+        path: &str,
+        route: &str,
+        tune: impl FnOnce(&Controls),
+    ) -> String {
+        let hero = sample_hero("ReXoR", Class::Fighter);
+        let friend = sample_hero("Shawna", Class::Bard);
+        let peer = PeerCard::parse(&friend.card(17)).unwrap();
+        let ctl = Controls::new(true, true);
+        tune(&ctl);
+        let log = VecDeque::from([Missive::note("the line is up".into())]);
+        let roster = vec![(0u8, "ReXoR".into()), (1, "Shawna".into())];
+        let sn = "12345 67890 11111 22222 33333 44444 55555 66666 77777 88888 99999 00000";
+        let seal = runes(sn);
+        let files = Vec::new();
+        let levels = vec![(1u8, 0.4f32)];
+        let v = CallView {
+            hero: &hero,
+            peer: Some(&peer),
+            name: "Shawna",
+            path,
+            route,
+            sn,
+            sn_who: "",
+            seal: &seal,
+            my_roll: 14,
+            rejoined: true,
+            since: Duration::from_secs(95),
+            controls: &ctl,
+            log: &log,
+            typing: None,
+            picking: None,
+            devices: "Mic: fake   Speaker: fake",
+            hold_ptt: true,
+            ptt_key: "space".into(),
+            ptt_code: KeyCode::Char(' '),
+            tick: 4,
+            roster: &roster,
+            is_host: false,
+            my_id: None,
+            mic_level: 0.36,
+            peer_level: 0.16,
+            speaker_levels: &levels,
+            loss: 0.4,
+            files: &files,
+        };
+        let mut c = Canvas::new(w, h);
+        draw_call(&mut c, &v);
+        c.plain()
+    }
+
+    #[test]
+    fn call_screen_states_are_words_and_meters_are_eighths() {
+        let live = paint_call("DIRECT", "to 10.0.0.8:7777", |ctl| {
+            ctl.muted.store(false, Ordering::Relaxed);
+            ctl.deafened.store(false, Ordering::Relaxed);
+            ctl.transmitting.store(true, Ordering::Relaxed);
+            ctl.talk.store(true, Ordering::Relaxed);
+        });
+        assert!(live.contains("SPEAKING"), "{live}");
+        assert!(live.contains("DIRECT"));
+        assert!(live.contains("ENCRYPTED"));
+        assert!(live.contains("MIC LIVE"));
+        assert!(live.contains("SOUND ON"));
+        assert!(live.contains("Shawna"));
+        assert!(live.contains('%'));
+        assert!(
+            live.contains('█') || live.contains('▌') || live.contains('▊'),
+            "{live}"
+        );
+        assert!(live.contains("12345"));
+        assert!(live.contains("01:35"), "clock");
+
+        let silent = paint_call("DIRECT", "to 10.0.0.8:7777", |ctl| {
+            ctl.muted.store(true, Ordering::Relaxed);
+            ctl.deafened.store(true, Ordering::Relaxed);
+        });
+        assert!(silent.contains("SILENT"), "{silent}");
+        assert!(silent.contains("MIC OFF"));
+        assert!(silent.contains("SOUND OFF"));
+
+        let relay = paint_call(
+            "RELAY",
+            "via the relay, still trying for a direct path",
+            |ctl| {
+                ctl.muted.store(false, Ordering::Relaxed);
+                ctl.deafened.store(false, Ordering::Relaxed);
+                ctl.ptt_mode.store(true, Ordering::Relaxed);
+                ctl.talk.store(false, Ordering::Relaxed);
+            },
+        );
+        assert!(relay.contains("RELAY"), "{relay}");
+        assert!(relay.contains("READY"));
+        assert!(relay.contains("MIC READY"));
+        assert!(relay.contains("hold space"));
+    }
+
+    #[test]
+    fn group_roster_shows_who_and_a_level() {
+        let hero = sample_hero("ReXoR", Class::Fighter);
+        let ctl = Controls::new(false, true);
+        ctl.muted.store(false, Ordering::Relaxed);
+        ctl.deafened.store(false, Ordering::Relaxed);
+        let log = VecDeque::new();
+        let roster = vec![
+            (0u8, "ReXoR".into()),
+            (1, "Shawna".into()),
+            (2, "Brett".into()),
+        ];
+        let levels = vec![(1u8, 0.5f32), (2, 0.0)];
+        let sn = "11111 22222 33333 44444 55555 66666 77777 88888 99999 00000 12345 67890";
+        let seal = runes(sn);
+        let files = Vec::new();
+        let v = CallView {
+            hero: &hero,
+            peer: None,
+            name: "Shawna",
+            path: "DIRECT",
+            route: "to 10.0.0.8:7777",
+            sn,
+            sn_who: "Shawna",
+            seal: &seal,
+            my_roll: 8,
+            rejoined: true,
+            since: Duration::from_secs(10),
+            controls: &ctl,
+            log: &log,
+            typing: None,
+            picking: None,
+            devices: "",
+            hold_ptt: false,
+            ptt_key: "space".into(),
+            ptt_code: KeyCode::Char(' '),
+            tick: 1,
+            roster: &roster,
+            is_host: true,
+            my_id: Some(0),
+            mic_level: 0.0,
+            peer_level: 0.5,
+            speaker_levels: &levels,
+            loss: 8.0,
+            files: &files,
+        };
+        let mut c = Canvas::new(100, 36);
+        draw_call(&mut c, &v);
+        let text = c.plain();
+        assert!(text.contains("party of 3"), "{text}");
+        assert!(text.contains("ON THE LINE (3)"));
+        assert!(text.contains('●') && text.contains('○'));
+        assert!(text.contains('%'));
+        assert!(text.contains("HIGH"), "loss is a word, not only a colour");
+        assert!(text.contains("ENCRYPTED"));
+        // Narrow and short screens still draw without panicking.
+        let mut small = Canvas::new(80, 24);
+        draw_call(&mut small, &v);
+        let small = small.plain();
+        assert!(small.contains("ON THE LINE"));
+        assert!(small.contains("ENCRYPTED"));
+        assert!(
+            small.contains("12345 67890"),
+            "the safety number stays whole on a narrow screen:\n{small}"
+        );
+    }
+
+    #[test]
+    fn tavern_and_phases_read_without_colour() {
+        let me = Identity::generate();
+        let hero = sample_hero("ReXoR", Class::Fighter);
+        let party = [Contact {
+            name: "Shawna".into(),
+            invite: Invite {
+                id: Identity::generate().public,
+                addr: Some("10.0.0.8:7777".into()),
+                token: None,
+            },
+        }];
+        let mut c = Canvas::new(100, 28);
+        draw_tavern(&mut c, &me, &hero, &party, 0, None, 2);
+        let text = c.plain();
+        assert!(text.contains("THE WHISPERING TAVERN"), "{text}");
+        assert!(text.contains("Shawna"));
+        assert!(text.contains("can be reached"));
+        assert!(text.contains("YOU"));
+        let (word, phase) = phase_headline("ATTUNED");
+        assert_eq!(word, "A T T U N I N G");
+        assert_eq!(phase, "WAITING");
+        let (word, phase) = phase_headline("CASTING SENDING");
+        assert_eq!(word, "C A S T I N G");
+        assert_eq!(phase, "CALLING");
+        let (word, phase) = phase_headline("RECONNECTING");
+        assert_eq!(word, "R E C O N N E C T I N G");
+        assert_eq!(phase, "CALLING BACK");
+
+        let mut w = Canvas::new(100, 32);
+        draw_wait(
+            &mut w,
+            "CASTING SENDING",
+            &[
+                "You speak Shawna's name and shape the words of the spell...".into(),
+                String::new(),
+                "(Is Shawna attuned, waiting for a Sending? They press `a` in their tavern.)"
+                    .into(),
+            ],
+            None,
+            Duration::from_secs(3),
+        );
+        let waiting = w.plain();
+        assert!(waiting.contains("C A S T I N G"), "{waiting}");
+        assert!(waiting.contains("CALLING"));
+        assert!(waiting.contains("ENCRYPTED once connected"));
+        assert!(waiting.contains("3s"));
+        assert!(waiting.contains("Shawna"));
+    }
+
+    #[test]
+    fn glide_eases_toward_the_level() {
+        let up = glide(0.0, 1.0);
+        assert!(up > 0.4 && up < 0.7, "{up}");
+        let down = glide(1.0, 0.0);
+        assert!(down > 0.6 && down < 0.8, "{down}");
+        assert_eq!(glide(0.5, 0.502), 0.502);
     }
 }

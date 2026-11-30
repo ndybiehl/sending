@@ -2,6 +2,18 @@
 //! only redraws what changed (no flicker, even in terminals without
 //! synchronized updates), a few drawing helpers, and the colour palette.
 //!
+//! Colours are truecolor when the terminal says it can do that
+//! (`COLORTERM=truecolor` / `24bit`, or `TERM` containing `truecolor` or
+//! `direct`), and a hand-picked 256-colour fallback otherwise, so macOS
+//! Terminal still looks right. `SENDING_COLOR=truecolor` or `256` overrides
+//! the detection. `SENDING_THEME=light` or `dark` overrides the background
+//! guess (`COLORFGBG`, else dark).
+//!
+//! Every cell has a background, so the same screen stays high-contrast on a
+//! light terminal and a dark one. The call headline sits on its own dark
+//! band either way. Nothing in the palette is the only carrier of a fact:
+//! meters have a track and a number, and states are words.
+//!
 //! Anything that came from the network goes through [`clean`] before it is
 //! drawn, so a friend's message can never smuggle terminal escape codes.
 
@@ -17,22 +29,202 @@ use crossterm::style::{
 use crossterm::terminal::SetTitle;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{execute, queue};
+use std::cell::Cell as TlCell;
 use std::io::{self, Write};
 use std::time::Duration;
 
-// Palette (256-colour, so it also works in macOS Terminal).
-pub const GOLD: Color = Color::AnsiValue(178);
-pub const PARCHMENT: Color = Color::AnsiValue(223);
-pub const INK: Color = Color::AnsiValue(252);
-pub const DIM: Color = Color::AnsiValue(243);
-pub const BLOOD: Color = Color::AnsiValue(160);
-pub const ARCANE: Color = Color::AnsiValue(141);
-pub const EMERALD: Color = Color::AnsiValue(114);
-pub const SKY: Color = Color::AnsiValue(75);
-pub const EMBER: Color = Color::AnsiValue(209);
+/// A palette entry. Resolved to truecolor or a 256-colour index at draw time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Swatch(u8);
 
-/// Name colour by tier (levels 1-4, 5-10, 11-16, 17-20) — unlocked by levelling.
-pub const TIER_COLORS: [Color; 4] = [EMERALD, SKY, ARCANE, Color::AnsiValue(214)];
+pub const GOLD: Swatch = Swatch(0);
+pub const PARCHMENT: Swatch = Swatch(1);
+pub const INK: Swatch = Swatch(2);
+pub const DIM: Swatch = Swatch(3);
+pub const BLOOD: Swatch = Swatch(4);
+pub const ARCANE: Swatch = Swatch(5);
+pub const EMERALD: Swatch = Swatch(6);
+pub const SKY: Swatch = Swatch(7);
+pub const EMBER: Swatch = Swatch(8);
+pub const TIER4: Swatch = Swatch(9);
+/// Quiet starfield marks.
+pub const NIGHT: Swatch = Swatch(10);
+pub const STAR: Swatch = Swatch(11);
+/// Dropped dice, and other text that should recede.
+pub const ASH: Swatch = Swatch(12);
+pub const BUTTON: Swatch = Swatch(13);
+pub const BUTTON_FG: Swatch = Swatch(14);
+/// Page background. Text defaults to this, so a light terminal cannot wash
+/// the ink out.
+pub const PAPER: Swatch = Swatch(15);
+pub const WHITE: Swatch = Swatch(16);
+pub const BLACK: Swatch = Swatch(17);
+pub const MUTED_BG: Swatch = Swatch(18);
+pub const LIVE_BG: Swatch = Swatch(19);
+pub const READY_BG: Swatch = Swatch(20);
+pub const HEAR_BG: Swatch = Swatch(21);
+/// Dark band behind the call-state headline (same on light and dark pages).
+pub const HUD: Swatch = Swatch(22);
+pub const HUD_FG: Swatch = Swatch(23);
+pub const HUD_DIM: Swatch = Swatch(24);
+pub const HUD_GOLD: Swatch = Swatch(25);
+pub const MISSIVE: Swatch = Swatch(26);
+/// Empty meter track.
+pub const TRACK: Swatch = Swatch(27);
+pub const LINE: Swatch = Swatch(28);
+
+/// Name colour by tier (levels 1-4, 5-10, 11-16, 17-20). Unlocked by levelling.
+pub const TIER_COLORS: [Swatch; 4] = [EMERALD, SKY, ARCANE, TIER4];
+
+const SWATCHES: usize = 29;
+
+/// `(r, g, b, ansi256)` for the dark page, then the light page.
+/// Bars, buttons, and the headline band are the same in both: they bring
+/// their own background.
+const DARK: [(u8, u8, u8, u8); SWATCHES] = [
+    (255, 208, 64, 220),  // GOLD
+    (255, 236, 214, 230), // PARCHMENT
+    (236, 240, 245, 255), // INK
+    (176, 186, 198, 249), // DIM
+    (255, 102, 102, 203), // BLOOD
+    (214, 184, 255, 183), // ARCANE
+    (96, 230, 156, 84),   // EMERALD
+    (126, 200, 255, 117), // SKY
+    (255, 168, 88, 215),  // EMBER
+    (255, 184, 64, 214),  // TIER4
+    (88, 96, 112, 240),   // NIGHT
+    (110, 118, 134, 242), // STAR
+    (120, 126, 140, 244), // ASH
+    (36, 42, 54, 236),    // BUTTON
+    (255, 214, 120, 220), // BUTTON_FG
+    (16, 20, 28, 234),    // PAPER
+    (255, 255, 255, 231), // WHITE
+    (16, 16, 16, 16),     // BLACK
+    (58, 62, 74, 238),    // MUTED_BG
+    (168, 28, 36, 160),   // LIVE_BG
+    (255, 186, 40, 214),  // READY_BG
+    (64, 200, 128, 78),   // HEAR_BG
+    (14, 18, 28, 234),    // HUD
+    (236, 240, 245, 255), // HUD_FG
+    (168, 178, 194, 249), // HUD_DIM
+    (255, 204, 72, 220),  // HUD_GOLD
+    (214, 176, 110, 179), // MISSIVE
+    (70, 78, 92, 238),    // TRACK
+    (214, 176, 96, 178),  // LINE
+];
+
+const LIGHT: [(u8, u8, u8, u8); SWATCHES] = [
+    (128, 72, 0, 130),    // GOLD
+    (42, 36, 30, 235),    // PARCHMENT
+    (22, 24, 30, 234),    // INK
+    (62, 68, 80, 238),    // DIM
+    (164, 24, 24, 124),   // BLOOD
+    (96, 40, 150, 91),    // ARCANE
+    (0, 110, 62, 28),     // EMERALD
+    (0, 78, 150, 25),     // SKY
+    (168, 68, 0, 130),    // EMBER
+    (140, 78, 0, 130),    // TIER4
+    (150, 140, 124, 144), // NIGHT
+    (130, 120, 104, 137), // STAR
+    (110, 102, 90, 95),   // ASH
+    (36, 32, 26, 235),    // BUTTON
+    (255, 220, 150, 222), // BUTTON_FG
+    (244, 239, 230, 230), // PAPER
+    (255, 255, 255, 231), // WHITE
+    (16, 16, 16, 16),     // BLACK
+    (58, 62, 74, 238),    // MUTED_BG
+    (168, 28, 36, 160),   // LIVE_BG
+    (255, 186, 40, 214),  // READY_BG
+    (64, 200, 128, 78),   // HEAR_BG
+    (14, 18, 28, 234),    // HUD
+    (236, 240, 245, 255), // HUD_FG
+    (168, 178, 194, 249), // HUD_DIM
+    (255, 204, 72, 220),  // HUD_GOLD
+    (120, 72, 0, 94),     // MISSIVE
+    (180, 172, 158, 145), // TRACK
+    (120, 72, 0, 94),     // LINE
+];
+
+thread_local! {
+    static MODE: TlCell<Option<(bool, bool)>> = const { TlCell::new(None) };
+}
+
+/// `(light theme, truecolor)`.
+fn mode() -> (bool, bool) {
+    MODE.with(|m| {
+        if let Some(v) = m.get() {
+            return v;
+        }
+        let v = detect_mode();
+        m.set(Some(v));
+        v
+    })
+}
+
+fn detect_mode() -> (bool, bool) {
+    let light = match std::env::var("SENDING_THEME") {
+        Ok(v) if v.eq_ignore_ascii_case("light") => true,
+        Ok(_) => false,
+        Err(_) => std::env::var("COLORFGBG").ok().is_some_and(|v| {
+            // "fg;bg". 7 and 15 are the white / bright-white backgrounds.
+            v.split(';')
+                .nth(1)
+                .is_some_and(|bg| bg == "7" || bg == "15")
+        }),
+    };
+    let truecolor = match std::env::var("SENDING_COLOR") {
+        Ok(v) if v.eq_ignore_ascii_case("truecolor") || v == "24bit" || v == "24" => true,
+        Ok(_) => false,
+        Err(_) => {
+            let ct = std::env::var("COLORTERM")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let term = std::env::var("TERM")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            ct == "truecolor"
+                || ct == "24bit"
+                || term.contains("truecolor")
+                || term.contains("direct")
+        }
+    };
+    (light, truecolor)
+}
+
+/// Pin the palette for a test. The next frame on this thread uses it.
+pub fn force_palette(light: bool, truecolor: bool) {
+    MODE.with(|m| m.set(Some((light, truecolor))));
+}
+
+/// Forget a pinned palette so the next frame detects the terminal again.
+pub fn reset_palette() {
+    MODE.with(|m| m.set(None));
+}
+
+/// Resolved sRGB and the 256-colour index for `s` on the given page.
+pub fn swatch_spec(light: bool, s: Swatch) -> (u8, u8, u8, u8) {
+    let table = if light { &LIGHT } else { &DARK };
+    table[s.0 as usize]
+}
+
+fn resolve(s: Swatch) -> Color {
+    let (light, truecolor) = mode();
+    let (r, g, b, ansi) = swatch_spec(light, s);
+    if truecolor {
+        Color::Rgb { r, g, b }
+    } else {
+        Color::AnsiValue(ansi)
+    }
+}
+
+/// Foreground on the headline band.
+pub fn on_hud(fg: Swatch, bold: bool) -> Style {
+    Style {
+        fg,
+        bold,
+        bg: Some(HUD),
+    }
+}
 
 /// Remove control characters (ESC, BEL, CR, ...) so text from a peer cannot
 /// move the cursor, retitle the window, or forge parts of the screen, and
@@ -62,29 +254,30 @@ pub fn is_invisible_format(c: char) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Style {
-    pub fg: Color,
+    pub fg: Swatch,
     pub bold: bool,
-    /// Background colour; `None` leaves the terminal's own background.
-    pub bg: Option<Color>,
+    /// Background. `None` is the page ([`PAPER`]), never the terminal's own
+    /// colour, so light and dark terminals both stay readable.
+    pub bg: Option<Swatch>,
 }
 
 impl Style {
-    pub const fn fg(fg: Color) -> Self {
+    pub const fn fg(fg: Swatch) -> Self {
         Style {
             fg,
             bold: false,
-            bg: None,
+            bg: Some(PAPER),
         }
     }
-    pub const fn bold(fg: Color) -> Self {
+    pub const fn bold(fg: Swatch) -> Self {
         Style {
             fg,
             bold: true,
-            bg: None,
+            bg: Some(PAPER),
         }
     }
     /// Same style on a solid background.
-    pub const fn on(self, bg: Color) -> Self {
+    pub const fn on(self, bg: Swatch) -> Self {
         Style {
             bg: Some(bg),
             ..self
@@ -142,6 +335,7 @@ pub enum Hit {
 }
 
 /// One frame. Draw into it, then [`Term::present`] it.
+#[derive(Clone)]
 pub struct Canvas {
     pub w: u16,
     pub h: u16,
@@ -151,7 +345,7 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    fn new(w: u16, h: u16) -> Self {
+    pub(crate) fn new(w: u16, h: u16) -> Self {
         Canvas {
             w,
             h,
@@ -311,12 +505,7 @@ impl Canvas {
     /// Clicking it is the same as pressing `code`. Returns the x after it.
     pub fn button(&mut self, x: u16, y: u16, key: &str, label: &str, code: KeyCode) -> u16 {
         let start = x;
-        let mut end = self.text(
-            x,
-            y,
-            &format!(" {key} "),
-            Style::bold(GOLD).on(Color::AnsiValue(236)),
-        );
+        let mut end = self.text(x, y, &format!(" {key} "), Style::bold(BUTTON_FG).on(BUTTON));
         end = self.text(end + 1, y, label, Style::fg(PARCHMENT));
         self.hit(start, y, end - start, 1, Hit::Key(code));
         end + 2
@@ -361,17 +550,85 @@ impl Canvas {
         }
     }
 
-    /// A horizontal bar `filled` of `width`.
+    /// A horizontal bar `filled` of `width`, in eighth-block steps so a level
+    /// can move by an eighth of a cell instead of jumping a whole block.
+    /// The empty track is `░`, so the length is visible without colour.
     pub fn bar(&mut self, x: u16, y: u16, width: u16, frac: f32, on: Style) {
-        let n = ((frac.clamp(0.0, 1.0)) * width as f32).round() as u16;
-        self.text(x, y, &"█".repeat(n as usize), on);
-        self.text(
-            x + n,
-            y,
-            &"░".repeat(width.saturating_sub(n) as usize),
-            Style::fg(DIM),
-        );
+        let s = eighth_bar(frac, width as usize);
+        let track = Style {
+            fg: TRACK,
+            bold: false,
+            bg: on.bg,
+        };
+        let mut cx = x;
+        for ch in s.chars() {
+            let st = if ch == '░' { track } else { on };
+            cx = self.text(cx, y, &ch.to_string(), st);
+        }
     }
+
+    /// The frame as plain text (one row per line, trailing spaces removed).
+    /// Wide characters keep a single column in the string; this is for tests
+    /// and text captures, not for measuring the terminal.
+    pub fn plain(&self) -> String {
+        let mut lines = Vec::with_capacity(self.h as usize);
+        for y in 0..self.h {
+            let mut s = String::new();
+            let mut x = 0usize;
+            while x < self.w as usize {
+                let ch = self.cells[y as usize * self.w as usize + x].ch;
+                if ch != WIDE_PAD {
+                    s.push(ch);
+                }
+                x += 1;
+            }
+            while s.ends_with(' ') {
+                s.pop();
+            }
+            lines.push(s);
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+
+    /// How many cells differ. A full repaint when the size changed.
+    pub fn diff_count(&self, prev: &Canvas) -> usize {
+        if self.w != prev.w || self.h != prev.h {
+            return self.cells.len();
+        }
+        self.cells
+            .iter()
+            .zip(&prev.cells)
+            .filter(|(a, b)| a != b)
+            .count()
+    }
+}
+
+/// Smooth level bar. `frac` is 0.0 to 1.0 across `width` cells, each cell
+/// one of eight block steps (`▏▎▍▌▋▊▉█`) with `░` for the empty track.
+pub fn eighth_bar(frac: f32, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let steps = (frac.clamp(0.0, 1.0) * (width * 8) as f32).round() as usize;
+    let steps = steps.min(width * 8);
+    let full = steps / 8;
+    let rem = steps % 8;
+    // Index 0 is unused (an empty cell is the track, drawn below).
+    const PART: [char; 8] = ['░', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+    let mut s = String::with_capacity(width);
+    for i in 0..width {
+        if i < full {
+            s.push('█');
+        } else if i == full && rem > 0 {
+            s.push(PART[rem]);
+        } else {
+            s.push('░');
+        }
+    }
+    s
 }
 
 /// The terminal in full-screen mode. Restores it on drop, even on panic-unwind.
@@ -419,8 +676,10 @@ impl Term {
     }
 
     /// Show a frame, sending only the cells that changed since the last one.
+    /// An identical frame writes nothing, so a quiet screen does not flicker.
     pub fn present(&mut self, c: Canvas) -> io::Result<()> {
         let full = self.prev.as_ref().is_none_or(|p| p.w != c.w || p.h != c.h);
+        let mut dirty = full;
         if full {
             queue!(self.out, terminal::Clear(terminal::ClearType::All))?;
         }
@@ -436,6 +695,7 @@ impl Term {
                     x += 1;
                     continue;
                 }
+                dirty = true;
                 // Position explicitly for every run, and again after any
                 // non-ASCII glyph, so a glyph a font draws double-width can
                 // never shift the rest of the row.
@@ -447,11 +707,9 @@ impl Term {
                         queue!(
                             self.out,
                             SetAttribute(Attribute::Reset),
-                            SetForegroundColor(cell.style.fg)
+                            SetForegroundColor(resolve(cell.style.fg)),
+                            SetBackgroundColor(resolve(cell.style.bg.unwrap_or(PAPER)))
                         )?;
-                        if let Some(bg) = cell.style.bg {
-                            queue!(self.out, SetBackgroundColor(bg))?;
-                        }
                         if cell.style.bold {
                             queue!(self.out, SetAttribute(Attribute::Bold))?;
                         }
@@ -471,8 +729,10 @@ impl Term {
                 }
             }
         }
-        queue!(self.out, SetAttribute(Attribute::Reset))?;
-        self.out.flush()?;
+        if dirty {
+            queue!(self.out, SetAttribute(Attribute::Reset))?;
+            self.out.flush()?;
+        }
         self.prev = Some(c);
         Ok(())
     }
@@ -861,5 +1121,133 @@ mod tests {
         assert_eq!(c.text(3, 0, "hello", Style::fg(INK)), 5);
         c.text(0, 9, "off-screen", Style::fg(INK));
         assert_eq!(c.cells[4].ch, 'e');
+    }
+
+    #[test]
+    fn eighth_bars_move_by_an_eighth_and_keep_a_track() {
+        assert_eq!(eighth_bar(0.0, 4), "░░░░");
+        assert_eq!(eighth_bar(1.0, 4), "████");
+        assert_eq!(eighth_bar(0.5, 4), "██░░");
+        assert_eq!(eighth_bar(1.0 / 32.0, 4), "▏░░░");
+        assert_eq!(eighth_bar(0.0, 0), "");
+        let mut c = Canvas::new(6, 1);
+        c.bar(0, 0, 6, 0.5, Style::fg(EMERALD));
+        assert_eq!(c.plain(), "███░░░");
+    }
+
+    #[test]
+    fn identical_frames_differ_by_nothing() {
+        let mut a = Canvas::new(12, 2);
+        a.text(1, 0, "LIVE", Style::bold(GOLD));
+        let b = a.clone();
+        assert_eq!(a.diff_count(&b), 0);
+        a.text(1, 1, "x", Style::fg(INK));
+        assert_eq!(a.diff_count(&b), 1);
+        assert!(a.plain().contains("LIVE"));
+    }
+
+    #[test]
+    fn truecolor_falls_back_to_256_and_themes_differ() {
+        force_palette(false, true);
+        match resolve(GOLD) {
+            Color::Rgb { r, g, b } => assert_eq!((r, g, b), (255, 208, 64)),
+            other => panic!("dark truecolor gold was {other:?}"),
+        }
+        force_palette(false, false);
+        assert_eq!(resolve(GOLD), Color::AnsiValue(220));
+        force_palette(true, true);
+        match resolve(GOLD) {
+            Color::Rgb { r, g, b: _ } => assert!(r < 180 && g < 100, "light gold should be dark"),
+            other => panic!("light truecolor gold was {other:?}"),
+        }
+        reset_palette();
+    }
+
+    fn lin(c: u8) -> f64 {
+        let s = c as f64 / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn contrast(fg: (u8, u8, u8), bg: (u8, u8, u8)) -> f64 {
+        let lum = |p: (u8, u8, u8)| 0.2126 * lin(p.0) + 0.7152 * lin(p.1) + 0.0722 * lin(p.2);
+        let (a, b) = (lum(fg), lum(bg));
+        let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn rgb_of(spec: (u8, u8, u8, u8)) -> (u8, u8, u8) {
+        (spec.0, spec.1, spec.2)
+    }
+
+    /// Approximate the 256-colour cell so the fallback is checked too.
+    fn ansi_rgb(n: u8) -> (u8, u8, u8) {
+        if (16..=231).contains(&n) {
+            let mut i = n - 16;
+            let r = i / 36;
+            i %= 36;
+            let g = i / 6;
+            let b = i % 6;
+            let level = [0, 95, 135, 175, 215, 255];
+            (level[r as usize], level[g as usize], level[b as usize])
+        } else if (232..=255).contains(&n) {
+            let v = 8 + 10 * (n - 232);
+            (v, v, v)
+        } else {
+            (0, 0, 0)
+        }
+    }
+
+    #[test]
+    fn text_colours_clear_wcag_aa_on_both_themes_and_in_256() {
+        // Body text on the page, and the self-contained chips (headline, bars).
+        let body = [
+            INK, DIM, GOLD, PARCHMENT, BLOOD, ARCANE, EMERALD, SKY, EMBER, TIER4, LINE,
+        ];
+        let chips = [
+            (WHITE, LIVE_BG),
+            (BLACK, READY_BG),
+            (BLACK, HEAR_BG),
+            (WHITE, MUTED_BG),
+            (HUD_FG, HUD),
+            (HUD_DIM, HUD),
+            (HUD_GOLD, HUD),
+            (BUTTON_FG, BUTTON),
+        ];
+        for light in [false, true] {
+            let paper = rgb_of(swatch_spec(light, PAPER));
+            let paper_ansi = ansi_rgb(swatch_spec(light, PAPER).3);
+            for s in body {
+                let spec = swatch_spec(light, s);
+                let name = s.0;
+                assert!(
+                    contrast(rgb_of(spec), paper) >= 4.5,
+                    "swatch {name} on paper, light={light}"
+                );
+                assert!(
+                    contrast(ansi_rgb(spec.3), paper_ansi) >= 4.5,
+                    "256 swatch {name} on paper, light={light}"
+                );
+            }
+            for (fg, bg) in chips {
+                let f = swatch_spec(light, fg);
+                let b = swatch_spec(light, bg);
+                assert!(
+                    contrast(rgb_of(f), rgb_of(b)) >= 4.5,
+                    "chip {} on {}, light={light}",
+                    fg.0,
+                    bg.0
+                );
+                assert!(
+                    contrast(ansi_rgb(f.3), ansi_rgb(b.3)) >= 4.5,
+                    "256 chip {} on {}, light={light}",
+                    fg.0,
+                    bg.0
+                );
+            }
+        }
     }
 }

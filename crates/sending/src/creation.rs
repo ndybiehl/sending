@@ -269,15 +269,13 @@ pub fn draw_backdrop(c: &mut Canvas) {
         for x in (0..c.w).step_by(7) {
             let v = (x as u32 * 31 + y as u32 * 17) % 23;
             if v == 0 {
-                c.text(x, y, "·", Style::fg(Color::AnsiValue(237)));
+                c.text(x, y, "·", Style::fg(NIGHT));
             } else if v == 7 {
-                c.text(x + 3, y, "˙", Style::fg(Color::AnsiValue(239)));
+                c.text(x + 3, y, "˙", Style::fg(STAR));
             }
         }
     }
 }
-
-use crossterm::style::Color;
 
 /// A centred panel; returns the inner (x, y, width).
 pub fn panel(c: &mut Canvas, w: u16, h: u16, title: &str) -> (u16, u16, u16) {
@@ -383,7 +381,7 @@ fn draw_rolling(c: &mut Canvas, h: &Hero, elapsed: Duration, tick: u64) {
                     row,
                     &die_face(v).to_string(),
                     if dropped {
-                        Style::fg(Color::AnsiValue(238))
+                        Style::fg(ASH)
                     } else {
                         Style::bold(PARCHMENT)
                     },
