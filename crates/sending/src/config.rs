@@ -128,11 +128,15 @@ impl Home {
         // we just made it. (`--home ~` or `--home /tmp` must not change the
         // permissions of a folder that was already there; the key files in
         // it are mode 600 anyway.)
+        // Folder mode is a Unix idea. On Windows the ACL on the profile
+        // directory is already private, so these two facts go unused.
         #[cfg(unix)]
         if ours || !existed {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         }
+        #[cfg(not(unix))]
+        let _ = (ours, existed);
         Ok(Home { dir })
     }
 
