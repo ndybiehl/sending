@@ -46,14 +46,16 @@ impl Decoder {
         })
     }
 
-    /// Decode a packet into `out` (FRAME samples).
+    /// Decode a packet into `out` (FRAME samples). False if it isn't one
+    /// whole 20 ms frame (a shorter Opus frame would leave stale samples in
+    /// the rest of `out`; a longer one doesn't fit).
     pub fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> bool {
-        self.inner.decode_float(packet, out, false).is_ok()
+        matches!(self.inner.decode_float(packet, out, false), Ok(n) if n == out.len())
     }
 
     /// Recover a lost frame from the *next* packet's forward-error-correction data.
     pub fn decode_fec(&mut self, next_packet: &[u8], out: &mut [f32]) -> bool {
-        self.inner.decode_float(next_packet, out, true).is_ok()
+        matches!(self.inner.decode_float(next_packet, out, true), Ok(n) if n == out.len())
     }
 
     /// Packet-loss concealment: synthesize a plausible frame.
@@ -67,6 +69,23 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_whole_20ms_frames_decode() {
+        // A 10 ms Opus frame decodes to 480 samples; accepting it would leave
+        // the other 480 samples of the output buffer stale.
+        let mut short =
+            opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let mut pkt = vec![0u8; MAX_OPUS];
+        let n = short.encode_float(&[0.1f32; FRAME / 2], &mut pkt).unwrap();
+        let mut d = Decoder::new().unwrap();
+        let mut out = vec![0.0f32; FRAME];
+        assert!(!d.decode(&pkt[..n], &mut out));
+        let mut e = Encoder::new(DEFAULT_BITRATE).unwrap();
+        let whole = e.encode(&[0.1f32; FRAME]).unwrap();
+        assert!(d.decode(&whole, &mut out));
+        assert!(!d.decode(&[0xff, 0xff, 0xff], &mut out), "garbage");
+    }
 
     #[test]
     fn cbr_packets_are_constant_size() {

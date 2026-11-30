@@ -33,6 +33,12 @@ encryption is the same as ever. See the [security precautions](docs/MANUAL.md#se
 Status: **milestone 1** — working two-person encrypted calls on a LAN (or any
 reachable address), in a full-screen terminal app. See [Roadmap](#roadmap).
 
+**Protocol version 2.** This version protects its handshakes in a way older
+releases don't understand, so everyone you call needs to update (run the
+install line again). A current Sending tells you when the other side is too
+old, and sends the older one a message saying so (shown on its call screen
+before the call ends by itself).
+
 ## User manual
 
 A plain-language [user manual](docs/MANUAL.md) covers install, character
@@ -87,11 +93,13 @@ sending recruit alice 'sending:abcd...@192.168.1.20:7600'   # aka: add
 sending attune                                  # aka: listen
 sending cast alice                              # aka: call
 sending hero                                    # your character sheet
+sending doctor                                  # aka: scry (who can reach me, and why)
 ```
 
-On the call, compare the **safety number** out loud (both sides see the same
-60 digits; the runic seal is drawn from them). If it matches, you are talking
-to the key you saved, and nobody is in the middle.
+On the call, compare the **safety number** out loud, at least the first six
+of its twelve groups (both sides see the same 60 digits; the runic seal is
+drawn from them, but is too short to rely on alone). If it matches, you are
+talking to the key you saved, and nobody is in the middle.
 
 Calls start in **push-to-talk** with sound off: your mic is live only while
 you hold the key (space by default; `sending ptt-key` to change it). Two big
@@ -109,15 +117,20 @@ macOS will ask once for microphone access for your terminal app.
 
 ### Across the internet
 
-* **Simplest:** one side forwards a UDP port (default 7600) on their router
-  and puts their public address in the invite.
-* **Hole punching (experimental):** each side learns its public address with
-  `sending invite --stun` (this contacts a STUN server, which therefore sees your
-  IP; it is opt-in). Swap those, then run `sending listen --punch <their addr>` and
-  `sending call <invite with your friend's public addr>` at about the same time.
-  Works through most home NATs, not through symmetric/carrier-grade NAT.
-* **Relay (fallback):** run `sending-relay` on any box you control and use
-  `--relay host:7601` on both sides. The relay only forwards ciphertext.
+* **Automatic:** while attuned, Sending asks your router (NAT-PMP or UPnP)
+  to open the port, and invites carry your public address when it can. Same
+  Wi-Fi and Tailscale addresses are always included.
+* **Your own relay:** run `sending-relay` on a box you control (one install
+  line on a Raspberry Pi) and `sending relay host:7601` on each computer.
+  Calls that can't connect directly go through it and then **punch through
+  to a direct path by themselves** (most home routers; not two symmetric or
+  carrier-grade NATs, which simply stay on the relay). The relay only forwards
+  ciphertext; keep it updated along with Sending, and once everyone is, run it
+  with `--strict` so nobody can use it to send traffic to a forged address.
+  `sending doctor` checks your side (port, router, relay).
+* **By hand:** forward a UDP port (default 7600) and put your public address in
+  the invite (`--addr`), or swap STUN-discovered addresses (`sending invite --stun`,
+  which tells that STUN server your IP) and use `sending listen --punch <addr>`.
 
 ## Threat model
 
@@ -128,12 +141,15 @@ macOS will ask once for microphone access for your terminal app.
 | Someone on the network (Wi-Fi, ISP, relay operator) listening in | Every packet is ChaCha20-Poly1305 encrypted with keys from a Noise handshake only the two of you can complete. |
 | Recording now, breaking keys later | Fresh ephemeral X25519 keys per call (forward secrecy). Stealing your identity key later does not decrypt past calls. |
 | Impersonation / man in the middle | The caller must already know the callee's public key (from the invite); the handshake fails for anyone else. The safety number lets you check the invite wasn't swapped. |
-| Strangers calling you, port scanners | The listener answers only allow-listed keys. To anyone else (including someone who doesn't know your key) the port is silent. |
-| Tampering, replay, injection | Authenticated encryption per packet, a 64-bit explicit nonce, and a sliding replay window. Replayed handshakes are never confirmed (a timestamp plus a required authenticated packet). |
+| Strangers calling you, port scanners | The listener answers only allow-listed keys. To anyone else (including someone who doesn't know your key) the port is silent. Every handshake carries a MAC keyed by your public key, so someone who doesn't know it can't even make Sending do any cryptographic work. |
+| Handshake floods | Past 20 handshakes a second, the listener first hands out a cookie bound to the sender's address (as WireGuard does) and only works for handshakes that echo it, so floods from forged addresses cost nothing. |
+| Tampering, replay, injection | Authenticated encryption per packet, a 64-bit explicit nonce, and a sliding replay window. Replayed handshakes are never confirmed (a timestamp plus a required authenticated packet), one the listener already answered gets no reply at all, and a stray one can't push out the real caller. |
 | Inferring *what* you say from packet sizes | Opus runs at **constant bitrate**, so all voice packets are the same size. (Variable-bitrate encrypted VoIP has been shown to leak phrases.) |
 | Inferring *when* you talk | Silent frames keep flowing while you're muted or not talking, so traffic looks the same either way. |
 | A friend's screen text attacking your terminal | Character cards are strictly validated and every received string is stripped of control and escape characters before it is drawn. |
 | Learning whether you share your character card | A fixed-size (256-byte) card packet is sent at the same moments in every call, empty with `--no-card`. |
+| Someone forging your relay's answers | The relay echoes a random tag from each request; your friend is only ever told an address the relay itself confirmed, so a forger can't learn your friend's IP by having them probe it. |
+| Your relay used to send traffic at someone else | With `--strict`, the relay only enrols addresses that echo a cookie it sent there, so a forged source address never becomes a forwarding target. |
 | Hidden code, telemetry, accounts | None. No accounts, no phone-home, no analytics, no auto-update. The only network traffic is to your peer (and to a STUN server or relay only if you ask). The source is all here. |
 
 **Not protected**
@@ -152,7 +168,8 @@ macOS will ask once for microphone access for your terminal app.
   identity (stored with owner-only permissions). Anyone who copies it can pose
   as you in future calls, unless you protect it with `sending passphrase`
   (Argon2id + ChaCha20-Poly1305; asked once each time Sending starts).
-* **Denial of service.** Anyone can flood your UDP port.
+* **Denial of service.** Anyone can still fill up your connection with traffic;
+  Sending only makes sure that doing so costs your computer next to nothing.
 * **Post-quantum attackers.** X25519 is not quantum-resistant.
 
 ## Design and why this stack
@@ -198,12 +215,16 @@ Code layout:
 
 ## How to verify
 
-* **Read it.** The security-relevant code is `crates/sending-proto/src/session.rs`
-  (handshake + transport, ~400 lines) and `replay.rs`. Everything else is audio.
+* **Read it.** The security-relevant code is in `crates/sending-proto`:
+  `session.rs` (handshake, listener, encrypted transport), `handshake.rs` (the
+  handshake MACs and cookies), `replay.rs`, `identity.rs` (keys, invites) and
+  `relay.rs`. The app crate is mostly audio and the game.
 * **Run the tests:** `cargo test --all`. They make real UDP calls on
   localhost: a tone must cross the call; strangers, wrong keys, replayed
   handshakes, replayed or tampered packets must all fail; calls through the
-  relay must work.
+  relay must work and punch through to direct (also on dual-stack sockets);
+  forged relay answers must not be passed on; every parser is fed random and
+  mutated bytes and must not panic.
 * **Watch the wire:** `sudo tcpdump -n -X udp port 7600` during a call. You
   will see the one-byte packet type, the counter, and uniform-size ciphertext.
 * **Check what it talks to:** with no `--stun`/`--relay`, the only peer address
@@ -230,6 +251,18 @@ cargo build --release --locked
 
 Run two copies on one machine with separate identities:
 `sending --home /tmp/a ...` and `sending --home /tmp/b ...`.
+
+On your own Mac, `scripts/build-macos-local.sh [--install]` builds and signs
+with one stable local code-signing certificate (never ad hoc), so the
+signature is the same on every rebuild; `--install` replaces the files in
+`~/.local/bin` without disturbing a copy that is running. `--dry-run` shows
+what it would do.
+
+To try the app without any audio device (no microphone permission, nothing
+played), set `SENDING_FAKE_AUDIO=1`: the "microphone" sends a quiet tone and
+the "speaker" discards what arrives. Handy for two or three copies on one
+machine (`--home`, `listen --port`, `--no-router`) to test calls, group calls
+and reconnects.
 
 ### Reproducible builds
 

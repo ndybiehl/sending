@@ -602,6 +602,19 @@ impl Hero {
         }
     }
 
+    /// More time on a casting that reconnected after a drop: time XP only
+    /// (the cast, its roll and any natural-20 bonus were counted already).
+    pub fn award_more(&mut self, call_secs: u64) -> Reward {
+        let old_level = self.level();
+        let xp = (call_secs / 6).min(10_000) as u32;
+        self.xp = self.xp.saturating_add(xp);
+        Reward {
+            xp,
+            old_level,
+            new_level: self.level(),
+        }
+    }
+
     // ----- persistence: a small key=value file next to identity.key -----
 
     pub fn to_file_string(&self) -> String {
@@ -928,6 +941,110 @@ mod tests {
         let evil =
             PeerCard::parse("card-v1|\x1b]0;pwned\x07Bob|elf|bard|1|9,9,9,9,9,9|5|3").unwrap();
         assert_eq!(evil.name, "0pwnedBob");
+    }
+
+    #[test]
+    fn hostile_cards_never_panic_and_names_stay_clean() {
+        let mut x: u64 = 0x1234_5678_9abc_def1;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let pieces = [
+            "card-v1",
+            "|",
+            "elf",
+            "bard",
+            "human",
+            "wizard",
+            "1",
+            "20",
+            "30",
+            "999",
+            "0",
+            "9,9,9,9,9,9",
+            ",",
+            "\u{1b}[2J",
+            "\u{202e}",
+            "名前",
+            "Ayla",
+            "-",
+            "'",
+            "\n",
+            "",
+        ];
+        let mut h = rolled_hero();
+        h.assign(h.suggested_order()).unwrap();
+        let real = h.card(7);
+        for i in 0..50_000 {
+            let s: String = if i % 2 == 0 {
+                (0..(rnd() % 14))
+                    .map(|_| pieces[(rnd() as usize) % pieces.len()])
+                    .collect()
+            } else {
+                let mut c: Vec<char> = real.chars().collect();
+                let at = (rnd() as usize) % c.len();
+                c[at] = ['|', ',', '9', 'x', '\u{0}', 'é'][(rnd() as usize) % 6];
+                c.into_iter().collect()
+            };
+            if let Some(p) = PeerCard::parse(&s) {
+                assert!(!p.name.is_empty() && p.name.chars().all(valid_name_char));
+                assert!((1..=MAX_LEVEL).contains(&p.level) && (1..=20).contains(&p.roll));
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_sheets_are_refused_never_panic() {
+        let mut h = rolled_hero();
+        h.assign(h.suggested_order()).unwrap();
+        let good = h.to_file_string();
+        assert!(Hero::from_file_string(&good).is_ok());
+        let mut x: u64 = 0x0123_4567_89ab_cdef;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let bytes: Vec<char> = "0123456789=,\n -abcxyz\u{1b}é99999999999999999999"
+            .chars()
+            .collect();
+        for _ in 0..30_000 {
+            let mut c: Vec<char> = good.chars().collect();
+            for _ in 0..(1 + rnd() % 4) {
+                let at = (rnd() as usize) % c.len();
+                match rnd() % 3 {
+                    0 => c[at] = bytes[(rnd() as usize) % bytes.len()],
+                    1 => {
+                        c.remove(at);
+                    }
+                    _ => c.insert(at, bytes[(rnd() as usize) % bytes.len()]),
+                }
+                if c.is_empty() {
+                    break;
+                }
+            }
+            let s: String = c.into_iter().collect();
+            if let Ok(back) = Hero::from_file_string(&s) {
+                // Whatever is accepted has sane scores.
+                assert!(back.scores().iter().all(|v| (1..=30).contains(v)), "{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reconnect_earns_time_but_not_another_cast() {
+        let mut h = rolled_hero();
+        h.assign(h.suggested_order()).unwrap();
+        let first = h.award(60, 20);
+        assert_eq!(first.xp, 10 + 5 + 25);
+        let (casts, nat20s, xp) = (h.casts, h.natural_20s, h.xp);
+        let more = h.award_more(60);
+        assert_eq!(more.xp, 10, "only the time");
+        assert_eq!((h.casts, h.natural_20s, h.xp), (casts, nat20s, xp + 10));
     }
 
     #[test]

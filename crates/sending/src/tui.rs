@@ -7,8 +7,9 @@
 
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEventKind,
 };
 use crossterm::style::{
     Attribute, Color, Print, SetAttribute, SetBackgroundColor, SetForegroundColor,
@@ -34,12 +35,29 @@ pub const EMBER: Color = Color::AnsiValue(209);
 pub const TIER_COLORS: [Color; 4] = [EMERALD, SKY, ARCANE, Color::AnsiValue(214)];
 
 /// Remove control characters (ESC, BEL, CR, ...) so text from a peer cannot
-/// move the cursor, retitle the window, or forge parts of the screen.
+/// move the cursor, retitle the window, or forge parts of the screen, and
+/// invisible formatting characters (zero-width, bidi overrides like U+202E)
+/// that could make a name or message read differently from what it is.
 pub fn clean(s: &str) -> String {
     s.chars()
         .map(|c| if c == '\t' { ' ' } else { c })
-        .filter(|c| !c.is_control() && !('\u{200b}'..='\u{200f}').contains(c))
+        .filter(|&c| !c.is_control() && !is_invisible_format(c))
         .collect()
+}
+
+/// Zero-width and text-direction characters: invisible, but they can hide or
+/// reorder the text around them ("photo\u{202E}gpj.exe" shows as
+/// "photoexe.jpg").
+pub fn is_invisible_format(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff0}'..='\u{fffb}'
+        | '\u{e0000}'..='\u{e0fff}')
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,6 +96,35 @@ impl Style {
 struct Cell {
     ch: char,
     style: Style,
+}
+
+/// Marks the right half of a double-width character (never drawn itself).
+const WIDE_PAD: char = '\u{0}';
+
+/// Characters terminals draw two columns wide: CJK ideographs, kana,
+/// Hangul, fullwidth forms and most emoji. (Ambiguous-width symbols, like
+/// the app's own ✦ ● ♪, are drawn narrow by Western terminals.)
+pub fn is_wide(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x115F
+        | 0x2E80..=0x303E
+        | 0x3041..=0x33FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xA000..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F900..=0x1F9FF
+        | 0x20000..=0x3FFFD)
+}
+
+/// How many columns `s` takes on screen.
+pub fn display_width(s: &str) -> usize {
+    s.chars().map(|c| if is_wide(c) { 2 } else { 1 }).sum()
 }
 
 const BLANK: Cell = Cell {
@@ -124,33 +171,84 @@ impl Canvas {
                 break;
             }
             let ch = if ch.is_control() { ' ' } else { ch };
-            self.cells[y as usize * self.w as usize + cx as usize] = Cell { ch, style };
-            cx += 1;
+            if is_wide(ch) {
+                if cx + 1 >= self.w {
+                    self.put(cx, y, Cell { ch: ' ', style });
+                    cx += 1;
+                    break;
+                }
+                self.put(cx, y, Cell { ch, style });
+                self.put(
+                    cx + 1,
+                    y,
+                    Cell {
+                        ch: WIDE_PAD,
+                        style,
+                    },
+                );
+                cx += 2;
+            } else {
+                self.put(cx, y, Cell { ch, style });
+                cx += 1;
+            }
         }
         cx
     }
 
+    /// Set one cell, blanking the other half of any wide character it cuts.
+    fn put(&mut self, x: u16, y: u16, cell: Cell) {
+        let row = y as usize * self.w as usize;
+        let i = row + x as usize;
+        if self.cells[i].ch == WIDE_PAD && cell.ch != WIDE_PAD && x > 0 {
+            self.cells[i - 1].ch = ' ';
+        }
+        if x + 1 < self.w && self.cells[i + 1].ch == WIDE_PAD && !is_wide(cell.ch) {
+            self.cells[i + 1].ch = ' ';
+        }
+        self.cells[i] = cell;
+    }
+
     /// Centre `text` on row `y`.
     pub fn center(&mut self, y: u16, text: &str, style: Style) {
-        let n = text.chars().count() as u16;
+        let n = display_width(text) as u16;
         self.text(self.w.saturating_sub(n) / 2, y, text, style);
     }
 
     /// Centre `text` within the columns `x..x+w`.
+    /// Text wider than the columns is cut short with "…" rather than
+    /// spilling over whatever frame surrounds them.
     pub fn center_in(&mut self, x: u16, w: u16, y: u16, text: &str, style: Style) {
-        let n = text.chars().count() as u16;
-        self.text(x + w.saturating_sub(n) / 2, y, text, style);
+        let n = display_width(text);
+        if n > w as usize {
+            let mut cut = String::new();
+            let mut used = 0;
+            for ch in text.chars() {
+                let cw = if is_wide(ch) { 2 } else { 1 };
+                if used + cw + 1 > w as usize {
+                    break;
+                }
+                cut.push(ch);
+                used += cw;
+            }
+            cut.push('…');
+            self.text(x, y, &cut, style);
+            return;
+        }
+        self.text(x + (w - n as u16) / 2, y, text, style);
     }
 
-    /// A box with a title in its top edge.
+    /// A box with a title in its top edge. Its inside is cleared, so a
+    /// backdrop drawn earlier doesn't show through the text in it.
     pub fn frame(&mut self, x: u16, y: u16, w: u16, h: u16, title: &str, style: Style) {
         if w < 2 || h < 2 {
             return;
         }
         let inner = (w - 2) as usize;
         self.text(x, y, &format!("╔{}╗", "═".repeat(inner)), style);
+        let blank = " ".repeat(inner);
         for row in 1..h - 1 {
             self.text(x, y + row, "║", style);
+            self.text(x + 1, y + row, &blank, BLANK.style);
             self.text(x + w - 1, y + row, "║", style);
         }
         self.text(x, y + h - 1, &format!("╚{}╝", "═".repeat(inner)), style);
@@ -246,7 +344,10 @@ impl Canvas {
             .sum::<u16>()
             .saturating_sub(2);
         if total <= self.w {
-            self.buttons((self.w - total) / 2, y, total + 2, items)
+            // Clear the strip first so nothing behind shows between buttons.
+            let x = (self.w - total) / 2;
+            self.text(x, y, &" ".repeat(total as usize), BLANK.style);
+            self.buttons(x, y, total + 2, items)
         } else {
             self.buttons(1, y, self.w.saturating_sub(2), items)
         }
@@ -290,7 +391,10 @@ impl Term {
             EnterAlternateScreen,
             Hide,
             EnableBracketedPaste,
-            EnableMouseCapture
+            EnableMouseCapture,
+            // So a held push-to-talk key can be let go when you switch away
+            // (the release then goes to another window).
+            EnableFocusChange
         )?;
         let key_release = terminal::supports_keyboard_enhancement().unwrap_or(false);
         if key_release {
@@ -327,7 +431,8 @@ impl Term {
                 let i = y as usize * c.w as usize + x as usize;
                 let cell = c.cells[i];
                 let changed = full || self.prev.as_ref().is_some_and(|p| p.cells[i] != cell);
-                if !changed {
+                // The right half of a wide character: drawn with its left half.
+                if !changed || cell.ch == WIDE_PAD {
                     x += 1;
                     continue;
                 }
@@ -406,6 +511,7 @@ impl Drop for Term {
         }
         let _ = execute!(
             self.out,
+            DisableFocusChange,
             DisableBracketedPaste,
             DisableMouseCapture,
             SetTitle(""),
@@ -430,6 +536,8 @@ pub enum Input {
     /// Click on a list row.
     Row(u16),
     Resize,
+    /// The terminal window lost keyboard focus (where it can tell us).
+    FocusLost,
     /// Ctrl-C: always means "get me out of here".
     Quit,
 }
@@ -455,6 +563,7 @@ pub fn poll(timeout: Duration) -> io::Result<Option<Input>> {
             })
         }
         Event::Resize(..) => Some(Input::Resize),
+        Event::FocusLost => Some(Input::FocusLost),
         _ => None,
     })
 }
@@ -471,7 +580,9 @@ pub fn read_secret(prompt: &str) -> io::Result<zeroize::Zeroizing<String>> {
     eprint!("{prompt}");
     io::stderr().flush()?;
     terminal::enable_raw_mode()?;
-    let mut s = zeroize::Zeroizing::new(String::new());
+    // Room up front, so typing doesn't reallocate and leave copies of the
+    // passphrase behind in freed memory.
+    let mut s = zeroize::Zeroizing::new(String::with_capacity(1024));
     let result = loop {
         match event::read() {
             Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => match k.code {
@@ -483,10 +594,15 @@ pub fn read_secret(prompt: &str) -> io::Result<zeroize::Zeroizing<String>> {
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                     break Err(io::Error::other("cancelled"))
                 }
-                KeyCode::Char(c) => s.push(c),
+                KeyCode::Char(c) if s.len() + 4 <= s.capacity() => s.push(c),
                 _ => {}
             },
-            Ok(Event::Paste(p)) => s.push_str(&p),
+            Ok(Event::Paste(p)) => {
+                let p = zeroize::Zeroizing::new(p);
+                if s.len() + p.len() <= s.capacity() {
+                    s.push_str(&p);
+                }
+            }
             Ok(_) => {}
             Err(e) => break Err(e),
         }
@@ -497,7 +613,7 @@ pub fn read_secret(prompt: &str) -> io::Result<zeroize::Zeroizing<String>> {
 }
 
 /// Keys the call screen already uses, which can't be the push-to-talk key.
-pub const RESERVED_KEYS: &[char] = &['m', 's', 'v', 'e', 'n', 't', 'f', 'q', 'y', 'x'];
+pub const RESERVED_KEYS: &[char] = &['m', 's', 'v', 'e', 'n', 't', 'f', 'q', 'y', 'x', 'w'];
 
 /// Human name for a key, also the form stored in `ptt-key.txt`.
 pub fn key_name(k: KeyCode) -> String {
@@ -651,6 +767,10 @@ mod tests {
         assert_eq!(clean("hi\x1b[2J\x07there\r\n"), "hi[2Jthere");
         assert_eq!(clean("a\tb"), "a b");
         assert_eq!(clean("zero\u{200b}width"), "zerowidth");
+        // Bidi overrides would make "photo<RLO>gpj.exe" read "photoexe.jpg".
+        assert_eq!(clean("photo\u{202e}gpj.exe"), "photogpj.exe");
+        assert_eq!(clean("a\u{2066}b\u{2069}c\u{feff}d"), "abcd");
+        assert_eq!(clean("José ✦ 名前"), "José ✦ 名前");
     }
 
     #[test]
@@ -683,6 +803,7 @@ mod tests {
         assert_eq!(parse_key("F13"), Some(KeyCode::F(13)));
         assert_eq!(parse_key("`"), Some(KeyCode::Char('`')));
         assert_eq!(parse_key("m"), None, "m is mute");
+        assert_eq!(parse_key("w"), None, "w shows the next safety number");
         assert_eq!(parse_key("Q"), None);
         assert_eq!(parse_key("f99"), None);
         for k in [
@@ -693,6 +814,45 @@ mod tests {
         ] {
             assert_eq!(parse_key(&key_name(k)), Some(k));
         }
+    }
+
+    #[test]
+    fn centred_text_never_spills_over_a_frame() {
+        let mut c = Canvas::new(20, 1);
+        c.center_in(2, 10, 0, "a sentence much longer than ten", Style::fg(INK));
+        let row: String = c.cells.iter().map(|cell| cell.ch).collect();
+        assert_eq!(row, "  a sentenc…        ");
+        let mut c = Canvas::new(20, 1);
+        c.center_in(2, 10, 0, "short", Style::fg(INK));
+        let row: String = c.cells.iter().map(|cell| cell.ch).collect();
+        assert_eq!(row, "    short           ");
+    }
+
+    #[test]
+    fn wide_characters_take_two_cells_and_never_leave_halves() {
+        let mut c = Canvas::new(10, 1);
+        let end = c.text(1, 0, "名前ab", Style::fg(INK));
+        assert_eq!(end, 7);
+        let row: Vec<char> = c.cells.iter().map(|cell| cell.ch).collect();
+        assert_eq!(
+            row,
+            [' ', '名', WIDE_PAD, '前', WIDE_PAD, 'a', 'b', ' ', ' ', ' ']
+        );
+        // Writing over half of a wide character blanks the other half.
+        c.text(2, 0, "x", Style::fg(INK));
+        c.text(3, 0, "y", Style::fg(INK));
+        let row: String = c
+            .cells
+            .iter()
+            .map(|cell| if cell.ch == WIDE_PAD { '|' } else { cell.ch })
+            .collect();
+        assert_eq!(row, "  xy ab   ");
+        // No room for a wide character at the last column.
+        let mut c = Canvas::new(3, 1);
+        assert_eq!(c.text(0, 0, "ab名", Style::fg(INK)), 3);
+        assert_eq!(c.cells[2].ch, ' ');
+        assert_eq!(display_width("名前 ok"), 7);
+        assert!(!is_wide('✦') && !is_wide('●') && !is_wide('a'));
     }
 
     #[test]

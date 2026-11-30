@@ -10,7 +10,7 @@
 
 use crate::call::{Call, CallEvent, Controls};
 use crate::codec::DEFAULT_BITRATE;
-use crate::config::{Contact, Home};
+use crate::config::{Contact, Home, JoinCode};
 use crate::creation::{draw_backdrop, panel, show_sheet};
 use crate::hero::{self, runes, Dice, Hero, OsDice, PeerCard};
 use crate::portmap;
@@ -18,7 +18,7 @@ use crate::tui::*;
 use crate::{audio, APP_NAME};
 use anyhow::{bail, Context, Result};
 use crossterm::event::{KeyCode, KeyEventKind};
-use sending_proto::identity::{safety_number, Identity, Invite, PublicId};
+use sending_proto::identity::{join_digest, safety_number, Identity, Invite, PublicId};
 use sending_proto::relay::{join_room, room_id};
 use sending_proto::session::{Connection, RelayRooms, Route};
 use sending_proto::DEFAULT_PORT;
@@ -99,9 +99,14 @@ pub fn map_for(sock: &UdpSocket, a: SocketAddr) -> SocketAddr {
 }
 
 pub fn bind(port: u16) -> Result<Arc<UdpSocket>> {
-    Ok(Arc::new(
-        UdpSocket::bind(("::", port)).or_else(|_| UdpSocket::bind(("0.0.0.0", port)))?,
-    ))
+    match UdpSocket::bind(("::", port)).or_else(|_| UdpSocket::bind(("0.0.0.0", port))) {
+        Ok(s) => Ok(Arc::new(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => bail!(
+            "UDP port {port} is already in use: is {APP_NAME} already attuned in another \
+             window? (Or pick another port with --port.)"
+        ),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("opening UDP port {port}"))),
+    }
 }
 
 /// This machine's LAN address, found by asking the OS which interface it
@@ -184,7 +189,28 @@ fn route_label(conn: &Connection) -> String {
     } else if conn.is_relayed() {
         "via your relay (trying for direct)".into()
     } else {
-        format!("direct {}", conn.peer_addr())
+        format!("direct {}", shown_addr(conn.peer_addr()))
+    }
+}
+
+/// A path for showing: under your home folder it starts with `~`.
+fn tilde(p: &std::path::Path) -> String {
+    let shown = p.display().to_string();
+    match dirs::home_dir().map(|h| h.display().to_string()) {
+        Some(h) if !h.is_empty() && shown.starts_with(&h) => format!("~{}", &shown[h.len()..]),
+        _ => shown,
+    }
+}
+
+/// An address as people write it: IPv4 without the `::ffff:` that a
+/// dual-stack socket reports.
+fn shown_addr(a: SocketAddr) -> String {
+    match a {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::from((v4, v6.port())).to_string(),
+            None => a.to_string(),
+        },
+        v4 => v4.to_string(),
     }
 }
 
@@ -414,7 +440,7 @@ fn draw_tavern(
 /// The "invite a friend" screen. Issues a one-time join code and shows the
 /// two lines to send. Returns true if the user wants to start waiting now.
 fn invite_friend(term: &mut Term, home: &Home, me: &Identity) -> Result<bool> {
-    let token = home.new_join_token()?;
+    let token = home.new_join_token(&me.public)?;
     // Ask the router to open the port while this screen is up, to learn
     // whether a public address can go in the code.
     let router = portmap::open_in_background(DEFAULT_PORT);
@@ -681,27 +707,45 @@ fn wait_screen<T: Send + 'static>(
         }
         let mut c = term.canvas();
         draw_backdrop(&mut c);
-        let (x, y, w) = panel(&mut c, 70, 14, title);
+        // Tall enough for the text (a status note can run to a few lines),
+        // with the rune ring, the timer and the button below it.
+        let note = extra();
+        let inner = 70u16
+            .min(c.w.saturating_sub(2))
+            .max(20)
+            .saturating_sub(6)
+            .max(1) as usize;
+        let text_rows: u16 = lines
+            .iter()
+            .chain(note.iter())
+            .map(|l| Canvas::wrap(l, inner).len() as u16)
+            .sum();
+        let (x, y, w) = panel(&mut c, 70, (text_rows + 10).max(14), title);
         let mut row = y;
         for l in lines {
             row += c.para(x, row, w, l, Style::fg(PARCHMENT));
         }
-        if let Some(e) = extra() {
-            row += c.para(x, row, w, &e, Style::fg(DIM));
+        if let Some(e) = &note {
+            row += c.para(x, row, w, e, Style::fg(DIM));
         }
         let t = start.elapsed().as_millis() as usize / 120;
         let ring: String = (0..12)
             .map(|i| "ᚠᚢᚦᚨᚱᚲᚷᚹᚺᚾᛁᛃ".chars().nth((i + t) % 12).unwrap())
             .collect();
-        c.center_in(x, w, row + 2, &ring, Style::bold(ARCANE));
+        c.center_in(x, w, row + 1, &ring, Style::bold(ARCANE));
         c.center_in(
             x,
             w,
-            row + 4,
+            row + 3,
             &format!("{}s", start.elapsed().as_secs()),
             Style::fg(DIM),
         );
-        c.buttons(x, y + 9, w, &[("Esc", "break off", KeyCode::Esc)]);
+        c.buttons(
+            x,
+            (row + 5).max(y + 9),
+            w,
+            &[("Esc", "break off", KeyCode::Esc)],
+        );
         term.present(c)?;
         if let Some(i) = term.input(Duration::from_millis(80))? {
             if i == Input::Resize {
@@ -762,6 +806,10 @@ pub fn cast(
     let me2 = Arc::clone(me);
     let id = invite.id;
     let token = invite.token;
+    // Esc stops the handshake too, so it can't connect after you gave up
+    // (which would leave them in a call with nobody).
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel2 = cancel.clone();
     let res = wait_screen(
         term,
         "CASTING SENDING",
@@ -771,9 +819,9 @@ pub fn cast(
             format!("(Is {name} attuned, waiting for a Sending? They press `a` in their tavern.)"),
         ],
         &|| None,
-        None,
+        Some(cancel),
         move || {
-            Connection::connect_paths(
+            Connection::connect_paths_cancellable(
                 sock,
                 &me2,
                 id,
@@ -781,21 +829,44 @@ pub fn cast(
                 relay,
                 Duration::from_secs(20),
                 token,
+                &cancel2,
             )
         },
     )?;
     let mut conn = match res {
         None => return Ok("You let the spell fade.".into()),
+        Some(Err(sending_proto::session::SessionError::PeerTooOld)) => {
+            // Their screen got a note saying so too, unless this was a join
+            // code (confirming would have spent it).
+            let told = if token.is_none() {
+                " Their screen shows a note saying so."
+            } else {
+                ""
+            };
+            return Ok(format!(
+                "{name} answered, but their Sending is an older version that can't talk to \
+                 yours (this one protects its handshakes in a new way). Ask them to update: \
+                 the install line updates it.{told}"
+            ));
+        }
         Some(Err(e)) => {
+            let code_hint = if token.is_some() {
+                " If they are, the join code may already have been used or be more than 7 days \
+                 old: ask them for a new one."
+            } else {
+                ""
+            };
             return Ok(format!(
                 "The spell found no one ({e}). Is {name} attuned (waiting), and on the same \
-                 network, Tailscale, or reachable from the internet?"
-            ))
+                 network, Tailscale, or reachable from the internet?{code_hint} \
+                 (`{APP_NAME} doctor` checks your side.)"
+            ));
         }
         Some(Ok(conn)) => conn,
     };
     let mut link = Link::from(settings);
     let mut new_contact = new_contact;
+    let mut name = name;
     loop {
         let last = conn.peer_addr();
         match call_screen(
@@ -811,6 +882,16 @@ pub fn cast(
         )? {
             CallEnd::Done(msg) => return Ok(msg),
             CallEnd::Lost => {}
+        }
+        // Someone we joined with a code was saved to the party during the
+        // call: use that name from now on.
+        if let Some(c) = home
+            .contacts()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| c.invite.id == invite.id)
+        {
+            name = c.name;
         }
         // Dropped: keep calling back (mic and sound stay as they were) until
         // it works or you press Esc. The join code is spent by now; they have
@@ -846,7 +927,7 @@ pub fn cast(
             &|| None,
             Some(cancel),
             move || loop {
-                let r = Connection::connect_paths(
+                let r = Connection::connect_paths_cancellable(
                     sock.clone(),
                     &me2,
                     id,
@@ -854,6 +935,7 @@ pub fn cast(
                     relay.clone(),
                     Duration::from_secs(3),
                     None,
+                    &cancel2,
                 );
                 match r {
                     Err(sending_proto::session::SessionError::Timeout)
@@ -898,10 +980,11 @@ pub fn attune(
     // One-time join codes you've handed out also get in (only when listening
     // for everyone, not for a chosen few).
     let tokens = if from.is_empty() {
-        home.join_tokens()?
+        home.join_codes(&me.public)?
     } else {
         Vec::new()
     };
+    let digests = digests_of(&tokens);
     if allowed.is_empty() && tokens.is_empty() {
         bail!("your party is empty; invite a friend first (press i in the tavern)");
     }
@@ -917,15 +1000,16 @@ pub fn attune(
         Some(r) => Some(map_for(&sock, resolve(r, 7601)?)),
         None => None,
     };
-    let rooms = relay_addr.map(|relay| RelayRooms {
-        relay,
-        rooms: ids
-            .iter()
-            .map(|id| room_id(&me.public, id))
-            .chain(tokens.iter().map(|t| join_room(&me.public, t)))
-            .take(sending_proto::relay::MAX_ROOMS_PER_ADDR)
-            .collect(),
-    });
+    // Kept for letting more people into the call once it starts, and back
+    // in after a drop.
+    let host_base = HostSetup {
+        me: Arc::clone(me),
+        allow: Arc::new(std::sync::Mutex::new(ids.clone())),
+        tokens: tokens.clone(),
+        relay: relay_addr,
+        party_dir: from.is_empty().then(|| home.dir.clone()),
+    };
+    let rooms = host_base.rooms(&tokens);
     let local = sock.local_addr()?;
     let mut names = allowed
         .iter()
@@ -949,7 +1033,35 @@ pub fn attune(
         .open_router_port
         .then(|| portmap::open_in_background(local.port()));
     let router_status = router.as_ref().map(|r| r.status.clone());
+    let party_names: Vec<(PublicId, String)> =
+        allowed.iter().map(|(n, i)| (*i, n.clone())).collect();
     let extra = move || -> Option<String> {
+        // Someone tried but their clock is off: say so, nothing else would.
+        // A friend with an older Sending: they only ever time out, so say it here.
+        if let Some(who) = sending_proto::session::recent_old_version_caller() {
+            let name = party_names
+                .iter()
+                .find(|(i, _)| *i == who)
+                .map(|(_, n)| n.clone())
+                .unwrap_or_else(|| "Someone with a join code".into());
+            return Some(format!(
+                "{name} tried to cast with an older version of Sending that can't talk to \
+                 this one. Ask them to update (the install line updates it)."
+            ));
+        }
+        if let Some((who, skew)) = sending_proto::session::recent_clock_refusal() {
+            let name = party_names
+                .iter()
+                .find(|(i, _)| *i == who)
+                .map(|(_, n)| n.clone())
+                .unwrap_or_else(|| "Someone with a join code".into());
+            let mins = skew.unsigned_abs().div_ceil(60);
+            return Some(format!(
+                "{name} tried to cast, but their clock is {mins} minutes {} yours. \
+                 Ask them to fix their computer's clock (or fix yours), then try again.",
+                if skew > 0 { "ahead of" } else { "behind" }
+            ));
+        }
         let st = router_status.as_ref()?.lock().unwrap().clone();
         Some(match st {
             portmap::Status::Trying => "Router: asking it to open the port...".into(),
@@ -972,13 +1084,6 @@ pub fn attune(
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel2 = cancel.clone();
     let me2 = Arc::clone(me);
-    // Kept for letting more people into the call once it starts.
-    let host_base = HostSetup {
-        me: Arc::clone(me),
-        allow: ids.clone(),
-        tokens: tokens.clone(),
-        relay: rooms.clone(),
-    };
     let res = wait_screen(
         term,
         "ATTUNED",
@@ -993,7 +1098,7 @@ pub fn attune(
         ],
         &extra,
         Some(cancel),
-        move || Connection::accept_multi(sock, &me2, &ids, &tokens, rooms, &punch, None, &cancel2),
+        move || Connection::accept_multi(sock, &me2, &ids, &digests, rooms, &punch, None, &cancel2),
     )?;
     let mut res = res;
     let mut link = Link::from(settings);
@@ -1004,6 +1109,11 @@ pub fn attune(
             Some(Ok(conn)) => conn,
         };
         let mut new_contact = None;
+        // A join code works once, whoever presents it: even a friend who is
+        // already in your party spends it, so nobody else can use it later.
+        if let Some(t) = &conn.joined_with {
+            home.use_join_token(&me.public, t)?;
+        }
         let known = home
             .contacts()?
             .into_iter()
@@ -1012,10 +1122,6 @@ pub fn attune(
         let name = match known {
             Some(n) => n,
             None => {
-                // Let in by a join code: it is now spent.
-                if let Some(t) = &conn.joined_with {
-                    home.use_join_token(t)?;
-                }
                 new_contact = Some(Invite {
                     id: conn.remote,
                     addr: None,
@@ -1027,9 +1133,10 @@ pub fn attune(
         let peer = conn.remote;
         let mut host = host_base.clone();
         // The code this person used is spent; others still work.
-        host.tokens.retain(|t| Some(*t) != conn.joined_with);
-        host.tokens
-            .retain(|t| home.join_tokens().unwrap_or_default().contains(t));
+        let spent = conn.joined_with.as_ref().map(join_digest);
+        host.tokens.retain(|c| Some(c.digest) != spent);
+        let valid = home.join_codes(&me.public).unwrap_or_default();
+        host.tokens.retain(|c| valid.contains(c));
         match call_screen(
             term,
             home,
@@ -1044,11 +1151,34 @@ pub fn attune(
             CallEnd::Done(msg) => break Ok(msg),
             CallEnd::Lost => {}
         }
+        // A newcomer was saved to the party during the call: use that name.
+        let name = home
+            .contacts()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| c.invite.id == peer)
+            .map_or(name, |c| c.name);
         // Dropped: wait for them to call back (they do so automatically).
+        // Anyone who could join before can come back (in a group call that
+        // is everyone, not just whoever called first).
         let sock = bind(port)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel2 = cancel.clone();
         let me2 = Arc::clone(me);
+        let back = host_base.clone();
+        let valid = home.join_codes(&me.public).unwrap_or_default();
+        let tokens_now: Vec<JoinCode> = back
+            .tokens
+            .iter()
+            .filter(|c| valid.contains(c))
+            .copied()
+            .collect();
+        let digests_now = digests_of(&tokens_now);
+        let allow_now = back.allowed_now();
+        for id in &allow_now {
+            back.remember(*id);
+        }
+        let rooms_now = back.rooms(&tokens_now);
         res = wait_screen(
             term,
             "RECONNECTING",
@@ -1060,11 +1190,16 @@ pub fn attune(
             &extra,
             Some(cancel),
             move || {
-                let rooms = relay_addr.map(|relay| RelayRooms {
-                    relay,
-                    rooms: vec![room_id(&me2.public, &peer)],
-                });
-                Connection::accept_multi(sock, &me2, &[peer], &[], rooms, &[], None, &cancel2)
+                Connection::accept_multi(
+                    sock,
+                    &me2,
+                    &allow_now,
+                    &digests_now,
+                    rooms_now,
+                    &[],
+                    None,
+                    &cancel2,
+                )
             },
         )?;
     };
@@ -1080,6 +1215,9 @@ pub fn attune(
 pub struct Link {
     pub muted: bool,
     pub deafened: bool,
+    /// The opening d20, once rolled: a reconnect continues the same casting
+    /// (same roll, no second cast or natural-20 bonus, only time XP).
+    pub roll: Option<u32>,
 }
 
 impl Link {
@@ -1089,6 +1227,7 @@ impl Link {
             // so a second "mute" would only get in the way.
             muted: settings.start_muted && !settings.ptt,
             deafened: settings.start_deafened,
+            roll: None,
         }
     }
 }
@@ -1121,15 +1260,82 @@ impl Missive {
     }
 }
 
-/// What a host needs to keep letting people into an ongoing call.
+/// The digests a listener compares presented join codes against.
+fn digests_of(codes: &[JoinCode]) -> Vec<sending_proto::identity::JoinDigest> {
+    codes.iter().map(|c| c.digest).collect()
+}
+
+/// What a host needs to keep letting people into an ongoing call, and back
+/// in after a drop.
 #[derive(Clone)]
 pub struct HostSetup {
     pub me: Arc<Identity>,
-    /// Party members who may join.
-    pub allow: Vec<PublicId>,
+    /// Who may join: the party when attuning started, plus everyone let in
+    /// since (someone who joined with a join code has spent it, and must be
+    /// able to come back after a drop). Shared by every clone.
+    pub allow: Arc<std::sync::Mutex<Vec<PublicId>>>,
     /// Unused join codes (each works once).
-    pub tokens: Vec<sending_proto::identity::JoinToken>,
-    pub relay: Option<RelayRooms>,
+    pub tokens: Vec<JoinCode>,
+    /// The relay to wait on, if any.
+    pub relay: Option<SocketAddr>,
+    /// Listening for the whole party (not `--from` a few): the config
+    /// folder whose party list is checked too, so a friend recruited in the
+    /// middle of a call can join it.
+    pub party_dir: Option<std::path::PathBuf>,
+}
+
+impl HostSetup {
+    /// May `who` come in? Let in before this session, or (when listening
+    /// for the whole party) in the party list right now. Only asked about
+    /// callers whose handshake already authenticated.
+    pub fn may_join(&self, who: &PublicId) -> bool {
+        self.allow.lock().unwrap().contains(who)
+            || self.party_dir.as_ref().is_some_and(|d| {
+                Home { dir: d.clone() }
+                    .contacts()
+                    .is_ok_and(|cs| cs.iter().any(|c| c.invite.id == *who))
+            })
+    }
+
+    /// Everyone who may come in right now (for listeners that take a list).
+    pub fn allowed_now(&self) -> Vec<PublicId> {
+        let mut all = self.allowed();
+        if let Some(d) = &self.party_dir {
+            for c in (Home { dir: d.clone() }).contacts().unwrap_or_default() {
+                if !all.contains(&c.invite.id) {
+                    all.push(c.invite.id);
+                }
+            }
+        }
+        all
+    }
+    /// Let `who` back in later (they were just let in once).
+    pub fn remember(&self, who: PublicId) {
+        let mut a = self.allow.lock().unwrap();
+        if !a.contains(&who) {
+            a.push(who);
+        }
+    }
+
+    pub fn allowed(&self) -> Vec<PublicId> {
+        self.allow.lock().unwrap().clone()
+    }
+
+    /// Relay rooms to wait in: one per allowed person, one per join code.
+    pub fn rooms(&self, tokens: &[JoinCode]) -> Option<RelayRooms> {
+        let relay = self.relay?;
+        let me = self.me.public;
+        Some(RelayRooms {
+            relay,
+            rooms: self
+                .allowed()
+                .iter()
+                .map(|id| room_id(&me, id))
+                .chain(tokens.iter().map(|c| c.room))
+                .take(sending_proto::relay::MAX_ROOMS_PER_ADDR)
+                .collect(),
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1147,6 +1353,8 @@ fn call_screen(
     let sock = conn.socket();
     let conn = Arc::new(conn);
     let mut name = name.to_string();
+    // Already in the party (named by you), or someone new who joined with a code?
+    let known_peer = new_contact.is_none();
     let mut save_new = |home: &Home, wanted: &str, log: &mut VecDeque<Missive>| -> Option<String> {
         let invite = new_contact.take()?;
         let n = home.unique_contact_name(wanted).ok()?;
@@ -1168,7 +1376,8 @@ fn call_screen(
             }
         }
     };
-    let my_roll = OsDice.roll(20);
+    let rejoined = link.roll.is_some();
+    let my_roll = *link.roll.get_or_insert_with(|| OsDice.roll(20));
     let controls = Controls::new(settings.ptt, settings.denoise);
     // Calls open with mic and sound off (or as they were before a dropped
     // connection). Silent frames still flow while muted, so the traffic
@@ -1191,6 +1400,9 @@ fn call_screen(
         .save_dir
         .clone()
         .unwrap_or_else(crate::transfer::default_save_dir);
+    // The thread letting more people in (hosting only); joined after hanging
+    // up, so the port is free again for an immediate reconnect.
+    let mut door_thread: Option<thread::JoinHandle<()>> = None;
     let call = match &host {
         // Hosting: share the port, and keep the door open for more people.
         Some(h) => {
@@ -1206,28 +1418,41 @@ fn call_screen(
                 hero.name.clone(),
             )?;
             let door = call.door().expect("hosted");
-            let (ctl, h) = (controls.clone(), h.clone());
-            thread::Builder::new().name("door".into()).spawn(move || {
-                let mut tokens = h.tokens;
+            // Whoever is on the line may come back if their connection drops.
+            h.remember(call.conn.remote);
+            let (ctl, h, sock) = (controls.clone(), h.clone(), sock.clone());
+            door_thread = Some(thread::Builder::new().name("door".into()).spawn(move || {
+                let mut tokens = h.tokens.clone();
                 while !ctl.stop.load(Ordering::Relaxed) {
-                    if let Ok(c) = Connection::accept_queued(
+                    // No timeout: restarting the listener would forget a
+                    // handshake that is waiting for its confirming packet.
+                    // It returns when the call ends (`ctl.stop`), or after
+                    // letting someone in (then the lists are refreshed).
+                    match Connection::accept_queued_by(
                         sock.clone(),
                         &joins,
                         &h.me,
-                        &h.allow,
-                        &tokens,
-                        h.relay.clone(),
-                        Some(Duration::from_secs(1)),
+                        &|k| h.may_join(k),
+                        &digests_of(&tokens),
+                        h.rooms(&tokens),
+                        None,
                         &ctl.stop,
                     ) {
-                        // A join code works once, even within one call.
-                        if let Some(t) = c.joined_with {
-                            tokens.retain(|k| *k != t);
+                        Ok(c) => {
+                            // A join code works once, even within one call.
+                            if let Some(t) = c.joined_with {
+                                let d = join_digest(&t);
+                                tokens.retain(|k| k.digest != d);
+                            }
+                            let who = c.remote;
+                            if door.admit(c).is_ok() {
+                                h.remember(who);
+                            }
                         }
-                        let _ = door.admit(c);
+                        Err(_) => thread::sleep(Duration::from_millis(50)),
                     }
                 }
-            })?;
+            })?);
             call
         }
         None => Call::start(
@@ -1239,6 +1464,13 @@ fn call_screen(
             save_dir,
         )?,
     };
+    // Hosting someone from the party: show them by the name you gave them
+    // (as for everyone who joins later), not by whatever their card says.
+    if call.is_host() && known_peer {
+        if let Some((id, _, _)) = call.safety_numbers().first() {
+            call.set_leg_name(*id, &name);
+        }
+    }
     // Guests who joined with a code: added to the party once their name is known.
     let mut pending_saves: Vec<(u8, PublicId)> = Vec::new();
     call.jitter.lock().unwrap().silence_output = link.deafened;
@@ -1246,8 +1478,8 @@ fn call_screen(
     let devices = format!("Mic: {}   Speaker: {}", clean(&mic.name), clean(&spk.name));
 
     let started = Instant::now();
-    let sn = call.conn.safety_number();
-    let seal = runes(&sn);
+    // Whose safety number is shown (a host checks each guest's in turn).
+    let mut sn_pick = 0usize;
     let mut peer: Option<PeerCard> = None;
     let mut log: VecDeque<Missive> = VecDeque::new();
     let mut typing: Option<Field> = None;
@@ -1255,11 +1487,13 @@ fn call_screen(
     let mut picking: Option<Field> = None;
     log.push_back(Missive::note(format!(
         "Press f to send a file or photo; drag it onto this window to paste its path. Files you accept go to {}.",
-        call.files.save_dir().display()
+        tilde(call.files.save_dir())
     )));
     let mut tick = 0u64;
     let mut lost = false;
     let mut last_title = String::new();
+    // A friend with an older Sending trying to join this call (said once).
+    let mut told_old: Option<PublicId> = sending_proto::session::recent_old_version_caller();
     let end = loop {
         tick += 1;
         // Sound off/on applies to the speaker path immediately.
@@ -1268,6 +1502,24 @@ fn call_screen(
         if title != last_title {
             term.title(&title);
             last_title = title;
+        }
+        if call.is_host() {
+            let old = sending_proto::session::recent_old_version_caller();
+            if old.is_some() && old != told_old {
+                told_old = old;
+                let who = old
+                    .and_then(|k| {
+                        home.contacts()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .find(|c| c.invite.id == k)
+                    })
+                    .map_or_else(|| "Someone with a join code".to_string(), |c| c.name);
+                log.push_back(Missive::note(format!(
+                    "{who} tried to join with an older version of Sending that can't talk to \
+                     this one; ask them to update."
+                )));
+            }
         }
         // Name newcomers who joined with a code once their card arrives.
         if !pending_saves.is_empty() {
@@ -1318,25 +1570,38 @@ fn call_screen(
                     });
                 }
                 CallEvent::Joined { id, remote, code } => {
+                    // Spent whoever used it (see `attune`).
+                    if let Some(t) = code {
+                        if let Some(h) = &host {
+                            let _ = home.use_join_token(&h.me.public, &t);
+                        }
+                    }
                     let known = home
                         .contacts()
                         .unwrap_or_default()
                         .into_iter()
                         .find(|c| c.invite.id == remote)
                         .map(|c| c.name);
+                    let sn = call
+                        .safety_numbers()
+                        .into_iter()
+                        .find(|(i, _, _)| *i == id)
+                        .map(|(_, _, sn)| sn)
+                        .unwrap_or_default();
                     match known {
                         Some(n) => {
                             call.set_leg_name(id, &n);
-                            log.push_back(Missive::note(format!("{n} joined the call.")));
+                            log.push_back(Missive::note(format!(
+                                "{n} joined the call. Your safety number with {n}: {sn} \
+                                 (read at least six groups with them; w shows it again)."
+                            )));
                         }
                         None => {
-                            if let Some(t) = code {
-                                let _ = home.use_join_token(&t);
-                            }
                             pending_saves.push((id, remote));
-                            log.push_back(Missive::note(
-                                "Someone joined with one of your join codes.".into(),
-                            ));
+                            log.push_back(Missive::note(format!(
+                                "Someone joined with one of your join codes. Your safety number \
+                                 with them: {sn} (w shows it again)."
+                            )));
                         }
                     }
                 }
@@ -1370,7 +1635,7 @@ fn call_screen(
                 CallEvent::FileReceived { name: f, path } => log.push_back(Missive::note(format!(
                     "Received {} → {}",
                     clean(&f),
-                    clean(&path.display().to_string())
+                    clean(&tilde(&path))
                 ))),
                 CallEvent::FileSent { name: f } => {
                     log.push_back(Missive::note(format!("{name} received {}.", clean(&f))))
@@ -1401,6 +1666,26 @@ fn call_screen(
         }
 
         let route = route_label(&call.conn);
+        let numbers = call.safety_numbers();
+        let roster_now = call.roster();
+        let (sn_who, sn) = match numbers.len() {
+            0 => (String::new(), String::new()),
+            // A guest in a group call: their one number is with the host.
+            1 if roster_now.len() > 2 && !call.is_host() => {
+                let host = roster_now
+                    .iter()
+                    .find(|(i, _)| *i == 0)
+                    .map(|(_, n)| n.clone())
+                    .unwrap_or_else(|| "the host".into());
+                (format!("{host}, the host"), numbers[0].2.clone())
+            }
+            1 => (String::new(), numbers[0].2.clone()),
+            n => {
+                let (_, who, sn) = &numbers[sn_pick % n];
+                (who.clone(), sn.clone())
+            }
+        };
+        let seal = runes(&sn);
         let mut c = term.canvas();
         draw_call(
             &mut c,
@@ -1410,8 +1695,10 @@ fn call_screen(
                 name: &name,
                 route: &route,
                 sn: &sn,
+                sn_who: &sn_who,
                 seal: &seal,
                 my_roll,
+                rejoined,
                 since: started.elapsed(),
                 call: &call,
                 controls: &controls,
@@ -1437,6 +1724,14 @@ fn call_screen(
             term.invalidate();
             continue;
         }
+        if input == Input::FocusLost {
+            // Holding the talk key and switching to another window: its
+            // release goes there, so stop talking now rather than stay live.
+            if term.key_release {
+                controls.talk.store(false, Ordering::Relaxed);
+            }
+            continue;
+        }
         if let Some(f) = picking.as_mut() {
             if pressed(&input) == Some(KeyCode::Esc) {
                 picking = None;
@@ -1445,7 +1740,7 @@ fn call_screen(
                 picking = None;
                 if !raw.trim().is_empty() {
                     let path = crate::transfer::clean_typed_path(&raw);
-                    let shown = clean(&path.display().to_string());
+                    let shown = clean(&tilde(&path));
                     log.push_back(Missive::note(match call.send_file(&path) {
                         Ok(1) => format!("Offered {shown} to {name}; waiting for them to accept."),
                         Ok(n) => format!("Offered {shown} to all {n} people on the line."),
@@ -1484,7 +1779,7 @@ fn call_screen(
         if let Input::Paste(p) = &input {
             let path = crate::transfer::clean_typed_path(&clean(p));
             if path.is_file() {
-                let shown = clean(&path.display().to_string());
+                let shown = clean(&tilde(&path));
                 log.push_back(Missive::note(match call.send_file(&path) {
                     Ok(1) => format!("Offered {shown} to {name}; waiting for them to accept."),
                     Ok(n) => format!("Offered {shown} to all {n} people on the line."),
@@ -1508,6 +1803,7 @@ fn call_screen(
             (KeyCode::Char('n'), _) => Controls::toggle(&controls.denoise),
             (KeyCode::Char('s'), _) => Controls::toggle(&controls.deafened),
             (KeyCode::Char('e'), _) => Controls::toggle(&controls.echo_cancel),
+            (KeyCode::Char('w'), _) => sn_pick = sn_pick.wrapping_add(1),
             (KeyCode::Char('t'), _) => typing = Some(Field::new(sending_proto::packet::MAX_TEXT)),
             (KeyCode::Char('f'), _) => picking = Some(Field::new(4096)),
             (KeyCode::Char('y'), _) => {
@@ -1533,6 +1829,10 @@ fn call_screen(
     drop(mic);
     drop(spk);
     call.hang_up();
+    if let Some(t) = door_thread {
+        let _ = t.join();
+    }
+    drop(sock);
     term.title("");
     // Joined with a code but their card never arrived: still keep them.
     let _ = save_new(home, "friend", &mut log);
@@ -1548,7 +1848,11 @@ fn call_screen(
     }
 
     let secs = started.elapsed().as_secs();
-    let reward = hero.award(secs, my_roll);
+    let reward = if rejoined {
+        hero.award_more(secs)
+    } else {
+        hero.award(secs, my_roll)
+    };
     // A failed save costs XP, not the call; report it rather than crash.
     let saved = crate::config::write_private(&home.sheet_path(), &hero.to_file_string());
     if lost {
@@ -1604,7 +1908,7 @@ fn draw_status_bars(c: &mut Canvas, x0: u16, y: u16, w: u16, v: &CallView) {
                 format!("tap {} to talk · m to turn off", v.ptt_key)
             },
         )
-    } else if talking || (v.tick / 4) % 2 == 0 {
+    } else if talking || (v.tick / 4).is_multiple_of(2) {
         (
             Style::bold(white).on(Color::AnsiValue(160)),
             "● MIC LIVE".to_string(),
@@ -1706,8 +2010,12 @@ struct CallView<'a> {
     name: &'a str,
     route: &'a str,
     sn: &'a str,
+    /// In a group call, whose safety number `sn` is (empty in 1:1).
+    sn_who: &'a str,
     seal: &'a str,
     my_roll: u32,
+    /// A reconnect of the same casting: the roll is already known.
+    rejoined: bool,
     since: Duration,
     call: &'a Call,
     controls: &'a Controls,
@@ -1786,7 +2094,7 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
             Style::fg(GOLD),
         );
         let levels = v.call.jitter.lock().unwrap().levels();
-        let me_id = if v.call.is_host() { Some(0) } else { None };
+        let me_id = v.call.my_id();
         for (i, (id, n)) in roster.iter().take(7).enumerate() {
             let y = top + 1 + i as u16;
             let you = Some(*id) == me_id || (me_id.is_none() && *n == v.hero.name);
@@ -1831,7 +2139,7 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
     }
     // Opening rolls.
     let ry = top + 10;
-    let tumbling = v.since < Duration::from_millis(1200);
+    let tumbling = !v.rejoined && v.since < Duration::from_millis(1200);
     if tumbling {
         let f = (v.tick * 7 % 20) + 1;
         c.text(
@@ -1864,13 +2172,39 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
     c.text(x0, sy, "Runic seal ", Style::fg(DIM));
     c.text(x0 + 11, sy, v.seal, Style::bold(ARCANE));
     c.text(x0, sy + 1, "Safety no. ", Style::fg(DIM));
-    c.text(x0 + 11, sy + 1, v.sn, Style::bold(INK));
-    c.text(
-        x0,
-        sy + 2,
-        "Read the first digits aloud to each other. If they differ, an impostor walks among you: hang up.",
-        Style::fg(DIM),
-    );
+    let end = c.text(x0 + 11, sy + 1, v.sn, Style::bold(INK));
+    if v.sn_who.is_empty() {
+        c.text(
+            x0,
+            sy + 2,
+            "Read the first six groups aloud together. If any differ, an impostor walks among you: hang up.",
+            Style::fg(DIM),
+        );
+    } else {
+        // Group call: one number per person; check each with that person.
+        c.text(
+            end + 1,
+            sy + 1,
+            &format!("({})", clean(v.sn_who)),
+            Style::fg(GOLD),
+        );
+        if v.call.is_host() {
+            c.hit(x0, sy, w, 2, Hit::Key(KeyCode::Char('w')));
+            c.text(
+                x0,
+                sy + 2,
+                "Each person has their own number: read six groups with them. w: next person.",
+                Style::fg(DIM),
+            );
+        } else {
+            c.text(
+                x0,
+                sy + 2,
+                "This is your number with the host: read six groups with them. If any differ, hang up.",
+                Style::fg(DIM),
+            );
+        }
+    }
 
     // Meters.
     let my = sy + 4;
@@ -1894,7 +2228,8 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
     let mut x = c.text(x0, my, &format!("{state:<11}"), sstyle);
     x = c.text(x, my, "you ", Style::fg(DIM));
     x = c.text(x, my, &meter(ctl.mic_level(), 8), Style::fg(EMERALD));
-    x = c.text(x + 2, my, &format!("{} ", v.name), Style::fg(DIM));
+    let them = if roster_len > 2 { "others" } else { v.name };
+    x = c.text(x + 2, my, &format!("{them} "), Style::fg(DIM));
     x = c.text(x, my, &meter(j.level, 8), Style::fg(SKY));
     drop(j);
     let weave = if loss > 5.0 {
@@ -1956,6 +2291,7 @@ fn draw_call(c: &mut Canvas, v: &CallView) {
         );
         x += bw + 1;
         let status = match p.phase {
+            Phase::Preparing => "sealing it...".to_string(),
             Phase::Offered => "awaiting their yes".to_string(),
             Phase::Verifying => "checking seal...".to_string(),
             Phase::Moving => format!(
@@ -2098,7 +2434,7 @@ fn reward_screen(
         c.center_in(x, w, y + 4, &format!("+{} XP", r.xp), Style::bold(GOLD));
         if r.new_level > r.old_level {
             let col = TIER_COLORS[hero::tier(r.new_level)];
-            let glow = if start.elapsed().as_millis() / 300 % 2 == 0 {
+            let glow = if (start.elapsed().as_millis() / 300).is_multiple_of(2) {
                 Style::bold(col)
             } else {
                 Style::bold(GOLD)
@@ -2145,5 +2481,57 @@ pub fn ensure_hero(term: &mut Term, home: &Home) -> Result<Option<Hero>> {
     match existing {
         Some(h) if h.is_complete() => Ok(Some(h)),
         draft => crate::creation::create(term, &home.sheet_path(), draft),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_lets_back_in_everyone_it_let_in() {
+        let me = Arc::new(Identity::generate());
+        let friend = Identity::generate().public;
+        let joiner = Identity::generate().public;
+        let raw = [7u8; 16];
+        let code = JoinCode {
+            digest: join_digest(&raw),
+            room: join_room(&me.public, &raw),
+        };
+        let relay: SocketAddr = "198.51.100.1:7601".parse().unwrap();
+        let h = HostSetup {
+            me: me.clone(),
+            allow: Arc::new(std::sync::Mutex::new(vec![friend])),
+            tokens: vec![code],
+            relay: Some(relay),
+            party_dir: None,
+        };
+        let rooms = h.rooms(&h.tokens).unwrap();
+        assert_eq!(rooms.relay, relay);
+        assert!(rooms.rooms.contains(&room_id(&me.public, &friend)));
+        assert!(rooms.rooms.contains(&join_room(&me.public, &raw)));
+        // Someone who joined with the code (now spent) can come back: they're
+        // allowed, and the host waits in their pair room on the relay.
+        let later = h.clone();
+        h.remember(joiner);
+        h.remember(joiner);
+        assert_eq!(
+            later.allowed(),
+            vec![friend, joiner],
+            "shared, no duplicates"
+        );
+        let rooms = later.rooms(&[]).unwrap();
+        assert!(rooms.rooms.contains(&room_id(&me.public, &joiner)));
+        assert!(!rooms.rooms.contains(&join_room(&me.public, &raw)));
+        // Never more rooms than the relay keeps per address.
+        for _ in 0..100 {
+            h.remember(Identity::generate().public);
+        }
+        assert_eq!(
+            h.rooms(&[code]).unwrap().rooms.len(),
+            sending_proto::relay::MAX_ROOMS_PER_ADDR
+        );
+        let no_relay = HostSetup { relay: None, ..h };
+        assert!(no_relay.rooms(&[]).is_none());
     }
 }

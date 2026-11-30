@@ -77,14 +77,86 @@ fn pick(
 }
 
 pub struct Opened {
-    pub stream: Stream,
+    /// Keeps the device (or the fake one) running until dropped.
+    _keep: Keep,
     pub name: String,
     pub rate: u32,
     pub channels: u16,
 }
 
+// Held only for their `Drop` (stopping the device or the fake clock).
+#[allow(dead_code)]
+enum Keep {
+    Device(Stream),
+    Fake(FakeAudio),
+}
+
+/// For developing and testing the app without touching any audio device
+/// (no microphone permission, nothing played): `SENDING_FAKE_AUDIO=1`. The
+/// "microphone" sends a quiet tone, the "speaker" drains the call's audio on
+/// a 20 ms clock and discards it.
+pub fn fake_audio() -> bool {
+    std::env::var_os("SENDING_FAKE_AUDIO").is_some_and(|v| v == "1")
+}
+
+struct FakeAudio {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for FakeAudio {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Run `tick` every 20 ms (on a steady clock) until dropped.
+fn fake(name: &str, mut tick: impl FnMut(u64) + Send + 'static) -> Result<Opened> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let stop = Arc::new(AtomicBool::new(false));
+    let s2 = stop.clone();
+    let thread = std::thread::Builder::new()
+        .name(format!("fake-{name}"))
+        .spawn(move || {
+            let start = Instant::now();
+            let mut k = 0u64;
+            while !s2.load(Ordering::Relaxed) {
+                tick(k);
+                k += 1;
+                let next = start + Duration::from_millis(20 * k);
+                if let Some(d) = next.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(d);
+                }
+            }
+        })?;
+    Ok(Opened {
+        _keep: Keep::Fake(FakeAudio {
+            stop,
+            thread: Some(thread),
+        }),
+        name: format!("fake {name} (SENDING_FAKE_AUDIO)"),
+        rate: SAMPLE_RATE,
+        channels: 1,
+    })
+}
+
 /// Open the microphone; sends 48 kHz mono frames of `FRAME` samples to `tx`.
 pub fn open_input(name: Option<&str>, tx: SyncSender<Vec<f32>>) -> Result<Opened> {
+    if fake_audio() {
+        return fake("microphone", move |k| {
+            let frame: Vec<f32> = (0..FRAME)
+                .map(|i| {
+                    let t = (k as usize * FRAME + i) as f32 / SAMPLE_RATE as f32;
+                    (t * 220.0 * std::f32::consts::TAU).sin() * 0.05
+                })
+                .collect();
+            let _ = tx.try_send(frame);
+        });
+    }
     let dev = find(true, name)?;
     let cfg = pick(
         dev.supported_input_configs()?.collect(),
@@ -101,7 +173,7 @@ pub fn open_input(name: Option<&str>, tx: SyncSender<Vec<f32>>) -> Result<Opened
     };
     stream.play().context("starting microphone")?;
     Ok(Opened {
-        stream,
+        _keep: Keep::Device(stream),
         name: dev.to_string(),
         rate: sc.sample_rate,
         channels: sc.channels,
@@ -139,6 +211,14 @@ where
 
 /// Open the speaker, pulling 20 ms frames from the jitter buffer.
 pub fn open_output(name: Option<&str>, jitter: Arc<Mutex<JitterBuffer>>) -> Result<Opened> {
+    if fake_audio() {
+        let mut frame = vec![0.0f32; FRAME];
+        return fake("speaker", move |_| {
+            if let Ok(mut j) = jitter.lock() {
+                j.pop(&mut frame);
+            }
+        });
+    }
     let dev = find(false, name)?;
     let cfg = pick(
         dev.supported_output_configs()?.collect(),
@@ -155,7 +235,7 @@ pub fn open_output(name: Option<&str>, jitter: Arc<Mutex<JitterBuffer>>) -> Resu
     };
     stream.play().context("starting speaker")?;
     Ok(Opened {
-        stream,
+        _keep: Keep::Device(stream),
         name: dev.to_string(),
         rate: sc.sample_rate,
         channels: sc.channels,

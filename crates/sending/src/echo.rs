@@ -42,7 +42,7 @@ impl EchoCanceller {
         if frame.len() != FRAME {
             return;
         }
-        for half in frame.chunks_exact(HALF) {
+        for half in frame.as_chunks::<HALF>().0 {
             let _ = self.pipe.handle_render_frame(half);
         }
     }
@@ -53,7 +53,7 @@ impl EchoCanceller {
         if frame.len() != FRAME {
             return;
         }
-        for half in frame.chunks_exact_mut(HALF) {
+        for half in frame.as_chunks_mut::<HALF>().0 {
             if let Ok(true) = self.pipe.process_capture_frame(half, &mut self.out) {
                 half.copy_from_slice(&self.out);
             }

@@ -171,3 +171,61 @@ fn character_cards_cross_both_ways() {
     call_a.hang_up();
     call_b.hang_up();
 }
+
+#[test]
+fn letting_go_of_push_to_talk_keeps_the_last_syllable() {
+    // Hold the key for 40 frames, then let go: a short tail still goes out
+    // (what was said just before letting go), then silence.
+    let (a, b) = connect_pair();
+    let (a_tx, a_rx) = mpsc::sync_channel(16);
+    let (_b_tx, b_rx) = mpsc::sync_channel::<Vec<f32>>(16);
+    let a_ctl = Controls::new(true, false);
+    a_ctl.talk.store(true, Ordering::Relaxed);
+    let call_a = Call::start(
+        Arc::new(a),
+        a_rx,
+        a_ctl.clone(),
+        DEFAULT_BITRATE,
+        3,
+        std::env::temp_dir(),
+    )
+    .unwrap();
+    let call_b = Call::start(
+        Arc::new(b),
+        b_rx,
+        Controls::new(false, true),
+        DEFAULT_BITRATE,
+        3,
+        std::env::temp_dir(),
+    )
+    .unwrap();
+    let start = Instant::now();
+    let mut loud = Vec::new();
+    let mut frame = vec![0.0f32; FRAME];
+    for k in 0..100 {
+        if k == 40 {
+            // Let the frames already sent clear the pipeline first.
+            thread::sleep(Duration::from_millis(30));
+            a_ctl.talk.store(false, Ordering::Relaxed);
+        }
+        a_tx.send(tone(k)).unwrap();
+        let tick = start + Duration::from_millis(20 * (k as u64 + 1));
+        if let Some(d) = tick.checked_duration_since(Instant::now()) {
+            thread::sleep(d);
+        }
+        call_b.jitter.lock().unwrap().pop(&mut frame);
+        loud.push(rms(&frame) > 0.05);
+    }
+    call_a.hang_up();
+    call_b.hang_up();
+    let last_loud = loud.iter().rposition(|l| *l).expect("tone never arrived");
+    let first_loud = loud.iter().position(|l| *l).unwrap();
+    // 40 held frames plus the tail, give or take codec ramp-up.
+    let span = last_loud - first_loud + 1;
+    let want = 40 + sending::call::PTT_TAIL_FRAMES as usize;
+    assert!(
+        span + 3 >= want && span <= want + 3,
+        "heard {span} frames, expected about {want}: {loud:?}"
+    );
+    assert!(loud[90..].iter().all(|l| !l), "silence after the tail");
+}

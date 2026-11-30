@@ -116,10 +116,11 @@ cargo install --locked --path crates/sending
 
 ### After the build
 
-`cargo install` puts `sending` in `~/.cargo/bin`. If typing `sending`
-says "command not found", add that folder to your `PATH` (rustup does this
-for you; with Homebrew's Rust, add `export PATH="$HOME/.cargo/bin:$PATH"`
-to `~/.zprofile`).
+The install line puts `sending` in `~/.local/bin` (and adds it to your
+`PATH` in your shell's startup file; open a new terminal window). `cargo
+install` instead puts it in `~/.cargo/bin`. If typing `sending` says
+"command not found", add the right folder to your `PATH`, for example
+`export PATH="$HOME/.local/bin:$PATH"` in `~/.zprofile`.
 
 The optional relay is built separately:
 
@@ -145,7 +146,15 @@ cargo install --locked --path crates/sending
 ```
 
 Your identity, party, and character live in your config folder, not in the
-program, so updating never touches them.
+program, so updating never touches them. (If you installed with the one-line
+install command, just run it again.)
+
+**Everyone needs the same protocol version.** The current version (2) protects
+its handshakes in a way older releases don't understand: a current Sending and
+an older one can't call each other. When that happens, the current one says so
+("their Sending is an older version... ask them to update"), and the older one
+briefly opens its call screen with a message from the other side saying it is
+out of date, then ends the call by itself. Update your relay too (see below).
 
 ## Your first session
 
@@ -327,9 +336,9 @@ The call screen also shows:
 - **The opening roll.** Each side rolls a d20 as the call connects. A
   natural 20 is worth bonus XP; a natural 1 earns a joke. The call is
   already up by then, so the roll changes nothing but the text.
-- **The runic seal and the safety number.** Read the first few digit
-  groups aloud to each other. If they differ, hang up: an impostor may be
-  in the middle.
+- **The runic seal and the safety number.** Read at least the first six
+  digit groups aloud to each other. If any differ, hang up: an impostor may
+  be in the middle.
 - **Levels**: your voice level, theirs, and the "weave loss" (packet loss)
   percentage.
 - **Missives**: text messages for this call only.
@@ -349,6 +358,7 @@ Keys:
 | `f` | Send a file or photo (type its path, or drag the file onto the window; Enter sends, Esc cancels) |
 | `y` | Accept the file your friend is offering |
 | `x` | Decline the file your friend is offering |
+| `w` | Group call (host): show the next person's safety number |
 | `q` or Esc | End the spell (hang up) |
 | Ctrl-C | End the spell |
 
@@ -371,6 +381,10 @@ nothing extra to set up: everyone just calls the host.
 - When a guest leaves, the call goes on for everyone else. When the host
   leaves, the call ends (guests reconnect if the host's connection only
   dropped).
+- **Safety numbers are per person.** Each guest checks theirs with the host.
+  The host has a different number with every guest: it appears in a note
+  when they join, and `w` (or clicking the number) steps through everyone's.
+  Read at least six groups with each of them.
 
 **How it works, and what it means for privacy.** Each guest has its own
 end-to-end encrypted link to the host, exactly like a two-person call. The
@@ -401,7 +415,9 @@ Files can be up to 16 GiB. Accepted files go to your Downloads folder, or the fo
 only by you; it gets its real name only after the hash check passes, and it
 never overwrites an existing file (you get `photo (1).jpg` instead). If the
 call ends or the transfer fails, the partial file is deleted. Sending keeps
-no record of what was sent.
+no record of what was sent. On macOS a received file is marked as
+downloaded from the internet, like a browser download, so macOS checks an
+app or script before it first opens.
 
 Speakers are fine: echo cancellation is on (press `e` to toggle it). On macOS, the terminal app
 you run Sending from will ask once for microphone access.
@@ -416,8 +432,8 @@ These work on both `cast` and `attune` from the command line:
 | `--input <name>` | Input device, substring match (see `sending devices`) |
 | `--output <name>` | Output device, substring match |
 | `--no-denoise` | Start with the noise ward down |
-| `--bitrate <bits/s>` | Opus constant bitrate (default 32000) |
-| `--jitter <n>` | Jitter buffer in 20 ms frames (default 3). Higher is smoother on a bad network, with more delay |
+| `--bitrate <bits/s>` | Opus constant bitrate, 8000 to 128000 (default 32000) |
+| `--jitter <n>` | Smallest jitter buffer, in 20 ms frames (1 to 12, default 3). It grows by itself when packets arrive unevenly and shrinks back when they don't; extra delay left by a network hiccup is trimmed away in the pauses |
 | `--relay host:port` | Use a courier (blind relay) when a direct connection is impossible. It sees ciphertext only |
 | `--no-card` | Don't show your character card to the other person |
 | `--unmuted` | Start the call with your microphone live instead of off |
@@ -455,17 +471,22 @@ gold).
 
 The safety number is 60 digits in 12 groups of 5. Both sides always see the
 same digits for the same pair of identities. You see it when you recruit
-someone, on every call, and a short prefix of it in `sending party`.
+someone, on every call, and its first six groups in `sending party`.
 
 The **runic seal** is 12 runes, one for each group of digits. It is there
 to look good and to make a mismatch jump out at a glance. **Always compare
 the digits**, not just the runes: the runes are a short summary, and only
 the digits are the full check.
 
-Read at least the first few groups out loud at the start of a call. If they
-match, you are talking to the key you recruited, and nobody is sitting in
-the middle. If they do not match, hang up and trade sigils again over a
-channel you trust.
+Read at least the first **six** groups out loud at the start of a call (all
+twelve is best). If they match, you are talking to the key you recruited,
+and nobody is sitting in the middle. If they do not match, hang up and trade
+sigils again over a channel you trust.
+
+Why six: someone who swaps the sigils you exchange can try billions of keys
+in advance until one gives the same *first few* digits as the real pair.
+One or two groups (or the runes alone) can be matched that way in minutes
+with a graphics card; six groups (30 digits) cannot be matched by anyone.
 
 ## Connecting over the internet
 
@@ -519,6 +540,12 @@ addresses and when the same pair talks. It tells each person only their
 *own* public address; the two of you then trade addresses inside the
 encrypted call, so the relay never hands anyone else's IP to a stranger.
 
+**Keep the relay up to date** along with Sending. Newer relays prove their
+answers (they echo a random tag from each request), so someone who forges
+packets from the relay's address can't trick you into telling your friend
+*their* address, which would reveal your friend's IP to them. An older relay
+still works; punching through then trusts its answers as before.
+
 **Set it up on the Pi** (Raspberry Pi OS or any Linux; this builds only the
 relay, without audio libraries, and installs a locked-down systemd service
 that runs as a throwaway unprivileged user):
@@ -545,6 +572,15 @@ omit the port, Sending assumes **7601**.
 Run it by hand instead with `sending-relay` (listens on `0.0.0.0:7601`;
 `--listen host:port` to change; `--stats` prints room counts every minute,
 never addresses or contents).
+
+**Strict mode.** Once everyone who uses your relay runs a current Sending,
+start it with `--strict`: re-run the install line with `SENDING_RELAY_STRICT=1`
+added, or add `--strict` to the `ExecStart` line in
+`/etc/systemd/system/sending-relay.service`, then `sudo systemctl
+daemon-reload && sudo systemctl restart sending-relay`. A strict relay only
+accepts computers that prove they can receive its packets, so nobody can
+forge someone else's address and use your relay to send them traffic.
+Older versions of Sending can't use a strict relay.
 
 ## Speakers or headphones
 
@@ -603,6 +639,11 @@ Keys the call screen already uses (m s v e n t f q y x) can't be chosen.
 Press `v` during a call for voice activation instead, or start that way
 with `--vox`.
 
+When you let go, the mic stays open for about a tenth of a second, so the
+end of your last word isn't cut off (mute, `m`, still cuts at once). If you
+switch to another window while holding the key, Sending lets go for you
+(in terminals that report focus changes), instead of leaving your mic live.
+
 ### Protecting your key with a passphrase
 
 ```sh
@@ -613,6 +654,11 @@ Type a passphrase (a few words is best; at least 8 characters) twice.
 From then on Sending asks for it each time it starts. Run the same command
 again to change it, or enter nothing to remove it. If you forget it, there
 is no way to recover the key.
+
+A passphrase protects the key from now on. Copies made before you set it
+(a Time Machine or other backup, a synced folder) still hold the
+unprotected key; if that worries you, start over with a new identity
+instead (`sending --home <new folder>`) and invite your friends again.
 
 ## Command reference
 
@@ -626,6 +672,7 @@ Global options (all commands):
 | --- | --- | --- | --- |
 | `sending` | | Enter the tavern (creates your character on first run) | |
 | `sending hero` | | Print your character sheet | |
+| `sending doctor` | `scry` | Check what decides who can reach you: port, home network and Tailscale addresses, router (asks it for its public address), and your relay (asks it who you are and whether it's up to date) | `--port`, `--relay <HOST:PORT>`, `--no-router` |
 | `sending id` | | Show your public ID | |
 | `sending invite` | `sigil` | Print your sigil | `--addr <ADDR>`, `--stun [<HOST:PORT>]`, `--port <PORT>` (default 7600) |
 | `sending add <NAME> <SIGIL>` | `recruit` | Add a friend to your party | |
@@ -641,7 +688,8 @@ character yet. They need an interactive terminal.
 ## Troubleshooting
 
 **"command not found" after installing.**
-Add `~/.cargo/bin` to your `PATH` (see [After the build](#after-the-build)).
+Open a new terminal window, or add `~/.local/bin` (or `~/.cargo/bin` if you
+used `cargo install`) to your `PATH` (see [After the build](#after-the-build)).
 
 **The screen looks cramped or cut off.**
 Make the terminal window bigger (100 × 30 or more), or use a smaller font.
@@ -661,11 +709,30 @@ sheet that has been edited by hand. Restore your backup, or move the file
 away to create a new character.
 
 **Casting never connects.**
-Is the other person attuned? Does the sigil have an address they can
+Run `sending doctor` on both computers: it says who can reach you and why
+(port, home network, Tailscale, router, relay). Is the other person attuned? Does the sigil have an address they can
 actually reach (a public IP or hostname for an internet call, not a
 `192.168` address from another city)? Is **UDP** port 7600 forwarded and
-allowed through the firewall? Behind a hard NAT, try a
-[courier](#courier-blind-relay).
+allowed through the firewall? Behind a hard NAT, use
+[your own relay](#your-own-relay-for-example-on-a-raspberry-pi).
+
+**The attune screen says a friend's clock is off.**
+They tried to cast, but their computer's clock is more than 15 minutes
+from yours, so Sending can't tell their call from a recording of an old
+one and stays silent to them. Fix the clock that's wrong (turn on automatic
+time; a Raspberry Pi without internet time is a common culprit) and cast
+again.
+
+**"Their Sending is an older version that can't talk to yours"** (when
+casting), or **"... tried to cast with an older version of Sending"** (while
+attuned).
+Your friend needs to update: they run the install line again. Your identity
+and party are unaffected; nothing needs to be redone after updating.
+
+**"UDP port 7600 is already in use".**
+Another Sending is attuned (in another window or tab). Use that one, close
+it, or attune on another port with `--port` (your friend's invite must name
+that port).
 
 **"your party is empty".**
 Recruit your friend first: press `r` in the tavern, or
@@ -721,8 +788,11 @@ into UDP packets.
    handshake message, readable only by you) is let in once even though they
    aren't in your party yet, and is then added to it. Codes expire after 7
    days, are deleted the moment they're used, and are compared in constant
-   time. Callers with a wrong or missing code get the same silence as any
-   stranger. Codes are stored in `join-codes.txt`, readable only by you.
+   time. A code is used up by whoever presents it, even someone already in
+   your party. Callers with a wrong or missing code get the same silence as
+   any stranger. Only a one-way digest of each unused code is kept (in
+   `join-codes.txt`, readable only by you), so a copy of your config folder
+   can't be used to join you.
 4. **Bound to this app and version.** Every handshake mixes in the app name
    and protocol version, so messages from another program (or another
    version of this one) can never be confused with a Sending call.
@@ -736,10 +806,12 @@ into UDP packets.
    key isn't in your party. Strangers and port scanners get no reply at
    all, not even an error.
 7. **Replay protection.** A recorded handshake can't be replayed: it carries
-   a timestamp that must be within 15 minutes, and the call only counts as
-   connected after an encrypted packet proves the caller holds the keys.
-   Every packet carries a 64-bit counter, and a 1,024-packet sliding window
-   drops repeats.
+   a timestamp that must be within 15 minutes, a handshake Sending already
+   answered is ignored outright (no reply, no work), and the call only
+   counts as connected after an encrypted packet proves the caller holds
+   the keys. Several half-finished handshakes are kept apart, so a stray one
+   can't push out the friend who is really calling. Every packet carries a
+   64-bit counter, and a 1,024-packet sliding window drops repeats.
 8. **Tamper protection.** A packet that fails authentication is dropped
    silently. Sending only follows a change of the other person's network
    address (for example, Wi-Fi to Ethernet) after an authenticated packet
@@ -748,6 +820,18 @@ into UDP packets.
 9. **Size limits.** Packets are capped at 1,400 bytes, text messages at
    1,000 bytes, and character cards at 253 bytes; anything larger is
    refused.
+9a. **No work for strangers.** Every handshake message carries a MAC keyed by
+   the receiver's public key (as in WireGuard), so someone who doesn't know
+   your key can't make Sending do any cryptographic work at all, and a
+   listener flooded with handshakes first hands out a cookie bound to the
+   sender's address and only works for handshakes that echo it, so a flood
+   from forged addresses costs it nothing.
+9b. **The relay can't be tricked or borrowed.** Its answers carry a random
+   tag from your request, and your friend is only told an address the relay
+   itself confirmed, so someone forging packets from the relay can't learn
+   your friend's IP. A relay run with `--strict` only accepts computers that
+   echo a cookie it sent them, so nobody can forge someone else's address
+   and use your relay to send them traffic.
 
 ### What the traffic gives away
 
@@ -777,11 +861,15 @@ into UDP packets.
     friend's card must match the expected format exactly, with known
     ancestries and classes and every number in range; anything else is
     ignored. Names are reduced to letters, digits, spaces, and `' - .`.
-    Chat messages and audio device names are stripped of control characters
-    (including escape codes and zero-width characters) before they are
-    drawn, so nobody can send text that moves your cursor, retitles your
-    window, or forges part of your screen. (The older plain-text call
-    screen printed received messages as-is; this closes that hole.)
+    Chat messages, file names and audio device names are stripped of control
+    characters (including escape codes, zero-width and text-direction
+    characters) before they are drawn, so nobody can send text that moves
+    your cursor, retitles your window, forges part of your screen, or makes
+    `photo<RLO>gpj.app` look like `photoppa.jpg`. In a group call nobody can
+    pass as someone else: a name the host gave from its own party list
+    can't be changed by a card, and repeated names get a number, like
+    "Alice (3)". (The older plain-text call screen printed received messages
+    as-is; this closes that hole.)
 15. **The dice are fair and can't affect the call.** Rolls use your
     operating system's secure random number generator with rejection
     sampling, so every face is equally likely. The d20 is rolled after the
@@ -879,13 +967,13 @@ the threat model in the [README](../README.md).
 - There is no iPhone or iOS app. Sending runs on macOS and Linux only.
 - The app runs full-screen in a terminal; there is no separate window.
 - Prebuilt, signed release binaries are not published yet.
-- Automatic hole punching via the relay is not built yet; you set
-  `--punch` or `--relay` yourself.
+- Hole punching through your relay works through most home routers, but not
+  when both sides are behind "symmetric" NATs (many mobile and carrier
+  networks); the call then simply stays on the relay.
 - Windows is not supported.
 
 Planned next: richer graphics in the terminal, a global push-to-talk key,
-automatic hole punching through your own relay, and signed release
-binaries.
+and signed release binaries.
 
 ## License
 

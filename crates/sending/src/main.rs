@@ -14,10 +14,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Program version and the wire protocol it speaks (everyone you call needs
+/// the same protocol).
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (protocol 2)");
+
 #[derive(Parser)]
 #[command(
     name = APP_NAME,
-    version,
+    version = VERSION,
     about = "Private, peer-to-peer, end-to-end encrypted voice calls, cast like a spell.\n\
              Run with no command to enter the tavern."
 )]
@@ -53,13 +57,20 @@ enum Cmd {
     },
     /// Join a friend with the line they sent you: `sending join '<code>'`.
     Join {
+        /// The whole line your friend sent, e.g. 'sending:abcd...@192.168.1.20:7600#k3x...'
+        /// (keep the quotes).
         code: String,
         #[command(flatten)]
         opts: CallOpts,
     },
     /// Add a friend to your party from their sigil.
     #[command(visible_alias = "recruit")]
-    Add { name: String, invite: String },
+    Add {
+        /// What you'll call them: one word (letters, digits, - _ . ').
+        name: String,
+        /// Their sigil, `sending:<id>@<addresses>` (from `sending invite --plain`).
+        invite: String,
+    },
     /// List your party.
     #[command(visible_alias = "party")]
     Contacts,
@@ -67,20 +78,43 @@ enum Cmd {
     Devices,
     /// Choose your push-to-talk key: `sending ptt-key` (then press it) or
     /// `sending ptt-key f13`.
-    PttKey { key: Option<String> },
+    PttKey {
+        /// A key name: space, tab, f1-f24, insert, home, end, pageup, pagedown,
+        /// arrows, or one character (not m s v e n t f q y x w).
+        key: Option<String>,
+    },
     /// Set your own relay (e.g. on a Raspberry Pi): `sending relay host:port`,
     /// `sending relay off`, or just `sending relay` to show it.
-    Relay { target: Option<String> },
+    Relay {
+        /// host:port of your relay (port 7601 if left out), or `off`.
+        target: Option<String>,
+    },
     /// Protect your identity key with a passphrase (or change or remove it).
     Passphrase,
     /// Show your character sheet.
     Hero,
+    /// Check what matters for reaching friends: your port, your addresses,
+    /// your router and your relay. Asks your router for its public address
+    /// (unless --no-router) and your relay who you are (if you have one).
+    #[command(visible_alias = "scry")]
+    Doctor {
+        /// The UDP port you attune on.
+        #[arg(long, default_value_t = DEFAULT_PORT)]
+        port: u16,
+        /// Relay to check (default: yours, from `sending relay`).
+        #[arg(long, value_name = "HOST:PORT")]
+        relay: Option<String>,
+        /// Don't ask the router anything.
+        #[arg(long)]
+        no_router: bool,
+    },
     /// Attune: wait for a Sending from your party.
     #[command(visible_alias = "attune")]
     Listen {
         /// Only accept these contacts (default: your whole party).
         #[arg(long = "from")]
         from: Vec<String>,
+        /// UDP port to listen on (friends' invites name it).
         #[arg(long, default_value_t = DEFAULT_PORT)]
         port: u16,
         /// Send hole-punching packets to the caller's public address.
@@ -92,6 +126,7 @@ enum Cmd {
     /// Cast Sending: call a party member (by name) or a sigil.
     #[command(visible_alias = "cast")]
     Call {
+        /// A name from `sending party`, or a sigil.
         who: String,
         /// Local UDP port (0 = any).
         #[arg(long, default_value_t = 0)]
@@ -118,12 +153,15 @@ struct CallOpts {
     /// Disable noise suppression.
     #[arg(long)]
     no_denoise: bool,
-    /// Opus bitrate in bits/s (constant bitrate).
-    #[arg(long, default_value_t = DEFAULT_BITRATE)]
+    /// Opus bitrate in bits/s, 8000-128000 (constant bitrate).
+    #[arg(long, default_value_t = DEFAULT_BITRATE,
+          value_parser = clap::value_parser!(i32).range(8_000..=128_000))]
     bitrate: i32,
-    /// Jitter buffer in 20 ms frames (higher = smoother on bad networks, more delay).
-    #[arg(long, default_value_t = 3)]
-    jitter: usize,
+    /// Smallest jitter buffer, in 20 ms frames (1-12). It grows by itself
+    /// when packets arrive unevenly and shrinks back when they don't.
+    #[arg(long, default_value_t = 3,
+          value_parser = clap::value_parser!(u8).range(1..=12))]
+    jitter: u8,
     /// Use a relay (only when a direct connection is impossible). It sees ciphertext only.
     #[arg(long, value_name = "HOST:PORT")]
     relay: Option<String>,
@@ -156,7 +194,7 @@ impl CallOpts {
             output: self.output.clone(),
             denoise: !self.no_denoise,
             bitrate: self.bitrate,
-            jitter: self.jitter,
+            jitter: self.jitter as usize,
             relay: self.relay.clone(),
             share_card: !self.no_card,
             save_dir: self.save_dir.clone(),
@@ -183,10 +221,12 @@ fn main() -> Result<()> {
     let (me, created) = home.identity_with(&mut |prompt| Ok(tui::read_secret(prompt)?))?;
     let me = Arc::new(me);
     let welcome = created.then(|| {
-        format!(
-            "A new identity was forged for you. Its private key never leaves {}.",
-            home.dir.display()
-        )
+        let dir = home.dir.display().to_string();
+        let dir = match dirs::home_dir().map(|h| h.display().to_string()) {
+            Some(h) if dir.starts_with(&h) => format!("~{}", &dir[h.len()..]),
+            _ => dir,
+        };
+        format!("A new identity was forged for you. Its private key stays in {dir}.")
     });
     let Some(cmd) = cli.cmd else {
         need_terminal()?;
@@ -200,7 +240,7 @@ fn main() -> Result<()> {
         Cmd::PttKey { key } => {
             let code = match key {
                 Some(k) => tui::parse_key(&k).with_context(|| {
-                    format!("`{k}` can't be the push-to-talk key (try space, tab, f13, or a symbol like `); m s v e n t f q y x are taken")
+                    format!("`{k}` can't be the push-to-talk key (try space, tab, f13, or a symbol like `); m s v e n t f q y x w are taken")
                 })?,
                 None => {
                     let now = home.ptt_key().unwrap_or_else(|| "space".into());
@@ -272,6 +312,12 @@ fn main() -> Result<()> {
                      If you forget it there is no way back: you'd make a new identity and \
                      your friends would invite you again."
                 );
+                if !sealed {
+                    println!(
+                        "Backups made before now (Time Machine, synced folders) still hold \
+                         the unprotected key."
+                    );
+                }
             }
         }
         Cmd::Invite {
@@ -281,7 +327,12 @@ fn main() -> Result<()> {
             port,
         } => {
             let addr = match (addr, stun_server) {
-                (Some(a), _) => Some(a),
+                (Some(a), _) => {
+                    if !sending_proto::identity::valid_addr_list(&a) {
+                        bail!("`{a}` isn't an address list; write host:port, several separated by commas (e.g. 192.168.1.20:7600,my.host:7600)");
+                    }
+                    Some(a)
+                }
                 (None, Some(s)) => {
                     let sock = UdpSocket::bind(("0.0.0.0", port))?;
                     let server = table::resolve(&s, 3478)?;
@@ -299,7 +350,7 @@ fn main() -> Result<()> {
             let token = if plain {
                 None
             } else {
-                Some(home.new_join_token()?)
+                Some(home.new_join_token(&me.public)?)
             };
             let invite = Invite {
                 id: me.public,
@@ -317,7 +368,12 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Add { name, invite } => {
-            let invite = Invite::parse(&invite).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if !sending::config::valid_contact_name(&name) {
+                bail!("`{name}` can't be a name: use one word of letters, digits, - _ . or ' (at most 32)");
+            }
+            let invite = Invite::parse(&invite).map_err(|e| {
+                anyhow::anyhow!("that sigil didn't come through intact ({e}); ask your friend to send it again (it looks like `{APP_NAME}:<55 letters and digits>@<address>`)")
+            })?;
             if invite.id == me.public {
                 bail!("that's your own sigil");
             }
@@ -329,7 +385,7 @@ fn main() -> Result<()> {
             println!("{name} joined your party.");
             println!("Runic seal:    {}", hero::runes(&sn));
             println!("Safety number: {sn}");
-            println!("Compare it with them (in person or by voice) to be sure the sigil wasn't swapped.");
+            println!("Compare it with them (in person or by voice), at least the first six groups, to be sure the sigil wasn't swapped.");
         }
         Cmd::Contacts => {
             for c in home.contacts()? {
@@ -337,7 +393,8 @@ fn main() -> Result<()> {
                     "{:<12} {}  safety {}",
                     c.name,
                     c.invite.encode(),
-                    &safety_number(&me.public, &c.invite.id)[..11]
+                    // The first six groups: what you compare on a call.
+                    &safety_number(&me.public, &c.invite.id)[..35]
                 );
             }
         }
@@ -352,6 +409,11 @@ fn main() -> Result<()> {
                 println!("  {d}");
             }
         }
+        Cmd::Doctor {
+            port,
+            relay,
+            no_router,
+        } => doctor(&home, &me, port, relay, no_router)?,
         Cmd::Hero => match Hero::load(&home.sheet_path())? {
             Some(h) if h.is_complete() => print_sheet(&h),
             Some(_) => println!(
@@ -452,6 +514,165 @@ fn run_tavern(home: &Home, me: &Arc<Identity>, mut flash: Option<String>) -> Res
     Ok(())
 }
 
+/// `sending doctor`: one line per thing that decides who can reach you,
+/// then what that means.
+fn doctor(
+    home: &Home,
+    me: &Identity,
+    port: u16,
+    relay: Option<String>,
+    no_router: bool,
+) -> Result<()> {
+    use std::io::Write;
+    let line = |what: &str, mark: &str, text: &str| println!("{what:<10} {mark} {text}");
+    line(
+        "Version",
+        "✓",
+        &format!(
+            "{APP_NAME} {VERSION}: friends need protocol {} too",
+            sending_proto::PROTOCOL_VERSION
+        ),
+    );
+    let sealed = home.identity_is_sealed().unwrap_or(false);
+    line(
+        "Identity",
+        "✓",
+        &format!(
+            "{} ({})",
+            me.public.short(),
+            if sealed {
+                "protected by a passphrase"
+            } else {
+                "not protected by a passphrase; see `sending passphrase`"
+            }
+        ),
+    );
+    let party = home.contacts()?;
+    let reachable = party.iter().filter(|c| c.invite.addr.is_some()).count();
+    line(
+        "Party",
+        if party.is_empty() { "–" } else { "✓" },
+        &format!(
+            "{} friend{} ({reachable} with an address to call)",
+            party.len(),
+            if party.len() == 1 { "" } else { "s" }
+        ),
+    );
+    match table::bind(port) {
+        Ok(_) => line(&format!("Port {port}"), "✓", "free to attune on"),
+        Err(e) => line(&format!("Port {port}"), "✗", &format!("{e:#}")),
+    }
+    let lan = table::lan_ip().filter(|ip| !ip.is_loopback());
+    match lan {
+        Some(ip) => line("Home net", "✓", &ip.to_string()),
+        None => line("Home net", "✗", "no network connection found"),
+    }
+    let ts = table::tailscale_ip();
+    match ts {
+        Some(ip) => line("Tailscale", "✓", &ip.to_string()),
+        None => line("Tailscale", "–", "not running"),
+    }
+    let mut direct_ok = false;
+    if no_router {
+        line("Router", "–", "not asked (--no-router)");
+    } else {
+        print!("{:<10} … asking your router (a few seconds)\r", "Router");
+        let _ = std::io::stdout().flush();
+        match sending::portmap::public_ip() {
+            Some(ip) if sending::portmap::is_public(ip) => {
+                direct_ok = true;
+                line(
+                    "Router",
+                    "✓",
+                    &format!("public address {ip}; it opens the port while you attune"),
+                );
+            }
+            Some(ip) => line(
+                "Router",
+                "✗",
+                &format!(
+                    "its \"public\" address {ip} is shared by your provider (CGNAT): \
+                     friends elsewhere need Tailscale or a relay"
+                ),
+            ),
+            None => line(
+                "Router",
+                "✗",
+                "didn't answer NAT-PMP or UPnP: it won't open a port by itself",
+            ),
+        }
+    }
+    let relay = relay.or_else(|| home.default_relay().ok().flatten());
+    let mut relay_ok = false;
+    match &relay {
+        None => line("Relay", "–", "none set (`sending relay host:port`)"),
+        Some(r) => match table::resolve(r, 7601) {
+            Err(e) => line("Relay", "✗", &format!("{r}: {e:#}")),
+            Ok(addr) => {
+                let sock = std::net::UdpSocket::bind(if addr.is_ipv4() {
+                    "0.0.0.0:0"
+                } else {
+                    "[::]:0"
+                })?;
+                match sending_proto::relay::probe(&sock, addr, Duration::from_secs(3)) {
+                    Ok(p) => {
+                        relay_ok = true;
+                        let version = if p.cookies {
+                            "up to date (can run --strict)"
+                        } else if p.tags {
+                            "fairly new; update it for --strict"
+                        } else {
+                            "an older version: update it (punching through it isn't protected)"
+                        };
+                        line(
+                            "Relay",
+                            if p.cookies { "✓" } else { "!" },
+                            &format!(
+                                "{r} answers in {} ms, sees you as {}; {version}",
+                                p.rtt.as_millis(),
+                                p.seen
+                            ),
+                        );
+                    }
+                    Err(e) => line(
+                        "Relay",
+                        "✗",
+                        &format!(
+                            "{r} doesn't answer{}; is it running, with UDP {} forwarded to it?",
+                            if e.kind() == std::io::ErrorKind::TimedOut {
+                                String::new()
+                            } else {
+                                format!(" ({e})")
+                            },
+                            addr.port()
+                        ),
+                    ),
+                }
+            }
+        },
+    }
+    println!();
+    if lan.is_some() {
+        println!("• Friends on the same network can reach you.");
+    }
+    if ts.is_some() {
+        println!("• Friends on your tailnet can reach you through Tailscale.");
+    }
+    if direct_ok {
+        println!("• Friends elsewhere can reach you directly while you're attuned.");
+    } else if relay_ok {
+        println!(
+            "• Friends elsewhere reach you through your relay; calls then punch through to direct when both routers allow it."
+        );
+    } else {
+        println!(
+            "• Friends elsewhere can't reach you yet: set up a relay (see the manual) or use Tailscale."
+        );
+    }
+    println!("• Calls only work if both clocks are right (within 15 minutes).");
+    Ok(())
+}
+
 fn print_sheet(h: &Hero) {
     println!("{}", h.summary());
     for (abbr, score) in hero::ABILITIES.iter().zip(h.scores()) {
@@ -472,4 +693,14 @@ fn print_sheet(h: &Hero) {
         "  Sendings cast: {}  Natural 20s: {}",
         h.casts, h.natural_20s
     );
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn version_names_the_protocol_actually_spoken() {
+        assert!(
+            super::VERSION.ends_with(&format!("(protocol {})", sending_proto::PROTOCOL_VERSION))
+        );
+    }
 }

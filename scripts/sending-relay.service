@@ -12,6 +12,8 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+# Add --strict once every client is current (see the manual): it stops anyone
+# forging addresses to send traffic through the relay.
 ExecStart=/usr/local/bin/sending-relay --listen 0.0.0.0:7601
 Restart=on-failure
 RestartSec=2

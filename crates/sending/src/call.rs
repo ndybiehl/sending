@@ -50,6 +50,12 @@ pub struct Controls {
     pub card: Mutex<Option<String>>,
 }
 
+/// Push-to-talk keeps sending this many 20 ms frames after the key is let
+/// go. What you said just before letting go is still in the capture and
+/// noise-suppression pipeline at that moment; without a tail its last
+/// syllable is cut off. Mute (`m`) still cuts at once.
+pub const PTT_TAIL_FRAMES: u32 = 6;
+
 /// Mic frames (20 ms each) at which the card is (re)sent on a new leg:
 /// 0 s, 0.5 s, 2 s, 5 s. Repeats only because UDP is lossy.
 const CARD_FRAMES: [u64; 4] = [0, 25, 100, 250];
@@ -132,6 +138,12 @@ pub struct Leg {
     pub conn: Arc<Connection>,
     pub files: Arc<Transfers>,
     pub name: Mutex<String>,
+    /// The safety number with this participant (computed once; it is a few
+    /// thousand hash rounds).
+    pub safety_number: String,
+    /// The host named this guest from its own party list; their character
+    /// card can't rename them after that.
+    pinned: AtomicBool,
     frames: AtomicU64,
     gone: AtomicBool,
 }
@@ -143,8 +155,9 @@ struct Shared {
     ev_tx: Mutex<Sender<CallEvent>>,
     hub: Option<Arc<Hub>>,
     my_name: Mutex<String>,
-    /// Guest: who the host says is on the line.
+    /// Guest: who the host says is on the line, and which entry is us.
     roster: Mutex<Vec<(u8, String)>>,
+    my_id: Mutex<Option<u8>>,
     roster_dirty: AtomicBool,
     next_id: AtomicU8,
     save_dir: PathBuf,
@@ -167,7 +180,16 @@ impl Shared {
         for l in self.legs() {
             r.push((l.id, l.name.lock().unwrap().clone()));
         }
+        unique_names(&mut r);
         r
+    }
+    /// Host: the name everyone sees for speaker `id` (as in the roster).
+    fn shown_name(&self, id: u8) -> String {
+        self.host_roster()
+            .into_iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, n)| n)
+            .unwrap_or_else(|| format!("guest {id}"))
     }
     fn name_of(&self, speaker: u8) -> String {
         self.roster
@@ -186,17 +208,33 @@ fn add_leg(
     conn: Arc<Connection>,
     inbound: Option<Receiver<Event>>,
 ) -> anyhow::Result<Arc<Leg>> {
-    let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+    // A few thousand hash rounds: done before taking the lock.
+    let safety_number = conn.safety_number();
+    let mut legs = shared.legs.lock().unwrap();
+    let id = if shared.host() {
+        // Guests are numbered 1, 2, ... round and round, skipping numbers in
+        // use and never 0 (the host's own voice), so a long call with people
+        // coming and going never mixes two voices into one stream.
+        (0..=u8::MAX)
+            .map(|_| shared.next_id.fetch_add(1, Ordering::Relaxed))
+            .find(|n| *n != 0 && !legs.iter().any(|l| l.id == *n))
+            .ok_or_else(|| anyhow::anyhow!("no free speaker number"))?
+    } else {
+        0
+    };
     let ev_tx = shared.ev_tx.lock().unwrap().clone();
     let leg = Arc::new(Leg {
         id,
         conn: conn.clone(),
         files: Transfers::for_leg(id, conn, shared.save_dir.clone(), ev_tx),
         name: Mutex::new(format!("guest {id}")),
+        safety_number,
+        pinned: AtomicBool::new(false),
         frames: AtomicU64::new(0),
         gone: AtomicBool::new(false),
     });
-    shared.legs.lock().unwrap().push(leg.clone());
+    legs.push(leg.clone());
+    drop(legs);
     shared.roster_dirty.store(true, Ordering::Relaxed);
     let (s, l) = (shared.clone(), leg.clone());
     let h = thread::Builder::new()
@@ -294,6 +332,7 @@ impl Call {
             hub: hub.clone(),
             my_name: Mutex::new(my_name),
             roster: Mutex::new(Vec::new()),
+            my_id: Mutex::new(None),
             roster_dirty: AtomicBool::new(false),
             next_id: AtomicU8::new(if host { 1 } else { 0 }),
             save_dir,
@@ -307,10 +346,14 @@ impl Call {
             let s = shared.clone();
             let h = thread::Builder::new().name("files".into()).spawn(move || {
                 while !s.controls.stop.load(Ordering::Relaxed) {
+                    let mut busy = false;
                     for l in s.legs() {
                         l.files.tick();
+                        busy |= l.files.busy();
                     }
-                    thread::sleep(Duration::from_millis(2));
+                    // Fast only while a transfer is moving, so an idle call
+                    // doesn't wake the CPU 500 times a second.
+                    thread::sleep(Duration::from_millis(if busy { 2 } else { 50 }));
                 }
             })?;
             shared.threads.lock().unwrap().push(h);
@@ -368,6 +411,33 @@ impl Call {
         }
     }
 
+    /// The safety number with each person you're directly connected to, as
+    /// (speaker number, name as shown, safety number): the host gets one per
+    /// guest (each must be checked on its own), a guest or 1:1 caller one.
+    pub fn safety_numbers(&self) -> Vec<(u8, String, String)> {
+        let legs = self.shared.legs();
+        legs.iter()
+            .map(|l| {
+                let name = if self.shared.host() {
+                    self.shared.shown_name(l.id)
+                } else {
+                    l.name.lock().unwrap().clone()
+                };
+                (l.id, name, l.safety_number.clone())
+            })
+            .collect()
+    }
+
+    /// Your own number on the roster: 0 for the host; for a guest, what
+    /// the host said (`None` with hosts too old to say, or before it has).
+    pub fn my_id(&self) -> Option<u8> {
+        if self.shared.host() {
+            Some(0)
+        } else {
+            *self.shared.my_id.lock().unwrap()
+        }
+    }
+
     /// Host: how many guests are connected.
     pub fn guests(&self) -> usize {
         self.shared.legs().len()
@@ -377,14 +447,19 @@ impl Call {
     pub fn set_leg_name(&self, id: u8, name: &str) {
         if let Some(l) = self.shared.legs().into_iter().find(|l| l.id == id) {
             *l.name.lock().unwrap() = name.to_string();
+            l.pinned.store(true, Ordering::Relaxed);
             self.shared.roster_dirty.store(true, Ordering::Relaxed);
         }
     }
 
     /// Send a message to everyone on the line.
+    /// A message longer than one packet holds (1000 bytes: fewer letters
+    /// with accents or emoji) goes as several, split between characters.
     pub fn send_text(&self, text: &str) -> Result<(), SessionError> {
-        for l in self.shared.legs() {
-            l.conn.send_text(text)?;
+        for part in split_text(text, sending_proto::packet::MAX_TEXT) {
+            for l in self.shared.legs() {
+                l.conn.send_text(part)?;
+            }
         }
         Ok(())
     }
@@ -467,13 +542,27 @@ impl Door {
             .as_ref()
             .expect("door only exists for hosts");
         let conn = Arc::new(conn);
-        if self.shared.legs().len() >= MAX_GUESTS {
+        // The same person handshaking again means their old leg is dead
+        // (they dropped and called back, maybe from a new address). Retire it
+        // now instead of after the 15 s timeout, so they don't show twice and
+        // their voice isn't sent to a dead address meanwhile.
+        let stale: Vec<Arc<Leg>> = self
+            .shared
+            .legs()
+            .into_iter()
+            .filter(|l| l.conn.remote == conn.remote)
+            .collect();
+        if self.shared.legs().len() - stale.len() >= MAX_GUESTS {
             let _ = conn.send_bye();
             anyhow::bail!("the call is full");
         }
         let inbound = hub.add(conn.clone());
         let (remote, code) = (conn.remote, conn.joined_with);
+        // New leg first, so the call never looks empty in between.
         let id = add_leg(&self.shared, conn, Some(inbound))?.id;
+        for old in stale {
+            retire_leg(&self.shared, &old);
+        }
         self.shared.emit(CallEvent::Joined { id, remote, code });
         Ok(id)
     }
@@ -489,6 +578,7 @@ fn tx_loop(
     let mut den = Denoiser::new();
     let mut aec = crate::echo::EchoCanceller::new().ok();
     let mut gate = VoiceGate::default();
+    let mut ptt_tail = 0u32;
     let mut last_send = Instant::now();
     let mut last_roster = Instant::now();
     while !ctl.stop.load(Ordering::Relaxed) {
@@ -503,7 +593,7 @@ fn tx_loop(
         {
             let roster = shared.host_roster();
             for l in &legs {
-                let _ = l.conn.send_roster(&roster);
+                let _ = l.conn.send_roster(&roster, Some(l.id));
             }
             last_roster = Instant::now();
         }
@@ -549,12 +639,21 @@ fn tx_loop(
         let peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         ctl.mic_level.store(peak.to_bits(), Ordering::Relaxed);
         let voice = gate.update(score);
-        let tx = !ctl.muted.load(Ordering::Relaxed)
-            && if ctl.ptt_mode.load(Ordering::Relaxed) {
-                ctl.talk.load(Ordering::Relaxed)
+        let talking = if ctl.ptt_mode.load(Ordering::Relaxed) {
+            if ctl.talk.load(Ordering::Relaxed) {
+                ptt_tail = PTT_TAIL_FRAMES;
+                true
+            } else if ptt_tail > 0 {
+                ptt_tail -= 1;
+                true
             } else {
-                voice
-            };
+                false
+            }
+        } else {
+            ptt_tail = 0;
+            voice
+        };
+        let tx = !ctl.muted.load(Ordering::Relaxed) && talking;
         ctl.transmitting.store(tx, Ordering::Relaxed);
         if !tx {
             // Keep transmitting (silent) frames: a constant packet stream
@@ -579,6 +678,58 @@ fn tx_loop(
             }
         }
     }
+}
+
+/// `text` in pieces of at most `max` bytes, never splitting a character.
+fn split_text(text: &str, max: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while rest.len() > max {
+        let mut cut = max;
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let (head, tail) = rest.split_at(cut);
+        out.push(head);
+        rest = tail;
+    }
+    if !rest.is_empty() || out.is_empty() {
+        out.push(rest);
+    }
+    out
+}
+
+/// Make every name on the line distinct, so nobody can pass as someone else
+/// (a guest whose character is called "Alice", or the host's name): the
+/// first keeps it, later ones get their speaker number, like "Alice (3)".
+fn unique_names(roster: &mut [(u8, String)]) {
+    for i in 1..roster.len() {
+        let (id, name) = roster[i].clone();
+        let taken = |n: &str| {
+            roster[..i]
+                .iter()
+                .any(|(_, m)| m.trim().eq_ignore_ascii_case(n.trim()))
+        };
+        if taken(&name) {
+            roster[i].1 = format!("{name} ({id})");
+        }
+    }
+}
+
+/// Take a leg out of the call (its receive thread then exits quietly).
+/// Returns false if it was already gone.
+fn retire_leg(shared: &Shared, leg: &Leg) -> bool {
+    if leg.gone.swap(true, Ordering::Relaxed) {
+        return false;
+    }
+    leg.files.shutdown();
+    if let Some(h) = &shared.hub {
+        h.remove(&leg.conn);
+    }
+    shared.legs.lock().unwrap().retain(|l| l.id != leg.id);
+    shared.jitter.lock().unwrap().remove(leg.id);
+    shared.roster_dirty.store(true, Ordering::Relaxed);
+    true
 }
 
 /// Receive loop for one leg.
@@ -625,7 +776,7 @@ fn leg_rx(shared: Arc<Shared>, leg: Arc<Leg>, inbound: Option<Receiver<Event>>) 
                     for other in shared.legs().iter().filter(|o| o.id != leg.id) {
                         let _ = other.conn.send_group_text(leg.id, &t);
                     }
-                    let from = leg.name.lock().unwrap().clone();
+                    let from = shared.shown_name(leg.id);
                     shared.emit(CallEvent::GroupText { from, text: t });
                 } else {
                     shared.emit(CallEvent::Text(t));
@@ -635,13 +786,26 @@ fn leg_rx(shared: Arc<Shared>, leg: Arc<Leg>, inbound: Option<Receiver<Event>>) 
                 let from = shared.name_of(speaker);
                 shared.emit(CallEvent::GroupText { from, text });
             }
-            Some(Event::Roster(r)) if !host => {
+            Some(Event::Roster { list: r, you }) if !host => {
+                // Voices of people who left: drop their buffers and decoders.
+                shared
+                    .jitter
+                    .lock()
+                    .unwrap()
+                    .retain(|id| id == 0 || r.iter().any(|(i, _)| *i == id));
                 *shared.roster.lock().unwrap() = r;
+                if you.is_some() {
+                    *shared.my_id.lock().unwrap() = you;
+                }
             }
             Some(Event::Card(c)) => {
+                // A guest's card names them only until the host names them
+                // from its own party list (a card can claim any name).
                 if let Some(p) = crate::hero::PeerCard::parse(&c) {
-                    *leg.name.lock().unwrap() = p.name.clone();
-                    shared.roster_dirty.store(true, Ordering::Relaxed);
+                    if !leg.pinned.load(Ordering::Relaxed) {
+                        *leg.name.lock().unwrap() = p.name.clone();
+                        shared.roster_dirty.store(true, Ordering::Relaxed);
+                    }
                 }
                 if first {
                     shared.emit(CallEvent::Card(c));
@@ -662,20 +826,12 @@ fn leg_rx(shared: Arc<Shared>, leg: Arc<Leg>, inbound: Option<Receiver<Event>>) 
         }
     }
     let Some(why) = why_gone else {
-        return; // the call is ending anyway
+        return; // the call is ending anyway, or the leg was replaced
     };
-    leg.gone.store(true, Ordering::Relaxed);
-    leg.files.shutdown();
-    if let Some(h) = &shared.hub {
-        h.remove(&leg.conn);
+    if !retire_leg(&shared, &leg) {
+        return; // replaced by the same person's new leg meanwhile
     }
-    let remaining = {
-        let mut legs = shared.legs.lock().unwrap();
-        legs.retain(|l| l.id != leg.id);
-        legs.len()
-    };
-    shared.jitter.lock().unwrap().remove(leg.id);
-    shared.roster_dirty.store(true, Ordering::Relaxed);
+    let remaining = shared.legs.lock().unwrap().len();
     if host && remaining > 0 {
         let name = leg.name.lock().unwrap().clone();
         shared.emit(CallEvent::Left {
@@ -691,4 +847,38 @@ fn leg_rx(shared: Arc<Shared>, leg: Arc<Leg>, inbound: Option<Receiver<Event>>) 
         CallEvent::PeerHungUp
     });
     ctl.stop.store(true, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_messages_split_between_characters() {
+        let emoji = "✦".repeat(700); // 3 bytes each: 2100 bytes
+        let parts = split_text(&emoji, 1000);
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|p| p.len() <= 1000));
+        assert_eq!(parts.concat(), emoji);
+        assert_eq!(split_text("hi", 1000), vec!["hi"]);
+        assert_eq!(split_text("", 1000), vec![""]);
+    }
+
+    #[test]
+    fn nobody_can_pass_as_someone_else_on_the_roster() {
+        let mut r = vec![
+            (0, "Brom".to_string()),
+            (1, "Alice".to_string()),
+            (2, "alice ".to_string()),
+            (3, "Brom".to_string()),
+            (4, "Thalia".to_string()),
+        ];
+        unique_names(&mut r);
+        let names: Vec<&str> = r.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Brom", "Alice", "alice  (2)", "Brom (3)", "Thalia"],
+            "{names:?}"
+        );
+    }
 }
