@@ -132,6 +132,20 @@ pub fn downmix(interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
     }
 }
 
+/// Copy mono samples onto every channel of an interleaved buffer.
+pub fn upmix(mono: &[f32], channels: usize, out: &mut Vec<f32>) {
+    if channels <= 1 {
+        out.extend_from_slice(mono);
+        return;
+    }
+    out.reserve(mono.len().saturating_mul(channels));
+    for s in mono {
+        for _ in 0..channels {
+            out.push(*s);
+        }
+    }
+}
+
 pub fn rms(x: &[f32]) -> f32 {
     if x.is_empty() {
         return 0.0;
@@ -249,11 +263,19 @@ mod tests {
 
     #[test]
     fn resampler_keeps_voice_clean() {
+        // Rates a call actually meets: Bluetooth HFP (16 or 24 kHz), CD
+        // (44.1), and the 48 kHz pipeline. Both directions.
         for (from, to) in [
-            (44_100, 48_000),
-            (48_000, 44_100),
             (16_000, 48_000),
+            (24_000, 48_000),
+            (44_100, 48_000),
+            (48_000, 48_000),
+            (48_000, 16_000),
             (48_000, 24_000),
+            (48_000, 44_100),
+            (16_000, 16_000),
+            (24_000, 24_000),
+            (44_100, 44_100),
         ] {
             let out = convert(from, to, &tone(1_000.0, from, from as usize));
             let tail = &out[out.len() / 4..];
@@ -268,6 +290,45 @@ mod tests {
             let hz = zc as f32 / 2.0 / (tail.len() as f32 / to as f32);
             assert!((hz - 1_000.0).abs() < 5.0, "{from}->{to}: {hz} Hz");
         }
+    }
+
+    #[test]
+    fn stereo_downmix_resample_upmix_keeps_the_tone() {
+        // 24 kHz stereo in (an AirPods output shape, used here as the
+        // capture side), 48 kHz mono in the pipeline, stereo back out.
+        let frames = 24_000usize;
+        let mut interleaved = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = (i as f32 * 1_000.0 * std::f32::consts::TAU / 24_000.0).sin() * 0.5;
+            interleaved.push(s);
+            interleaved.push(s * 0.5);
+        }
+        let mut mono = Vec::new();
+        downmix(&interleaved, 2, &mut mono);
+        assert_eq!(mono.len(), frames);
+        let mut at_48 = Vec::new();
+        Resampler::new(24_000, 48_000).process(&mono, &mut at_48);
+        let mut stereo = Vec::new();
+        upmix(&at_48, 2, &mut stereo);
+        assert_eq!(stereo.len(), at_48.len() * 2);
+        let tail = &at_48[at_48.len() / 4..];
+        let level = rms(tail);
+        // (0.5 + 0.25) / 2 = 0.375 peak, RMS 0.265.
+        assert!((level - 0.2652).abs() < 0.02, "{level}");
+        assert!((stereo[200] - stereo[201]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn downmix_averages_and_upmix_copies() {
+        let mut mono = Vec::new();
+        downmix(&[0.0, 1.0, 0.2, 0.6], 2, &mut mono);
+        assert_eq!(mono, vec![0.5, 0.4]);
+        let mut stereo = Vec::new();
+        upmix(&mono, 2, &mut stereo);
+        assert_eq!(stereo, vec![0.5, 0.5, 0.4, 0.4]);
+        let mut same = Vec::new();
+        downmix(&[1.0, 2.0], 1, &mut same);
+        assert_eq!(same, vec![1.0, 2.0]);
     }
 
     #[test]

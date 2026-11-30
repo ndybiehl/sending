@@ -1065,13 +1065,9 @@ fn run_live(mut inn: LiveIn<'_>, conn: Connection) -> LiveOut {
     *controls.card.lock().unwrap_or_else(|e| e.into_inner()) = Some(inn.job.card.clone());
 
     let (tx, rx) = mpsc::sync_channel(16);
-    let mic = match audio::open_input(inn.job.settings.input.as_deref(), tx) {
-        Ok(mic) => mic,
-        Err(e) => {
-            let _ = conn.send_bye();
-            return stopped(End::Done(format!("No microphone: {e}")), inn.line, inn.name);
-        }
-    };
+    // A microphone that will not open does not end the call. `mic` keeps the
+    // capture channel alive and retries; until then the call is receive-only.
+    let mic = audio::open_input(inn.job.settings.input.as_deref(), tx);
     let save_dir = inn
         .job
         .settings
@@ -1098,15 +1094,9 @@ fn run_live(mut inn: LiveIn<'_>, conn: Connection) -> LiveOut {
     if let Ok(mut jitter) = call.jitter.lock() {
         jitter.silence_output = inn.line.deafened;
     }
-    let speaker = match audio::open_output(inn.job.settings.output.as_deref(), call.jitter.clone())
-    {
-        Ok(speaker) => Some(speaker),
-        Err(e) => {
-            drop(mic);
-            close_call(call, door_thread);
-            return stopped(End::Done(format!("No speaker: {e}")), inn.line, inn.name);
-        }
-    };
+    // Same for the speaker: the call stays up send-only, with a note that
+    // names the device, instead of closing the circle.
+    let speaker = audio::open_output(inn.job.settings.output.as_deref(), call.jitter.clone());
 
     let mut book = Book {
         dir: inn.job.home_dir.clone(),
@@ -1152,6 +1142,18 @@ fn run_live(mut inn: LiveIn<'_>, conn: Connection) -> LiveOut {
             }
         }
         book.flush(&call);
+        for note in mic.take_notices() {
+            book.notes.push(note);
+        }
+        for note in speaker.take_notices() {
+            book.notes.push(note);
+        }
+        let audio_warn = match (mic.warning(), speaker.warning()) {
+            (Some(mic_warn), Some(spk_warn)) => Some(format!("{mic_warn} {spk_warn}")),
+            (Some(mic_warn), None) => Some(mic_warn),
+            (None, Some(spk_warn)) => Some(spk_warn),
+            (None, None) => None,
+        };
         meters.update(&call, &controls, &inn.name);
         publish_live(
             inn.shared,
@@ -1165,6 +1167,7 @@ fn run_live(mut inn: LiveIn<'_>, conn: Connection) -> LiveOut {
                 hud: &hud,
                 job: inn.job,
                 elapsed: started.elapsed(),
+                audio_warn,
             },
         );
         thread::sleep(Duration::from_millis(40));
@@ -1527,6 +1530,9 @@ struct LivePaint<'a> {
     hud: &'a Hud,
     job: &'a Job,
     elapsed: Duration,
+    /// Set while the microphone or speaker cannot open. Shown in place of
+    /// the latest note so it stays on screen until the device recovers.
+    audio_warn: Option<String>,
 }
 
 fn publish_live(shared: &Shared, view: &LivePaint<'_>) {
@@ -1537,7 +1543,10 @@ fn publish_live(shared: &Shared, view: &LivePaint<'_>) {
         talk: view.line.talk,
         transmitting: view.controls.transmitting.load(Ordering::Relaxed),
     };
-    let note = view.book.notes.last().cloned().unwrap_or_default();
+    let note = view
+        .audio_warn
+        .clone()
+        .unwrap_or_else(|| view.book.notes.last().cloned().unwrap_or_default());
     let route = route_line(&view.call.conn);
     let known: Vec<state::KnownFace> = view
         .book

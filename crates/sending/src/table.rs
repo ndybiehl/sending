@@ -1466,7 +1466,7 @@ fn call_screen(
         String::new()
     });
     let (tx, rx) = mpsc::sync_channel(16);
-    let mic = audio::open_input(settings.input.as_deref(), tx)?;
+    let mic = audio::open_input(settings.input.as_deref(), tx);
     let save_dir = settings
         .save_dir
         .clone()
@@ -1545,8 +1545,7 @@ fn call_screen(
     // Guests who joined with a code: added to the party once their name is known.
     let mut pending_saves: Vec<(u8, PublicId)> = Vec::new();
     call.jitter.lock().unwrap().silence_output = link.deafened;
-    let spk = audio::open_output(settings.output.as_deref(), call.jitter.clone())?;
-    let devices = format!("Mic: {}   Speaker: {}", clean(&mic.name), clean(&spk.name));
+    let spk = audio::open_output(settings.output.as_deref(), call.jitter.clone());
 
     let started = Instant::now();
     // Whose safety number is shown (a host checks each guest's in turn).
@@ -1771,6 +1770,15 @@ fn call_screen(
         let roster = call.roster();
         let is_host = call.is_host();
         let my_id = call.my_id();
+        for note in mic.take_notices() {
+            log.push_back(Missive::note(note));
+        }
+        for note in spk.take_notices() {
+            log.push_back(Missive::note(note));
+        }
+        let mic_name = clean(&mic.name());
+        let spk_name = clean(&spk.name());
+        let devices = format!("Mic: {mic_name}   Speaker: {spk_name}");
         mic_s = glide(mic_s, controls.mic_level());
         peer_s = glide(peer_s, peer_level);
         let smoothed: Vec<(u8, f32)> = speaker_raw
