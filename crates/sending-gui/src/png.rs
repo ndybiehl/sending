@@ -1,6 +1,5 @@
-//! A tiny RGBA PNG writer, so screenshot mode needs no extra crate.
-//! Images are stored uncompressed inside a zlib wrapper. Fine for a handful
-//! of window captures, not for a general image library.
+//! A small RGB PNG writer for screenshot mode: Paeth-filtered rows,
+//! deflated. Not a general image library.
 
 use egui::ColorImage;
 use std::io::Write;
@@ -10,25 +9,27 @@ pub fn write(path: &Path, image: &ColorImage) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let w = image.size[0] as u32;
-    let h = image.size[1] as u32;
-    let mut raw = Vec::with_capacity((image.size[0] * 4 + 1) * image.size[1]);
-    for y in 0..image.size[1] {
-        raw.push(0);
-        for x in 0..image.size[0] {
-            let px = image.pixels[y * image.size[0] + x];
-            let [r, g, b, a] = px.to_srgba_unmultiplied();
-            raw.extend_from_slice(&[r, g, b, a]);
-        }
-    }
+    let [w, h] = image.size;
+    let rgb: Vec<u8> = image
+        .pixels
+        .iter()
+        .flat_map(|px| {
+            let [r, g, b, _] = px.to_srgba_unmultiplied();
+            [r, g, b]
+        })
+        .collect();
     let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&w.to_be_bytes());
-    ihdr.extend_from_slice(&h.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let filtered = paeth_rows(&rgb, w * 3, 3);
     let mut file = Vec::new();
     file.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
     file.extend(chunk(b"IHDR", &ihdr));
-    file.extend(chunk(b"IDAT", &zlib_store(&raw)));
+    file.extend(chunk(
+        b"IDAT",
+        &miniz_oxide::deflate::compress_to_vec_zlib(&filtered, 8),
+    ));
     file.extend(chunk(b"IEND", &[]));
     std::fs::File::create(path)?.write_all(&file)
 }
@@ -48,6 +49,43 @@ pub fn mean_luma(image: &ColorImage) -> f32 {
     sum as f32 / (n as f32 * 3.0)
 }
 
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a as i16 + b as i16 - c as i16;
+    let (pa, pb, pc) = (
+        (p - a as i16).abs(),
+        (p - b as i16).abs(),
+        (p - c as i16).abs(),
+    );
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// Every row prefixed with filter type 4 (Paeth), as PNG stores it.
+fn paeth_rows(data: &[u8], stride: usize, bpp: usize) -> Vec<u8> {
+    let rows = data.len().checked_div(stride).unwrap_or(0);
+    let mut out = Vec::with_capacity(data.len() + rows);
+    for y in 0..rows {
+        out.push(4);
+        let row = &data[y * stride..(y + 1) * stride];
+        for x in 0..stride {
+            let a = if x >= bpp { row[x - bpp] } else { 0 };
+            let (b, c) = if y > 0 {
+                let up = &data[(y - 1) * stride..y * stride];
+                (up[x], if x >= bpp { up[x - bpp] } else { 0 })
+            } else {
+                (0, 0)
+            };
+            out.push(row[x].wrapping_sub(paeth(a, b, c)));
+        }
+    }
+    out
+}
+
 fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(12 + data.len());
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -56,27 +94,6 @@ fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
     let mut crc_src = kind.to_vec();
     crc_src.extend_from_slice(data);
     out.extend_from_slice(&crc32(&crc_src).to_be_bytes());
-    out
-}
-
-fn zlib_store(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 64);
-    // CMF/FLG. 0x7801 is a valid 32 KiB deflate header (divisible by 31).
-    out.extend_from_slice(&[0x78, 0x01]);
-    let mut i = 0;
-    while i < data.len() || data.is_empty() {
-        let n = (data.len() - i).min(65535);
-        let last = i + n >= data.len();
-        out.push(if last { 1 } else { 0 });
-        out.extend_from_slice(&(n as u16).to_le_bytes());
-        out.extend_from_slice(&(!(n as u16)).to_le_bytes());
-        out.extend_from_slice(&data[i..i + n]);
-        i += n;
-        if last {
-            break;
-        }
-    }
-    out.extend_from_slice(&adler32(data).to_be_bytes());
     out
 }
 
@@ -92,20 +109,32 @@ fn crc32(data: &[u8]) -> u32 {
     !c
 }
 
-fn adler32(data: &[u8]) -> u32 {
-    let mut a = 1u32;
-    let mut b = 0u32;
-    for &byte in data {
-        a = (a + u32::from(byte)) % 65521;
-        b = (b + a) % 65521;
-    }
-    (b << 16) | a
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::Color32;
+
+    fn unpaeth(filtered: &[u8], stride: usize, bpp: usize) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        for (y, row) in filtered.chunks(stride + 1).enumerate() {
+            assert_eq!(row[0], 4);
+            for x in 0..stride {
+                let a = if x >= bpp {
+                    out[y * stride + x - bpp]
+                } else {
+                    0
+                };
+                let (b, c) = if y > 0 {
+                    let up = (y - 1) * stride;
+                    (out[up + x], if x >= bpp { out[up + x - bpp] } else { 0 })
+                } else {
+                    (0, 0)
+                };
+                out.push(row[1 + x].wrapping_add(paeth(a, b, c)));
+            }
+        }
+        out
+    }
 
     #[test]
     fn a_png_starts_with_the_signature_and_names_its_size() {
@@ -119,6 +148,28 @@ mod tests {
         assert_eq!(&bytes[16..20], &2u32.to_be_bytes());
         assert_eq!(&bytes[20..24], &1u32.to_be_bytes());
         assert!(mean_luma(&image) > 15.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_pixels_come_back_out_of_the_image_data() {
+        let (w, h) = (5usize, 4usize);
+        let pixels: Vec<Color32> = (0..w * h)
+            .map(|i| Color32::from_rgb((i * 37) as u8, (i * 11 + 3) as u8, (255 - i * 5) as u8))
+            .collect();
+        let image = ColorImage::new([w, h], pixels.clone());
+        let dir = std::env::temp_dir().join(format!("sending-png-rt-{}", std::process::id()));
+        let path = dir.join("rt.png");
+        write(&path, &image).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes[25], 2, "colour type is RGB");
+        let idat = bytes.windows(4).position(|win| win == b"IDAT").unwrap();
+        let len = u32::from_be_bytes(bytes[idat - 4..idat].try_into().unwrap()) as usize;
+        let zdata = &bytes[idat + 4..idat + 4 + len];
+        let filtered = miniz_oxide::inflate::decompress_to_vec_zlib(zdata).unwrap();
+        let rgb = unpaeth(&filtered, w * 3, 3);
+        let want: Vec<u8> = pixels.iter().flat_map(|p| [p.r(), p.g(), p.b()]).collect();
+        assert_eq!(rgb, want);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

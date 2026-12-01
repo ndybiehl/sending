@@ -25,6 +25,8 @@ eframe = { version = "0.33.3", default-features = false, features = [
     "wayland",
     "x11",
 ] }
+# Deflates the --shots PNGs. Already in Cargo.lock through other crates.
+miniz_oxide = "0.8.9"
 sending = { path = "../sending" }
 sending-proto = { path = "../sending-proto" }
 zeroize = "1.9.2"
