@@ -167,6 +167,11 @@ impl Seat {
         Sheet::new(&self.profile, self.gear)
     }
 
+    /// Like [`Seat::sheet`], for a seat that has not been checked yet.
+    pub fn sheet_checked(&self) -> Option<Sheet> {
+        (self.gear <= 2).then(|| self.sheet())
+    }
+
     pub fn gone(&self) -> bool {
         self.flags & F_GONE != 0
     }
@@ -378,6 +383,9 @@ pub struct Run {
     pub game: u32,
     #[serde(rename = "q")]
     pub quest: String,
+    /// The revision of the quest file this run was started with.
+    #[serde(rename = "w")]
+    pub quest_rev: u32,
     #[serde(rename = "z")]
     pub seed: u64,
     #[serde(rename = "v")]
@@ -405,6 +413,7 @@ impl PartialEq for Run {
     fn eq(&self, other: &Self) -> bool {
         self.game == other.game
             && self.quest == other.quest
+            && self.quest_rev == other.quest_rev
             && self.seed == other.seed
             && self.rev == other.rev
             && self.phase == other.phase
@@ -448,6 +457,7 @@ impl Run {
         Run {
             game,
             quest: quest.id.clone(),
+            quest_rev: quest.rev,
             seed,
             rev: 1,
             phase: Phase::Gather,

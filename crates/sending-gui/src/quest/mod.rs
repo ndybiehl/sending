@@ -3,7 +3,11 @@
 //! draws it and `session.rs` carries its messages.
 
 pub mod data;
+pub mod dm;
 pub mod engine;
 pub mod flavor;
 pub mod kit;
 pub mod rng;
+pub mod sane;
+pub mod table;
+pub mod wire;
