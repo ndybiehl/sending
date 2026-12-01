@@ -266,20 +266,39 @@ the files in `~/.local/bin` without disturbing a copy that is running.
 `sending-gui` is the same calls in a window (macOS, Windows, and Linux). It
 uses the same identity, party, character sheet, and relay as the terminal
 app, and the same protocol, so a window can call a terminal and the other
-way around. Echo cancellation, noise suppression, and automatic gain are on
-by default. Each one is a rune toggle in Settings and on the call screen.
+way around.
 
-The window opens on an obsidian war-room. Parchment is the light theme in
-Settings, not the default. The first launch with no character walks through
-name, ancestry, class, a drawn sigil, and an ink colour, with a live preview.
-That sheet is the same file the terminal uses. On a call, each person is a
-portrait card with a speaking ring. The dice button plays the roll, then
-sends it as an ordinary text line (if the send fails, the line stays on your
-screen and says so). Time spent on a call still grants XP.
+The home page has one big button, **Start a party**. It opens your door and
+copies an invite line to the clipboard for you to send to a friend. Your
+friend pastes it into their window (Ctrl+V or Cmd+V anywhere, or **Paste an
+invite**) and clicks **Join party**. Opening a `sending:` link does the same
+on Linux (the `.desktop` file registers the scheme) and on Windows when the
+link is passed to `sending-gui`. Everyone you have shared a table with is
+listed under **Your party**, newest first, each with a Join button.
 
-`sending-gui --shots DIR` draws the lobby, each character step, a call, a
-dice roll, and Settings, and writes one PNG per screen. It does not open a
-microphone and it does not read or write your identity.
+There is nothing to set up first. Without a character you sit in as a bard
+named after your login, and **Make it yours** (or Edit) opens one screen
+with name, ancestry, class, and colour. That sheet is the same file the
+terminal uses, and editing it keeps your rolls and XP.
+
+On a call, each person is a portrait card that glows while they speak. The
+dock holds mute, deafen, and leave (M and O work too). The satchel next to
+them opens a small tray with dice, files, and your level. Drop a file
+anywhere on the window to share it. A roll plays on screen, then goes out
+as an ordinary text line. The lock at the top right says the call is sealed
+end to end; click it for the route and the safety number.
+
+Settings has your microphone and speakers, open mic or push to talk, the
+theme (obsidian by default, parchment for light), calm motion, sound cues,
+and the save folder. The relay, echo cancel, noise suppression, automatic
+gain (all three on by default), the global talk key, and your ID live in
+its **Advanced** drawer.
+
+`sending-gui --shots DIR` draws every major screen (home, an invite, the
+character screen, the open party, a call, the tray, a roll, Settings and
+Advanced, plus home and a call at 900x600) and writes one PNG per screen.
+It does not open a microphone and it does not read or write your identity.
+The current set is in [`docs/shots5/`](docs/shots5/).
 
 Push to talk is the Space bar inside the window, or the Hold to talk button.
 A global key (Right Alt unless you pick another) is off until you turn it
@@ -289,8 +308,9 @@ Monitoring. If the system hides that read, Space inside the window still
 works. On Linux the global key needs an X11 display (including XWayland).
 A pure Wayland session keeps using Space in the window.
 
-An incoming file asks you to accept or decline it, and which folder to save
-into. The folder has to exist already. Leave it blank to use Downloads.
+An incoming file asks you to take it or decline it. It is saved into the
+folder from Settings, which has to exist already. Leave it blank to use
+Downloads.
 
 Sound cues (a roll, a level-up, an incoming file) are off until you turn
 them on.
@@ -312,8 +332,9 @@ is an unsigned bundle. The signed app is the one `build-macos-app.sh` makes
 on your Mac.
 
 Settings for the window (theme, devices, echo cancel, noise suppression,
-automatic gain, push to talk, sound cues, the global key, and the save
-folder) are stored in `gui.txt` next to `identity.key`. The relay stays in
+automatic gain, push to talk, calm motion, sound cues, the global key, the
+save folder, and the list of recent friends) are stored in `gui.txt` next
+to `identity.key`. The relay stays in
 `relay.txt`, shared with the terminal.
 
 To try the app without any audio device (no microphone permission, nothing
