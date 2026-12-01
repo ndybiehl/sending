@@ -11,6 +11,7 @@ mod character;
 mod flow;
 mod hotkey;
 mod look;
+mod quest;
 mod png;
 mod session;
 mod sigil;

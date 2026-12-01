@@ -1,0 +1,330 @@
+{
+  "id": "tavern_brawl",
+  "title": "The Tavern Brawl Mystery",
+  "blurb": "Somebody stole the Gilded Goose's prize cask, started a brawl, and fled. {npc} the landlord wants answers before closing time.",
+  "rev": 1,
+  "start": "bar",
+  "monsters": [
+    "tavern_brawler",
+    "bandit_captain",
+    "ogre"
+  ],
+  "npcs": [
+    "Maren Goldenbarrel",
+    "Hob Underhill",
+    "Odalys Quickwater",
+    "Baldric Crowfoot"
+  ],
+  "twists": [
+    {
+      "text": "Half the patrons are wearing each other's hats, and nobody remembers why."
+    },
+    {
+      "text": "The fiddler is still playing, which makes everyone twitchy.",
+      "dc": 1
+    },
+    {
+      "text": "A cat is missing, which has made the landlord especially angry.",
+      "dc": -1
+    }
+  ],
+  "scenes": [
+    {
+      "id": "bar",
+      "title": "The Gilded Goose",
+      "text": "Broken chairs, spilled ale, and a very quiet room. {npc} stands on a table with a ladle. \"Somebody took the Goose Cask, and I'll pay {gold} gold to know who.\" {twist}",
+      "choices": [
+        {
+          "label": "Question the patrons one by one",
+          "check": {
+            "skill": "insight",
+            "dc": 11
+          },
+          "pass": {
+            "text": "Patience, a kind word, and plenty of free ale. By the end, three stories and one common thread.",
+            "goto": "cellar"
+          },
+          "fail": {
+            "text": "Every story is different, and one patron takes offence. A mug flies.",
+            "hurt": 3,
+            "goto": "cellar"
+          }
+        },
+        {
+          "label": "Search the room for clues",
+          "check": {
+            "skill": "perception",
+            "dc": 11
+          },
+          "pass": {
+            "text": "Under the bar: a muddy bootprint, a single feather, and a note. Somebody went down to the cellar.",
+            "goto": "cellar"
+          },
+          "fail": {
+            "text": "You find a clue and a broken bottle at the same time. Ouch.",
+            "hurt": 3,
+            "goto": "cellar"
+          }
+        },
+        {
+          "label": "Sing a bawdy ballad to loosen tongues",
+          "gate": [
+            "bard"
+          ],
+          "check": {
+            "skill": "persuasion",
+            "dc": 10
+          },
+          "pass": {
+            "text": "The whole room joins in, and by the third verse someone is confessing to a different crime.",
+            "goto": "stairs"
+          },
+          "fail": {
+            "text": "A key goes wrong. A boot comes sailing out of the dark.",
+            "hurt": 2,
+            "goto": "cellar"
+          }
+        },
+        {
+          "label": "Pick the landlord's locked back room",
+          "gate": [
+            "rogue",
+            "ranger"
+          ],
+          "check": {
+            "skill": "lockpicking",
+            "dc": 11
+          },
+          "pass": {
+            "text": "The ledger inside shows the Goose Cask was sold two days ago to {npc2}, with a note in the margin.",
+            "goto": "stairs"
+          },
+          "fail": {
+            "text": "The lock yields, and so does a trap. Ouch.",
+            "hurt": 3,
+            "goto": "stairs"
+          }
+        }
+      ]
+    },
+    {
+      "id": "cellar",
+      "title": "The Cellar",
+      "text": "A staircase into the dark and the smell of old oak. Barrels line the walls. One has been rolled away, and a trail of ale leads to a hidden door. A big, bored guard stands by it, cracking his knuckles.",
+      "choices": [
+        {
+          "label": "Talk your way past",
+          "check": {
+            "skill": "persuasion",
+            "dc": 12
+          },
+          "pass": {
+            "text": "\"Landlord's orders,\" you say, boldly. He hesitates, shrugs, and lets you by.",
+            "goto": "stairs"
+          },
+          "fail": {
+            "text": "He sees through it, and sees your face, and swings.",
+            "hurt": 3,
+            "fight": {
+              "monster": "$monster",
+              "defeat": "The brawler tosses the party out of the cellar and into the street."
+            },
+            "goto": "stairs"
+          }
+        },
+        {
+          "label": "Hurl a barrel at the guard",
+          "check": {
+            "skill": "athletics",
+            "dc": 12
+          },
+          "pass": {
+            "text": "A well-aimed barrel and the guard is flat. The door is yours.",
+            "goto": "stairs"
+          },
+          "fail": {
+            "text": "The barrel bounces back. Ale everywhere. The guard is not amused.",
+            "hurt": 3,
+            "goto": "stairs"
+          }
+        },
+        {
+          "label": "Put him to sleep with a spell",
+          "gate": [
+            "wizard",
+            "sorcerer",
+            "warlock",
+            "bard"
+          ],
+          "check": {
+            "skill": "arcana",
+            "dc": 11
+          },
+          "pass": {
+            "text": "He yawns, and he snores, and he is on the floor.",
+            "goto": "stairs"
+          },
+          "fail": {
+            "text": "He is awake. And aware. And annoyed.",
+            "hurt": 3,
+            "fight": {
+              "monster": "$monster",
+              "defeat": "The brawler wins, to a round of cheers upstairs."
+            },
+            "goto": "stairs"
+          }
+        },
+        {
+          "label": "Fair fight, then",
+          "pass": {
+            "text": "Fists, chairs, and good cheer. The guard goes down laughing.",
+            "fight": {
+              "monster": "$monster",
+              "defeat": "The brawler wins and the whole bar sings about it."
+            },
+            "goto": "stairs"
+          }
+        }
+      ]
+    },
+    {
+      "id": "stairs",
+      "title": "The Hidden Room",
+      "text": "Behind the door lies a candlelit room, with the Goose Cask on a table, and {npc2} sitting beside it with a small golden goose-shaped cup. The cask is half empty. \"I can explain,\" says {npc2}, and then the floor shakes.",
+      "choices": [
+        {
+          "label": "Ask {npc2} to explain",
+          "check": {
+            "skill": "insight",
+            "dc": 12
+          },
+          "pass": {
+            "text": "A long story, and a good one: the cask was a family heirloom, and the landlord stole it first. You listen.",
+            "goto": "verdict"
+          },
+          "fail": {
+            "text": "The story is long and the ale is strong. You lose the thread, and your temper.",
+            "hurt": 2,
+            "goto": "verdict"
+          }
+        },
+        {
+          "label": "Grab the cask",
+          "check": {
+            "skill": "athletics",
+            "dc": 12
+          },
+          "pass": {
+            "text": "It weighs a ton and sloshes alarmingly. But it moves.",
+            "goto": "verdict"
+          },
+          "fail": {
+            "text": "It slips. A wave of ale carries everyone across the room.",
+            "hurt": 4,
+            "goto": "verdict"
+          }
+        },
+        {
+          "label": "Taste the cask",
+          "gate": [
+            "druid",
+            "cleric",
+            "monk"
+          ],
+          "check": {
+            "skill": "nature",
+            "dc": 10
+          },
+          "pass": {
+            "text": "Not ale. Honey wine, aged forty years. You suddenly understand the whole thing.",
+            "goto": "verdict"
+          },
+          "fail": {
+            "text": "Whatever it is, it is strong. The room spins pleasantly.",
+            "hurt": 2,
+            "goto": "verdict"
+          }
+        },
+        {
+          "label": "Call in the landlord's bouncers",
+          "pass": {
+            "text": "The bouncers arrive in force. So does the second brawl.",
+            "fight": {
+              "monster": "$monster2",
+              "defeat": "The bouncers sort everybody out; the party is thrown into the street."
+            },
+            "goto": "verdict"
+          }
+        }
+      ]
+    },
+    {
+      "id": "verdict",
+      "title": "The Verdict",
+      "text": "The whole bar has crowded into the cellar, and every eye is on you. The cask, the landlord, and {npc2} all want a verdict. {loot} sits on the table as the prize, and {gold} gold with it.",
+      "choices": [
+        {
+          "label": "Split the cask: half to each side",
+          "check": {
+            "skill": "insight",
+            "dc": 11
+          },
+          "pass": {
+            "text": "Wisdom of the ages. The whole tavern cheers. You walk away with {loot} and a free drink for life.",
+            "end": "win"
+          },
+          "fail": {
+            "text": "Half is not good enough for either of them. They both take a swing, and you slip away with {gold} gold.",
+            "hurt": 3,
+            "end": "partial"
+          }
+        },
+        {
+          "label": "Prove it was a prank all along",
+          "check": {
+            "skill": "perception",
+            "dc": 12
+          },
+          "pass": {
+            "text": "The cat, the feather, and the footprint all line up. A prank, and the landlord forgave it.",
+            "end": "win"
+          },
+          "fail": {
+            "text": "The proof falls apart. The landlord is not amused.",
+            "hurt": 3,
+            "end": "lose"
+          }
+        },
+        {
+          "label": "Challenge both to an arm-wrestle",
+          "gate": [
+            "barbarian",
+            "fighter",
+            "paladin",
+            "monk"
+          ],
+          "check": {
+            "skill": "athletics",
+            "dc": 12
+          },
+          "pass": {
+            "text": "Tables clear, the room roars, and both champions laugh until they cry. You get {gold} gold for the show.",
+            "end": "win"
+          },
+          "fail": {
+            "text": "You lose, badly. The crowd loves it and the landlord keeps the gold.",
+            "hurt": 2,
+            "end": "partial"
+          }
+        },
+        {
+          "label": "Walk out and let them sort it out",
+          "pass": {
+            "text": "Nobody is happy, but nobody is hurt. You take your night's pay and a free meal.",
+            "end": "partial"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,309 @@
+{
+  "id": "drowned_shrine",
+  "title": "The Drowned Shrine",
+  "blurb": "Low tide has uncovered a shrine that nobody remembers. {npc} says its bell is ringing under the waves, and fishermen are vanishing.",
+  "rev": 1,
+  "start": "shore",
+  "monsters": [
+    "giant_crab",
+    "tide_wraith",
+    "ghoul"
+  ],
+  "npcs": [
+    "Fisher Tobias Windlass",
+    "Harbormaster Nessa Brightwater",
+    "Old Cadoc Elderbrook"
+  ],
+  "twists": [
+    {
+      "text": "The tide is turning faster than usual.",
+      "dc": 2
+    },
+    {
+      "text": "A heavy sea-fog muffles all sound."
+    },
+    {
+      "text": "The gulls have gone silent, which is never a good sign.",
+      "dc": 1
+    }
+  ],
+  "scenes": [
+    {
+      "id": "shore",
+      "title": "The Low-Tide Shore",
+      "text": "Wet sand, tide pools, and a stone arch jutting from the shallows. {npc} points a shaking finger. \"The bell rings at the turn of the tide, and then another net comes back empty.\" You have the time between tides. {twist}",
+      "choices": [
+        {
+          "label": "Wade through the shallows",
+          "check": {
+            "skill": "athletics",
+            "dc": 11
+          },
+          "pass": {
+            "text": "Cold water, slippery stones, and a clear path to the arch.",
+            "goto": "steps"
+          },
+          "fail": {
+            "text": "A wave knocks you down and drags you across the stones.",
+            "hurt": 3,
+            "goto": "steps"
+          }
+        },
+        {
+          "label": "Follow the tide pools for a safe path",
+          "check": {
+            "skill": "nature",
+            "dc": 11
+          },
+          "pass": {
+            "text": "The pools hold a pattern, a trail of white shells. It leads straight to the arch.",
+            "goto": "steps"
+          },
+          "fail": {
+            "text": "You step on something that pinches. Hard.",
+            "hurt": 3,
+            "goto": "steps"
+          }
+        },
+        {
+          "label": "Ask the seabirds",
+          "gate": [
+            "druid",
+            "ranger"
+          ],
+          "check": {
+            "skill": "animals",
+            "dc": 10
+          },
+          "pass": {
+            "text": "The gulls squawk, and a heron leads you down a hidden sandbar.",
+            "goto": "hall"
+          },
+          "fail": {
+            "text": "The gulls are rude. They steal your lunch.",
+            "hurt": 2,
+            "goto": "steps"
+          }
+        },
+        {
+          "label": "Wait for the tide to turn and ride the wave",
+          "pass": {
+            "text": "The wave carries you right to the arch, wet, tired, and in one piece.",
+            "goto": "steps"
+          }
+        }
+      ]
+    },
+    {
+      "id": "steps",
+      "title": "The Drowned Steps",
+      "text": "Old stone steps lead down into a flooded corridor. Something is moving in the water, and a faint bell tolls from below. The corridor is half-flooded, and the water is rising.",
+      "choices": [
+        {
+          "label": "Swim the corridor",
+          "check": {
+            "skill": "athletics",
+            "dc": 12
+          },
+          "pass": {
+            "text": "Cold and dark, but you come out the other side gasping.",
+            "goto": "hall"
+          },
+          "fail": {
+            "text": "The current is stronger than it looks. You are dragged and half-drowned.",
+            "hurt": 4,
+            "goto": "hall"
+          }
+        },
+        {
+          "label": "Hold your breath and light the way",
+          "gate": [
+            "wizard",
+            "sorcerer",
+            "warlock",
+            "cleric"
+          ],
+          "check": {
+            "skill": "arcana",
+            "dc": 11
+          },
+          "pass": {
+            "text": "A lantern in a bubble of air shows every door, and every sunken hazard.",
+            "goto": "hall"
+          },
+          "fail": {
+            "text": "The light flickers out. You swim blind.",
+            "hurt": 3,
+            "goto": "hall"
+          }
+        },
+        {
+          "label": "Feel for the hidden latch",
+          "gate": [
+            "rogue",
+            "monk",
+            "ranger"
+          ],
+          "check": {
+            "skill": "lockpicking",
+            "dc": 11
+          },
+          "pass": {
+            "text": "A click. The water drains, and the corridor opens.",
+            "goto": "hall"
+          },
+          "fail": {
+            "text": "The latch snaps, and the water rushes in.",
+            "hurt": 4,
+            "goto": "hall"
+          }
+        },
+        {
+          "label": "Fight what lurks in the water",
+          "pass": {
+            "text": "A thrashing, sloshing battle. You win, wet through.",
+            "fight": {
+              "monster": "$monster",
+              "defeat": "The thing in the water drags the party under."
+            },
+            "goto": "hall"
+          }
+        }
+      ]
+    },
+    {
+      "id": "hall",
+      "title": "The Bell Hall",
+      "text": "A vaulted chamber, dry and glowing with sea-light. A great bronze bell hangs in the middle, and below it a pale, dripping figure floats, with a net of lost sailors' rings. {npc2}'s name is carved on the plinth.",
+      "choices": [
+        {
+          "label": "Ring the bell yourself, softly",
+          "check": {
+            "skill": "insight",
+            "dc": 11
+          },
+          "pass": {
+            "text": "A single pure note. The figure stops, and listens, and lowers its net.",
+            "goto": "deep"
+          },
+          "fail": {
+            "text": "You strike it too hard. The sound shakes your teeth.",
+            "hurt": 4,
+            "hurt_all": true,
+            "goto": "deep"
+          }
+        },
+        {
+          "label": "Read the plinth",
+          "gate": [
+            "cleric",
+            "paladin",
+            "wizard",
+            "warlock"
+          ],
+          "check": {
+            "skill": "religion",
+            "dc": 11
+          },
+          "pass": {
+            "text": "It is a prayer for the drowned. You know the words, and you say them.",
+            "goto": "deep"
+          },
+          "fail": {
+            "text": "The words are wrong. The figure frowns.",
+            "hurt": 3,
+            "goto": "deep"
+          }
+        },
+        {
+          "label": "Slip the rings from the net",
+          "check": {
+            "skill": "stealth",
+            "dc": 12
+          },
+          "pass": {
+            "text": "One by one, you return the rings to the hall. The figure sighs.",
+            "goto": "deep"
+          },
+          "fail": {
+            "text": "The net tightens. You pull free, bleeding.",
+            "hurt": 4,
+            "goto": "deep"
+          }
+        },
+        {
+          "label": "Strike the figure down",
+          "pass": {
+            "text": "It screams, and the bell with it. You win, but the hall is cold.",
+            "fight": {
+              "monster": "tide_wraith",
+              "defeat": "The figure drags the party into the sea."
+            },
+            "goto": "deep"
+          }
+        }
+      ]
+    },
+    {
+      "id": "deep",
+      "title": "The Heart of the Shrine",
+      "text": "Beneath the bell is a small stone chamber, with an altar and a sea-green gem, glowing. You can feel the shrine's tide in your chest. The gem is the source of the ringing, and of the vanishings. {loot} rests at its feet.",
+      "choices": [
+        {
+          "label": "Lift the gem out gently",
+          "check": {
+            "skill": "lockpicking",
+            "dc": 12
+          },
+          "pass": {
+            "text": "The gem comes free, the bell stops, and the sea steadies. The fishermen are returned. {npc} pays {gold} gold, and you keep {loot}.",
+            "end": "win"
+          },
+          "fail": {
+            "text": "The gem comes away but the chamber shakes. You escape with it, barely, and the fishermen return later.",
+            "hurt": 4,
+            "end": "partial"
+          }
+        },
+        {
+          "label": "Pray with the drowned and let the gem sleep",
+          "gate": [
+            "cleric",
+            "paladin",
+            "druid",
+            "bard"
+          ],
+          "check": {
+            "skill": "religion",
+            "dc": 11
+          },
+          "pass": {
+            "text": "A quiet hour, a kind word, and the gem dims. The fishermen drift home on the tide. {npc} weeps, and you carry {loot} out into the sun.",
+            "end": "win"
+          },
+          "fail": {
+            "text": "The prayer does not reach. The gem pulses, and the tide pulls.",
+            "hurt": 4,
+            "end": "lose"
+          }
+        },
+        {
+          "label": "Smash the gem",
+          "pass": {
+            "text": "It breaks with a boom. The sea goes still, but the shrine begins to sink. You run for the shore.",
+            "hurt": 3,
+            "end": "partial"
+          }
+        },
+        {
+          "label": "Take the gem and flee",
+          "pass": {
+            "text": "You grab the gem and run. The tide chases you up the beach, and the shrine drowns again. The bell never rings again, and neither do the fishing nets.",
+            "hurt": 3,
+            "end": "lose"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,399 @@
+{
+ "monsters": [
+  {
+   "id": "goblin_boss",
+   "name": "Goblin Boss",
+   "blurb": "A scarred goblin in a bucket helmet, bellowing orders it half remembers.",
+   "hp": 16,
+   "ac": 12,
+   "to_hit": 4,
+   "damage": 4,
+   "moves": [
+    {
+     "name": "Rusty Cleaver",
+     "kind": "strike",
+     "tell": "{monster} waves a rusty cleaver and eyes {target}."
+    },
+    {
+     "name": "Wild Overhead Swing",
+     "kind": "heavy",
+     "tell": "{monster} hauls the cleaver high over its head, aiming at {target}!"
+    },
+    {
+     "name": "Shield Up",
+     "kind": "brace",
+     "tell": "{monster} ducks behind a stolen cart door."
+    }
+   ]
+  },
+  {
+   "id": "goblin_warband",
+   "name": "Goblin Warband",
+   "blurb": "Five goblins in a trench coat of shields and bad ideas.",
+   "hp": 14,
+   "ac": 12,
+   "to_hit": 3,
+   "damage": 3,
+   "moves": [
+    {
+     "name": "Pile On",
+     "kind": "sweep",
+     "tell": "The goblins spread out to surround the whole party."
+    },
+    {
+     "name": "Pointy Stick",
+     "kind": "strike",
+     "tell": "A goblin lines up a spear at {target}."
+    },
+    {
+     "name": "Dirty Trick",
+     "kind": "drain",
+     "tell": "{monster} reaches for {target}'s coin purse and a bite of their arm."
+    }
+   ]
+  },
+  {
+   "id": "hobgoblin_captain",
+   "name": "Hobgoblin Captain",
+   "blurb": "Disciplined, armoured, and deeply unimpressed by you.",
+   "hp": 20,
+   "ac": 14,
+   "to_hit": 4,
+   "damage": 5,
+   "moves": [
+    {
+     "name": "Disciplined Strike",
+     "kind": "strike",
+     "tell": "{monster} sights along its blade at {target}."
+    },
+    {
+     "name": "Shield Bash",
+     "kind": "heavy",
+     "tell": "{monster} lowers its shoulder to slam into {target}."
+    },
+    {
+     "name": "Hold the Line",
+     "kind": "brace",
+     "tell": "{monster} snaps a command and raises its shield."
+    }
+   ]
+  },
+  {
+   "id": "bugbear",
+   "name": "Bugbear",
+   "blurb": "Huge, hairy, and surprisingly quiet right up until it isn't.",
+   "hp": 22,
+   "ac": 12,
+   "to_hit": 4,
+   "damage": 5,
+   "moves": [
+    {
+     "name": "Morning Star",
+     "kind": "strike",
+     "tell": "{monster} swings a spiked club lazily toward {target}."
+    },
+    {
+     "name": "Ambush Smash",
+     "kind": "heavy",
+     "tell": "{monster} crouches and coils to pounce on {target}!"
+    },
+    {
+     "name": "Roar",
+     "kind": "sweep",
+     "tell": "{monster} fills its lungs to roar at everyone."
+    }
+   ]
+  },
+  {
+   "id": "wolf_alpha",
+   "name": "Alpha Wolf",
+   "blurb": "Grey, scarred, and plainly the one in charge.",
+   "hp": 16,
+   "ac": 12,
+   "to_hit": 4,
+   "damage": 4,
+   "moves": [
+    {
+     "name": "Snap",
+     "kind": "strike",
+     "tell": "{monster} circles, hackles up, watching {target}."
+    },
+    {
+     "name": "Lunge",
+     "kind": "heavy",
+     "tell": "{monster} crouches low and fixes its eyes on {target}!"
+    },
+    {
+     "name": "Howl",
+     "kind": "brace",
+     "tell": "{monster} throws back its head to howl."
+    }
+   ]
+  },
+  {
+   "id": "skeleton_knight",
+   "name": "Skeleton Knight",
+   "blurb": "A rusted suit of armour that never got the news it was over.",
+   "hp": 18,
+   "ac": 13,
+   "to_hit": 4,
+   "damage": 5,
+   "moves": [
+    {
+     "name": "Rusted Blade",
+     "kind": "strike",
+     "tell": "{monster}'s empty helm turns toward {target}."
+    },
+    {
+     "name": "Grave Cleave",
+     "kind": "heavy",
+     "tell": "{monster} raises a notched greatsword over {target}!"
+    },
+    {
+     "name": "Bone Guard",
+     "kind": "brace",
+     "tell": "{monster} snaps its shield into place."
+    }
+   ]
+  },
+  {
+   "id": "ghoul",
+   "name": "Ghoul",
+   "blurb": "Grey, famished, and stubbornly polite about it.",
+   "hp": 18,
+   "ac": 11,
+   "to_hit": 3,
+   "damage": 4,
+   "moves": [
+    {
+     "name": "Raking Claws",
+     "kind": "strike",
+     "tell": "{monster} licks its lips and watches {target}."
+    },
+    {
+     "name": "Paralysing Bite",
+     "kind": "drain",
+     "tell": "{monster} lunges for {target}'s throat with a hungry rasp."
+    },
+    {
+     "name": "Hunger Wail",
+     "kind": "sweep",
+     "tell": "{monster} lets out a keening wail that fills the room."
+    }
+   ]
+  },
+  {
+   "id": "restless_spirit",
+   "name": "Restless Spirit",
+   "blurb": "A pale, wailing shape tangled in what was once a miller's apron.",
+   "hp": 14,
+   "ac": 13,
+   "to_hit": 4,
+   "damage": 4,
+   "moves": [
+    {
+     "name": "Chilling Touch",
+     "kind": "drain",
+     "tell": "{monster} drifts toward {target}, cold spilling off it."
+    },
+    {
+     "name": "Wail",
+     "kind": "sweep",
+     "tell": "{monster} swells and opens its mouth. The air goes thin for everyone."
+    },
+    {
+     "name": "Fade",
+     "kind": "brace",
+     "tell": "{monster} fades half out of sight."
+    }
+   ]
+  },
+  {
+   "id": "bandit_captain",
+   "name": "Bandit Captain",
+   "blurb": "A silver-tongued rogue with a notched sabre and a very good coat.",
+   "hp": 18,
+   "ac": 13,
+   "to_hit": 4,
+   "damage": 5,
+   "moves": [
+    {
+     "name": "Sabre Flick",
+     "kind": "strike",
+     "tell": "{monster} flicks a sabre toward {target}."
+    },
+    {
+     "name": "Dirty Lunge",
+     "kind": "heavy",
+     "tell": "{monster} drops a shoulder and lines up a killing thrust at {target}!"
+    },
+    {
+     "name": "Smoke Bomb",
+     "kind": "brace",
+     "tell": "{monster} fumbles something round and smoky from a pocket."
+    }
+   ]
+  },
+  {
+   "id": "ogre",
+   "name": "Ogre",
+   "blurb": "Ten feet of bad temper, with a club to match.",
+   "hp": 26,
+   "ac": 10,
+   "to_hit": 4,
+   "damage": 6,
+   "moves": [
+    {
+     "name": "Club Swing",
+     "kind": "strike",
+     "tell": "{monster} drags its club up and glares at {target}."
+    },
+    {
+     "name": "Overhead Smash",
+     "kind": "heavy",
+     "tell": "{monster} lifts a log over its head, bellowing at {target}!"
+    },
+    {
+     "name": "Ground Stomp",
+     "kind": "sweep",
+     "tell": "{monster} lifts one huge foot above the floor."
+    }
+   ]
+  },
+  {
+   "id": "owlbear",
+   "name": "Owlbear",
+   "blurb": "Feathers, fur, and a beak the size of a shovel.",
+   "hp": 24,
+   "ac": 11,
+   "to_hit": 4,
+   "damage": 6,
+   "moves": [
+    {
+     "name": "Claw Rake",
+     "kind": "strike",
+     "tell": "{monster} rears and swipes at the air near {target}."
+    },
+    {
+     "name": "Bear Hug",
+     "kind": "heavy",
+     "tell": "{monster} opens its arms wide and lumbers at {target}!"
+    },
+    {
+     "name": "Screech",
+     "kind": "sweep",
+     "tell": "{monster} lifts its beak and screeches."
+    }
+   ]
+  },
+  {
+   "id": "drake_guardian",
+   "name": "Young Dragon",
+   "blurb": "A copper-scaled young dragon, fiercely protective of what is hers.",
+   "hp": 34,
+   "ac": 14,
+   "to_hit": 5,
+   "damage": 6,
+   "moves": [
+    {
+     "name": "Bite",
+     "kind": "strike",
+     "tell": "{monster}'s golden eyes slide to {target}."
+    },
+    {
+     "name": "Tail Sweep",
+     "kind": "heavy",
+     "tell": "{monster}'s tail coils back, aimed at {target}!"
+    },
+    {
+     "name": "Fire Breath",
+     "kind": "sweep",
+     "tell": "{monster} draws a long, glowing breath. Everyone is in the line of fire."
+    },
+    {
+     "name": "Wings Up",
+     "kind": "brace",
+     "tell": "{monster} spreads her wings wide and hisses."
+    }
+   ]
+  },
+  {
+   "id": "tavern_brawler",
+   "name": "Hulking Brawler",
+   "blurb": "A bruiser with a broken chair leg and a grudge about the whole evening.",
+   "hp": 14,
+   "ac": 11,
+   "to_hit": 3,
+   "damage": 4,
+   "moves": [
+    {
+     "name": "Chair Leg",
+     "kind": "strike",
+     "tell": "{monster} hefts a broken chair leg at {target}."
+    },
+    {
+     "name": "Haymaker",
+     "kind": "heavy",
+     "tell": "{monster} winds up a fist the size of a ham aimed at {target}!"
+    },
+    {
+     "name": "Table Flip",
+     "kind": "sweep",
+     "tell": "{monster} grabs a table by its edge."
+    }
+   ]
+  },
+  {
+   "id": "giant_crab",
+   "name": "Giant Crab",
+   "blurb": "A barnacled crab the size of a wagon, claws clacking like castanets.",
+   "hp": 20,
+   "ac": 13,
+   "to_hit": 4,
+   "damage": 5,
+   "moves": [
+    {
+     "name": "Pincer",
+     "kind": "strike",
+     "tell": "{monster} clacks a claw open toward {target}."
+    },
+    {
+     "name": "Crushing Grip",
+     "kind": "heavy",
+     "tell": "{monster} lunges both claws for {target}!"
+    },
+    {
+     "name": "Shell Up",
+     "kind": "brace",
+     "tell": "{monster} tucks in behind its shell."
+    }
+   ]
+  },
+  {
+   "id": "tide_wraith",
+   "name": "Tide Wraith",
+   "blurb": "A drowned priest of the shrine, dripping and furious.",
+   "hp": 18,
+   "ac": 13,
+   "to_hit": 4,
+   "damage": 5,
+   "moves": [
+    {
+     "name": "Drowning Touch",
+     "kind": "drain",
+     "tell": "{monster} reaches toward {target} with cold, wet hands."
+    },
+    {
+     "name": "Rising Tide",
+     "kind": "sweep",
+     "tell": "Water pours from {monster} across the whole floor."
+    },
+    {
+     "name": "Sink Below",
+     "kind": "brace",
+     "tell": "{monster} sinks halfway into the flagstones."
+    }
+   ]
+  }
+ ]
+}

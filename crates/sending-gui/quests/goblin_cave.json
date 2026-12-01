@@ -1,0 +1,331 @@
+{
+  "id": "goblin_cave",
+  "title": "The Goblin Cave Rescue",
+  "blurb": "{npc}'s apprentice has been snatched by goblins. Follow the trail to their cave and bring everyone home.",
+  "rev": 1,
+  "start": "mouth",
+  "monsters": [
+    "goblin_boss",
+    "goblin_warband",
+    "hobgoblin_captain",
+    "bugbear"
+  ],
+  "twists": [
+    {
+      "text": "The goblins have been busy: the cave is crowded and jumpy.",
+      "dc": 1
+    },
+    {
+      "text": "Rain has turned the hillside to mud, and the trail is easy to follow.",
+      "dc": -1
+    },
+    {
+      "text": "A thin fog hangs over everything and muffles every footstep."
+    }
+  ],
+  "scenes": [
+    {
+      "id": "mouth",
+      "title": "The Cave Mouth",
+      "text": "Mud, bones, and a crooked sign that says KEEP OWT in several kinds of wrong. {npc} wrung a promise out of you at dawn: bring the apprentice back. {twist} Firelight flickers from a tunnel ahead, and somewhere inside a goblin is singing badly.",
+      "choices": [
+        {
+          "label": "Creep in along the stream gully",
+          "check": {
+            "skill": "stealth",
+            "dc": 11
+          },
+          "pass": {
+            "text": "You slip along the wet rock where the stream leaves the cave. Not one goblin looks down.",
+            "goto": "cells"
+          },
+          "fail": {
+            "text": "A loose stone clatters. {monster2} and friends spill out of the dark, cackling.",
+            "hurt": 3,
+            "fight": {
+              "monster": "$monster2",
+              "defeat": "The goblins drag the party in with the apprentice."
+            },
+            "goto": "hall"
+          }
+        },
+        {
+          "label": "Walk up and offer to talk",
+          "check": {
+            "skill": "persuasion",
+            "dc": 12
+          },
+          "pass": {
+            "text": "You raise your hands. The goblins, startled by manners, lead you to their hall.",
+            "goto": "hall"
+          },
+          "fail": {
+            "text": "They laugh, then they throw things. You scramble inside under a rain of old turnips.",
+            "hurt": 3,
+            "goto": "hall"
+          }
+        },
+        {
+          "label": "Ask the cave bats for the safe way",
+          "gate": [
+            "druid",
+            "ranger"
+          ],
+          "check": {
+            "skill": "animals",
+            "dc": 10
+          },
+          "pass": {
+            "text": "The bats flutter, chitter, and swirl into a line. You follow them through a gap no goblin knows.",
+            "goto": "cells"
+          },
+          "fail": {
+            "text": "The bats find you hilarious and leave. You blunder into the hall.",
+            "hurt": 2,
+            "goto": "hall"
+          }
+        },
+        {
+          "label": "Kick the door in and fight",
+          "pass": {
+            "text": "You storm in. {monster} bellows and the whole cave turns to look at you.",
+            "fight": {
+              "monster": "$monster",
+              "defeat": "You are overwhelmed; the goblins pile on and the apprentice's cries fade."
+            },
+            "goto": "hall"
+          }
+        }
+      ]
+    },
+    {
+      "id": "hall",
+      "title": "The Great Hall of Mud",
+      "text": "A long cavern lit by cook-fires. Goblins squabble over a stolen cheese wheel, and a gap in the far wall leads toward the cells. At the end of the hall {monster} sits on a throne made of barrels, eyeing your party.",
+      "choices": [
+        {
+          "label": "Slip around the edge in the smoke",
+          "check": {
+            "skill": "stealth",
+            "dc": 12
+          },
+          "pass": {
+            "text": "Smoke is on your side. You are past the hall before anybody sniffs the air.",
+            "goto": "cells"
+          },
+          "fail": {
+            "text": "A goblin sneezes, points, and screams. The hall erupts.",
+            "hurt": 4,
+            "hurt_all": true,
+            "goto": "cells"
+          }
+        },
+        {
+          "label": "Challenge the throne to a riddle contest",
+          "check": {
+            "skill": "insight",
+            "dc": 12
+          },
+          "pass": {
+            "text": "{monster} loves riddles almost as much as cheese. You win, the goblins grumble, and a door is opened.",
+            "goto": "cells"
+          },
+          "fail": {
+            "text": "You guess wrong three times. The goblins accept this as an insult and chase you off down the passage.",
+            "hurt": 4,
+            "goto": "cells"
+          }
+        },
+        {
+          "label": "Break the chandelier of rusty pots",
+          "gate": [
+            "barbarian",
+            "fighter",
+            "monk",
+            "paladin"
+          ],
+          "check": {
+            "skill": "athletics",
+            "dc": 11
+          },
+          "pass": {
+            "text": "Pots crash among the goblins. In the chaos you vault to the cell passage.",
+            "goto": "cells"
+          },
+          "fail": {
+            "text": "The pots hold. Your rope does not. You land in a heap of laughing goblins.",
+            "hurt": 5,
+            "goto": "cells"
+          }
+        },
+        {
+          "label": "Pick the lock on the cheese vault",
+          "gate": [
+            "rogue",
+            "bard"
+          ],
+          "check": {
+            "skill": "lockpicking",
+            "dc": 11
+          },
+          "pass": {
+            "text": "Behind the cheese: a hidden tunnel straight to the cells. And plenty of cheese.",
+            "heal": 25,
+            "goto": "cells"
+          },
+          "fail": {
+            "text": "The lock snaps shut on a finger. Goblins come running.",
+            "hurt": 3,
+            "goto": "cells"
+          }
+        }
+      ]
+    },
+    {
+      "id": "cells",
+      "title": "The Cells",
+      "text": "Rough cages hang over a pit. {npc2} the apprentice is curled in one and gives you a very small wave. A heavy key hangs on a hook across a rotten plank bridge. {monster} stands guard, scratching, in no hurry at all.",
+      "choices": [
+        {
+          "label": "Cross the bridge and take the key",
+          "check": {
+            "skill": "athletics",
+            "dc": 12
+          },
+          "pass": {
+            "text": "Plank by plank, you cross. The key comes free and the cage swings open.",
+            "goto": "escape"
+          },
+          "fail": {
+            "text": "A plank breaks. You catch the edge, swing back, and the guard laughs.",
+            "hurt": 4,
+            "goto": "escape"
+          }
+        },
+        {
+          "label": "Pick the cage lock",
+          "gate": [
+            "rogue",
+            "bard",
+            "ranger"
+          ],
+          "check": {
+            "skill": "lockpicking",
+            "dc": 11
+          },
+          "pass": {
+            "text": "Click. The apprentice is out of the cage and out of breath.",
+            "goto": "escape"
+          },
+          "fail": {
+            "text": "The lock fights back. Your hands shake, but it opens at last.",
+            "hurt": 2,
+            "goto": "escape"
+          }
+        },
+        {
+          "label": "Lure the guard with a wounded-goblin act",
+          "check": {
+            "skill": "persuasion",
+            "dc": 13
+          },
+          "pass": {
+            "text": "You cry out in goblin. The guard wanders over, scratching, and gets a faceful of party.",
+            "goto": "escape"
+          },
+          "fail": {
+            "text": "The guard sees through it. The guard is not amused.",
+            "hurt": 3,
+            "fight": {
+              "monster": "$monster",
+              "defeat": "The guard overwhelms the party and takes the keys."
+            },
+            "goto": "escape"
+          }
+        },
+        {
+          "label": "Charge the guard",
+          "pass": {
+            "text": "It is not subtle. It might be effective.",
+            "fight": {
+              "monster": "$monster2",
+              "defeat": "The guard wins, and the cage door stays shut."
+            },
+            "goto": "escape"
+          }
+        }
+      ]
+    },
+    {
+      "id": "escape",
+      "title": "The Way Out",
+      "text": "You have {npc2}, who says \"thank you\" about nine times before you reach the tunnel. Then the whole cave starts shouting. Behind you the throne creaks, and {monster} rises, grabbing a club the size of a barrel.",
+      "choices": [
+        {
+          "label": "Smash a stack of crates to block the tunnel",
+          "check": {
+            "skill": "athletics",
+            "dc": 12
+          },
+          "pass": {
+            "text": "Crates, barrels, and a very surprised goblin seal the way. You emerge into the daylight, safe, with {loot} you tucked away on the way out. {npc} is waiting with a pie.",
+            "end": "win"
+          },
+          "fail": {
+            "text": "The crates fall the wrong way. You get everyone out, but not before the goblins grab {gold} gold from the apprentice's satchel. You are safe, the village is relieved, and the pie is a good one.",
+            "hurt": 3,
+            "end": "partial"
+          }
+        },
+        {
+          "label": "Face the chief and make a stand",
+          "pass": {
+            "text": "The goblin chief falls, and with it the nerve of the whole cave. You walk out with {npc2}, {loot}, and {gold} gold. {npc} cries over the pie.",
+            "fight": {
+              "monster": "$monster",
+              "defeat": "The chief wins. The party is dragged back to the cells, to wait for a better rescue."
+            },
+            "end": "win"
+          }
+        },
+        {
+          "label": "Hush the apprentice and sneak out the back",
+          "check": {
+            "skill": "stealth",
+            "dc": 13
+          },
+          "pass": {
+            "text": "Quiet as mice, you slip out the back tunnel with your friend, {loot}, and your dignity intact.",
+            "end": "win"
+          },
+          "fail": {
+            "text": "A bucket, a clang, and the goblins pour in. You are caught, bruised, and the apprentice is dragged back inside.",
+            "hurt": 3,
+            "end": "lose"
+          }
+        },
+        {
+          "label": "Preach to the goblins about the joys of stewardship",
+          "gate": [
+            "cleric",
+            "paladin",
+            "bard"
+          ],
+          "check": {
+            "skill": "persuasion",
+            "dc": 13
+          },
+          "pass": {
+            "text": "To everyone's shock, it works. The goblins swear off kidnapping. You leave with {npc2} and a handshake from {monster}.",
+            "end": "win"
+          },
+          "fail": {
+            "text": "They love the speech and keep the apprentice anyway, as a good listener.",
+            "hurt": 2,
+            "end": "partial"
+          }
+        }
+      ]
+    }
+  ]
+}

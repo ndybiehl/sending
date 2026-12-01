@@ -1,0 +1,304 @@
+{
+  "id": "haunted_mill",
+  "title": "The Haunted Mill",
+  "blurb": "The mill on Windlass Hill grinds by itself at midnight. {npc} wants to know why, and whose voice is in the wheel.",
+  "rev": 1,
+  "start": "road",
+  "monsters": [
+    "restless_spirit",
+    "ghoul",
+    "skeleton_knight"
+  ],
+  "npcs": [
+    "Old Perrin Merrill",
+    "Widow Tilda Hartwell",
+    "Brannoch Fenwick"
+  ],
+  "twists": [
+    {
+      "text": "It is a moonless night, and the lanterns burn low.",
+      "dc": 2
+    },
+    {
+      "text": "A cold wind carries a faint tune from the mill."
+    },
+    {
+      "text": "The air smells of old flour and older sorrow.",
+      "dc": 1
+    }
+  ],
+  "scenes": [
+    {
+      "id": "road",
+      "title": "The Hill Road",
+      "text": "The old mill sits black against the sky, its sails turning with no wind. {npc} promised {gold} gold if you could find out what is grinding in there. {twist}",
+      "choices": [
+        {
+          "label": "Go in through the front door",
+          "check": {
+            "skill": "perception",
+            "dc": 10
+          },
+          "pass": {
+            "text": "The door opens before you touch it. You step into dust and cold.",
+            "goto": "grinding"
+          },
+          "fail": {
+            "text": "The door bangs against your knee, a poltergeist's welcome. You are inside, bruised.",
+            "hurt": 2,
+            "goto": "grinding"
+          }
+        },
+        {
+          "label": "Climb the waterwheel to the loft",
+          "check": {
+            "skill": "athletics",
+            "dc": 12
+          },
+          "pass": {
+            "text": "Wet, slippery, and quiet. You reach the loft in one piece.",
+            "goto": "loft"
+          },
+          "fail": {
+            "text": "You slide off the wheel and into the millpond with a splash, then climb in the front door, dripping.",
+            "hurt": 3,
+            "goto": "grinding"
+          }
+        },
+        {
+          "label": "Read the old stones around the mill",
+          "gate": [
+            "wizard",
+            "cleric",
+            "sorcerer",
+            "warlock"
+          ],
+          "check": {
+            "skill": "religion",
+            "dc": 10
+          },
+          "pass": {
+            "text": "Faded carvings tell of a miller who loved a singer. A mourning name {npc2}. You hold on to that.",
+            "goto": "grinding"
+          },
+          "fail": {
+            "text": "The carvings glow, and so do your eyes for a while. You step inside half-dazzled.",
+            "hurt": 2,
+            "goto": "grinding"
+          }
+        },
+        {
+          "label": "Wait and watch until midnight",
+          "pass": {
+            "text": "At midnight the sails stop, the wheel groans, and a light moves inside. Now you know where to look.",
+            "goto": "loft"
+          }
+        }
+      ]
+    },
+    {
+      "id": "grinding",
+      "title": "The Grinding Floor",
+      "text": "The great millstone turns by itself, grinding nothing into a pale dust. A tune hums through the floorboards. Flour hangs in the air like fog, and a shape stands at the stairs, watching.",
+      "choices": [
+        {
+          "label": "Hum the tune back at it",
+          "check": {
+            "skill": "persuasion",
+            "dc": 11
+          },
+          "pass": {
+            "text": "The shape tilts its head. The millstone slows. It lets you pass up the stair.",
+            "goto": "loft"
+          },
+          "fail": {
+            "text": "You get the tune wrong. The millstone spins faster and flour whips at your faces.",
+            "hurt": 3,
+            "hurt_all": true,
+            "goto": "loft"
+          }
+        },
+        {
+          "label": "Brace the millstone with a timber",
+          "check": {
+            "skill": "athletics",
+            "dc": 12
+          },
+          "pass": {
+            "text": "The stone shudders and stops. The whole mill sighs.",
+            "goto": "loft"
+          },
+          "fail": {
+            "text": "The timber snaps. Everyone is dusted, bruised, and cursing.",
+            "hurt": 4,
+            "goto": "loft"
+          }
+        },
+        {
+          "label": "Turn the spirits back with holy light",
+          "gate": [
+            "cleric",
+            "paladin"
+          ],
+          "check": {
+            "skill": "religion",
+            "dc": 10
+          },
+          "pass": {
+            "text": "The shape recoils, the dust falls, and the stair is clear.",
+            "goto": "loft"
+          },
+          "fail": {
+            "text": "The light fizzles. The shape does not like that, and it shows you.",
+            "hurt": 4,
+            "goto": "loft"
+          }
+        },
+        {
+          "label": "Draw steel and charge the shape",
+          "pass": {
+            "text": "It was not a friendly shape. It does not love your tone.",
+            "fight": {
+              "monster": "$monster",
+              "defeat": "The thing in the mill takes the party for its own."
+            },
+            "goto": "loft"
+          }
+        }
+      ]
+    },
+    {
+      "id": "loft",
+      "title": "The Loft",
+      "text": "Up in the beams, a trunk. An old miller's ledger lies open on a desk, and every page is a love letter. At the far end a figure floats over a spinning wheel, singing. It sees you, and the song stops.",
+      "choices": [
+        {
+          "label": "Read the last letter aloud",
+          "check": {
+            "skill": "insight",
+            "dc": 11
+          },
+          "pass": {
+            "text": "The figure listens to every word. By the end, it is weeping, and so, a little, is the party.",
+            "goto": "ending"
+          },
+          "fail": {
+            "text": "You read the wrong letter, the angry one. The figure shrieks.",
+            "hurt": 4,
+            "goto": "ending"
+          }
+        },
+        {
+          "label": "Look for what binds it here",
+          "check": {
+            "skill": "perception",
+            "dc": 12
+          },
+          "pass": {
+            "text": "Under the wheel: a ring and a lock of hair, tied with a ribbon. That is the tether.",
+            "goto": "ending"
+          },
+          "fail": {
+            "text": "You rummage, you knock over a lantern, and the loft starts to smoke.",
+            "hurt": 3,
+            "goto": "ending"
+          }
+        },
+        {
+          "label": "Calm it with nature's peace",
+          "gate": [
+            "druid",
+            "ranger",
+            "bard"
+          ],
+          "check": {
+            "skill": "nature",
+            "dc": 10
+          },
+          "pass": {
+            "text": "Moss, a sprig of rosemary, a soft word. The air in the loft turns warm.",
+            "goto": "ending"
+          },
+          "fail": {
+            "text": "Rosemary, it turns out, was the wrong flower. The ghost glares.",
+            "hurt": 3,
+            "goto": "ending"
+          }
+        },
+        {
+          "label": "Strike while it is distracted",
+          "pass": {
+            "text": "It is no longer distracted.",
+            "fight": {
+              "monster": "restless_spirit",
+              "defeat": "The spirit sweeps the party out of the loft and out of the mill."
+            },
+            "goto": "ending"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ending",
+      "title": "The Last Song",
+      "text": "The song and the grinding stop. The spirit hangs in the air, waiting. The mill is breathing again, and you must choose how to end it. {npc2}'s name is on the wall, over a ring.",
+      "choices": [
+        {
+          "label": "Bury the ring beside the miller's grave",
+          "check": {
+            "skill": "religion",
+            "dc": 11
+          },
+          "pass": {
+            "text": "You bury the ring, say a few words, and in the morning the mill is still. {npc} pays {gold} gold, and you carry {loot} down the hill.",
+            "end": "win"
+          },
+          "fail": {
+            "text": "The words stumble, but the spirit forgives. The mill goes quiet, though a few shadows linger. {npc} pays what {npc} can.",
+            "end": "partial"
+          }
+        },
+        {
+          "label": "Free the spirit with the ring and a song",
+          "gate": [
+            "bard",
+            "cleric",
+            "druid",
+            "paladin"
+          ],
+          "check": {
+            "skill": "persuasion",
+            "dc": 11
+          },
+          "pass": {
+            "text": "The ghost takes the ring, smiles, and fades into the first light. You leave with {loot}.",
+            "end": "win"
+          },
+          "fail": {
+            "text": "The ghost wails, and the mill shudders. You escape with your hides but not the {gold} gold.",
+            "hurt": 4,
+            "end": "lose"
+          }
+        },
+        {
+          "label": "Seal the mill and walk away",
+          "pass": {
+            "text": "The mill is sealed. {npc} is grateful, if not thrilled. You earn a little, and the grinding stops, for now.",
+            "end": "partial"
+          }
+        },
+        {
+          "label": "Destroy the wheel",
+          "pass": {
+            "text": "The wheel falls, the loft groans, and the mill coughs out its last grey breath. It is done, but nobody sings at the village fair this year.",
+            "fight": {
+              "monster": "$monster",
+              "defeat": "The mill's last guardian wins; the party flees into the dark."
+            },
+            "end": "win"
+          }
+        }
+      ]
+    }
+  ]
+}
