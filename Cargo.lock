@@ -2933,6 +2933,7 @@ dependencies = [
  "anyhow",
  "eframe",
  "egui",
+ "miniz_oxide 0.8.9",
  "sending",
  "sending-proto",
  "zeroize",

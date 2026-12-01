@@ -972,27 +972,71 @@ the threat model in the [README](../README.md).
 party, the relay, and `character.txt` with the terminal app, and it speaks
 protocol 2, so either side can call the other.
 
-The first time there is no finished character, the window asks you to make
-one: name, ancestry, class, a sigil drawn from simple shapes, and an ink
-colour. Character in the lobby edits that sheet later. Rolls and XP stay
-when you edit. On a call, you and each person you have a card for show up
-as a card with a speaking meter. Words on the big line are the table's:
-Casting while you speak, Silenced with the mic off, Attuning while you wait.
+### Starting and joining
 
-Roll (d4 through d100) sends one text line on the call's existing chat.
-Everyone on a current Sending sees it. If the line cannot be sent, it stays
-on your screen and says so. Sound cues for a roll, a level-up, and an
-incoming file are off until you check Sound cues.
+**Start a party** on the home page opens your door and copies an invite
+line, such as `Thalia invites you to a Sending party: sending:…`, to the
+clipboard. Send it to a friend however you like. Each invite works once,
+for seven days. While the party is open, **Copy** copies it again and
+**New** makes another for a second friend. **Close the party** shuts the
+door.
 
-Echo cancel, Noise suppression, and Auto gain are on by default. The same
-switches are in the lobby and on the call screen, and they take effect
-during the call. The terminal uses the same three (keys `e`, `n`, and `g`).
+To join, copy the invite line and press Ctrl+V (Cmd+V on a Mac) anywhere in
+the window, or click **Paste an invite**. A card shows who invited you;
+**Join party** (or Enter) calls them. Pasting your own invite, or half of
+one, says so instead. On Linux, `sending-gui.desktop` registers the
+`sending:` scheme, so clicking an invite link opens the window with that
+card up. Windows does the same when the link is passed to `sending-gui`.
+On macOS, paste the invite.
 
-An incoming file shows the name and size, a save folder, and Accept /
-Decline. The folder must already exist. Blank uses Downloads.
+Everyone you have shared a table with appears under **Your party**, most
+recent first, with when you last played. Join calls them directly.
 
-Global push-to-talk is off by default. Turn it on in the lobby and pick
-Right Alt, Right Ctrl, Space, or F13. The window then notices that key
+### Your character
+
+You don't need one to talk. Until you make one, you sit in as a bard named
+after your login. **Make it yours** on the home page (later **Edit**) opens
+one screen with name, ancestry, class, and colour, each with a default.
+**Not now** leaves without saving. Rolls and XP stay when you edit.
+
+### On a call
+
+Each person is a portrait card that glows while they speak. The dock at the
+bottom has mute (M), deafen (O), and leave; in push-to-talk mode it also has
+Hold to talk. The satchel button opens a small tray:
+
+- **Dice**: a d20 and d4 through d100. A roll plays on screen and goes out
+  as one text line on the call's chat. Everyone on a current Sending sees
+  it. If the line cannot be sent, it stays on your screen and says so.
+- **Files**: drop a file anywhere on the window to offer it to the table.
+  Progress shows here. An incoming file shows its name and size with Take
+  and No thanks. It is saved to the folder from Settings, which must
+  already exist. Blank uses Downloads.
+- **Journey**: your level and XP. Every call earns XP, more the longer you
+  stay.
+
+If you hold the door, the tray also has **Invite another friend**.
+
+The lock at the top right means the call is sealed end to end. Click it for
+the route (direct or through your relay), the safety number to read aloud
+together, and your ID.
+
+### Settings
+
+Settings (the gear on the home page) holds the microphone, the speakers,
+open mic or push to talk, the theme, Calm the window (less motion; the
+system's reduce-motion setting does the same), Sound cues, and the save
+folder. Sound cues for a roll, a level-up, and an incoming file are off
+until you turn them on.
+
+The **Advanced** drawer holds the relay, Echo cancel, Noise suppression,
+Auto gain, the global talk key, and the fine print (your ID, the version,
+and the config folder). Echo cancel, Noise suppression, and Auto gain are on
+by default and apply from the next call. The terminal uses the same three
+(keys `e`, `n`, and `g`).
+
+Global push-to-talk is off by default. Turn on Talk from any app in
+Advanced and pick Right Alt, Right Ctrl, Space, or F13. The window then notices that key
 while another app is in front. It does not steal the key. On macOS this is
 a read of the key state, not an event tap, and the app does not ask for
 Accessibility or Input Monitoring. If a future macOS hides that read until

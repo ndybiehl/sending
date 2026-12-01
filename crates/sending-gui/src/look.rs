@@ -1,970 +1,630 @@
-//! Painted chrome. Frames, seals, cards, and the stone behind them.
+//! Painted chrome: light, surfaces, buttons, icons, and portraits.
 //! Every mark is geometry. No picture files.
 
 use crate::sigil;
 use crate::theme::{self, Flair, Palette};
+use egui::epaint::{Mesh, Shadow};
 use egui::{
-    Align2, Color32, CornerRadius, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Painter, Pos2, Rect, Response, Sense,
+    Shape, Stroke, StrokeKind, Ui, Vec2,
 };
+use std::f32::consts::{PI, TAU};
 
-fn pen(width: f32, color: Color32) -> Stroke {
+pub fn pen(width: f32, color: Color32) -> Stroke {
     Stroke::new(width, color)
 }
 
-pub fn backdrop(painter: &egui::Painter, rect: Rect, pal: &Palette, flicker: f32) {
-    painter.rect_filled(rect, CornerRadius::ZERO, pal.bg);
-    let hearth = rect.left_top() + Vec2::new(rect.width() * 0.22, rect.height() * 0.08);
-    for i in (1..=7).rev() {
-        let radius = rect.width().max(420.0) * 0.08 * i as f32;
-        let alpha = (10.0 + flicker * 8.0) as u8;
-        painter.circle_filled(hearth, radius, theme::tint(pal.ember, alpha));
-    }
-    let cool = rect.right_bottom() - Vec2::new(rect.width() * 0.1, rect.height() * 0.05);
-    for i in (1..=5).rev() {
-        painter.circle_filled(
-            cool,
-            rect.width() * 0.1 * i as f32,
-            theme::tint(Color32::BLACK, 22),
-        );
-    }
-    let mut y = rect.top() + 28.0;
-    while y < rect.bottom() {
-        painter.line_segment(
-            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
-            pen(1.0, theme::tint(pal.gold_dim, 18)),
-        );
-        y += 56.0;
-    }
-    let step = 18i32;
-    let x0 = rect.left() as i32;
-    let y0 = rect.top() as i32;
-    let x1 = rect.right() as i32;
-    let y1 = rect.bottom() as i32;
-    let mut gy = y0;
-    while gy < y1 {
-        let mut gx = x0;
-        while gx < x1 {
-            let h = mix(gx, gy);
-            if h.is_multiple_of(7) {
-                let w = if h.is_multiple_of(3) { 2.0 } else { 1.0 };
-                let speck = Rect::from_min_size(Pos2::new(gx as f32, gy as f32), Vec2::splat(w));
-                let tone = if pal.obsidian { pal.gold } else { pal.gold_dim };
-                painter.rect_filled(speck, CornerRadius::ZERO, theme::tint(tone, 28));
-            }
-            gx += step;
-        }
-        gy += step;
-    }
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_premultiplied(
+        m(a.r(), b.r()),
+        m(a.g(), b.g()),
+        m(a.b(), b.b()),
+        m(a.a(), b.a()),
+    )
 }
 
-fn mix(x: i32, y: i32) -> u32 {
-    let x = x as u32;
-    let y = y as u32;
-    let n = x
-        .wrapping_mul(374761393)
-        .wrapping_add(y.wrapping_mul(668265263));
-    let n = (n ^ (n >> 13)).wrapping_mul(1274126177);
-    n ^ (n >> 16)
+fn feather(painter: &Painter) -> f32 {
+    1.0 / painter.pixels_per_point().max(0.5)
 }
 
-pub fn rune_frame(painter: &egui::Painter, rect: Rect, pal: &Palette, hot: f32) {
-    let radius = CornerRadius::same(8);
-    if hot > 0.04 {
-        painter.rect_stroke(
-            rect.expand(1.5),
-            radius,
-            pen(3.0 + hot * 2.0, theme::tint(pal.ember, (70.0 * hot) as u8)),
-            StrokeKind::Outside,
-        );
-    }
-    painter.rect_stroke(rect, radius, pen(1.5, pal.gold), StrokeKind::Inside);
-    painter.rect_stroke(
-        rect.shrink(5.0),
-        CornerRadius::same(5),
-        pen(1.0, theme::tint(pal.gold_dim, 180)),
-        StrokeKind::Inside,
-    );
-    let tick = 12.0;
-    let color = pen(1.5, pal.gold);
-    let corners = [
-        (rect.left_top(), Vec2::new(tick, 0.0), Vec2::new(0.0, tick)),
-        (
-            rect.right_top(),
-            Vec2::new(-tick, 0.0),
-            Vec2::new(0.0, tick),
-        ),
-        (
-            rect.left_bottom(),
-            Vec2::new(tick, 0.0),
-            Vec2::new(0.0, -tick),
-        ),
-        (
-            rect.right_bottom(),
-            Vec2::new(-tick, 0.0),
-            Vec2::new(0.0, -tick),
-        ),
-    ];
-    for (origin, a, b) in corners {
-        painter.line_segment([origin, origin + a], color);
-        painter.line_segment([origin, origin + b], color);
-    }
+fn segments(radius: f32) -> usize {
+    ((radius / 3.0) as usize).clamp(24, 120)
 }
 
-pub fn plate(painter: &egui::Painter, rect: Rect, pal: &Palette, hot: f32) {
-    painter.rect_filled(rect, CornerRadius::same(8), pal.panel);
-    painter.rect_filled(
-        Rect::from_min_max(
-            rect.min,
-            Pos2::new(rect.right(), rect.top() + rect.height() * 0.45),
-        ),
-        CornerRadius::same(8),
-        theme::tint(pal.panel_hi, 90),
-    );
-    rune_frame(painter, rect, pal, hot);
-}
-
-pub fn ward(painter: &egui::Painter, center: Pos2, radius: f32, pal: &Palette, glow: f32) {
-    let gold = pen(2.0, pal.gold);
-    for i in 0..3 {
-        let a = (40 + (glow * 50.0) as u8).saturating_sub(i * 12);
-        painter.circle_stroke(
-            center,
-            radius + 3.0 + i as f32 * 3.0,
-            pen(2.0, theme::tint(pal.gold, a)),
-        );
-    }
-    painter.circle_filled(center, radius, pal.bg_deep);
-    painter.circle_stroke(center, radius, gold);
-    painter.circle_stroke(center, radius * 0.78, pen(1.0, pal.gold_dim));
-    let ticks = 12;
-    for i in 0..ticks {
-        let turns = i as f32 / ticks as f32;
-        let outer = polar(center, radius * 0.92, turns);
-        let inner = polar(center, radius * 0.78, turns);
-        painter.line_segment([inner, outer], pen(1.5, pal.gold));
-    }
-    // Closed shackle over a filled body. The bar through the bow is the lock.
-    let body = Rect::from_center_size(
-        center + Vec2::new(0.0, radius * 0.16),
-        Vec2::new(radius * 0.72, radius * 0.62),
-    );
-    painter.rect_filled(body, CornerRadius::same(3), pal.gold);
-    painter.line_segment(
-        [
-            center + Vec2::new(-radius * 0.22, -radius * 0.05),
-            center + Vec2::new(-radius * 0.22, -radius * 0.38),
-        ],
-        pen(2.5, pal.gold),
-    );
-    painter.line_segment(
-        [
-            center + Vec2::new(radius * 0.22, -radius * 0.05),
-            center + Vec2::new(radius * 0.22, -radius * 0.38),
-        ],
-        pen(2.5, pal.gold),
-    );
-    painter.line_segment(
-        [
-            center + Vec2::new(-radius * 0.22, -radius * 0.38),
-            center + Vec2::new(radius * 0.22, -radius * 0.38),
-        ],
-        pen(2.5, pal.gold),
-    );
-    painter.line_segment(
-        [
-            center + Vec2::new(-radius * 0.34, -radius * 0.2),
-            center + Vec2::new(radius * 0.34, -radius * 0.2),
-        ],
-        pen(2.0, pal.bg_deep),
-    );
-    painter.circle_filled(
-        center + Vec2::new(0.0, radius * 0.18),
-        radius * 0.08,
-        pal.bg_deep,
-    );
-}
-
-pub fn heading(ui: &mut Ui, text: &str, size: f32, color: Color32) {
-    ui.label(
-        egui::RichText::new(text)
-            .font(theme::display(size))
-            .color(color),
-    );
-}
-
-pub fn command(ui: &mut Ui, pal: &Palette, label: &str, hint: &str, ember: bool) -> Response {
-    let font = theme::ui_font(18.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), pal.text);
-    let width = galley.size().x.max(168.0) + 36.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 52.0), Sense::click());
-    let hot = heat(ui, &resp);
-    let rect = if resp.is_pointer_button_down_on() {
-        rect.shrink(1.5)
-    } else {
-        rect
-    };
-    if ember {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), pal.ember);
-        rune_frame(ui.painter(), rect, pal, hot);
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            font,
-            pal.on_ember,
-        );
-    } else {
-        plate(ui.painter(), rect, pal, hot * 0.85);
-        ui.painter()
-            .text(rect.center(), Align2::CENTER_CENTER, label, font, pal.text);
-    }
-    hover(resp, hint)
-}
-
-pub fn banner(ui: &mut Ui, pal: &Palette, title: &str, subtitle: &str, selected: bool) -> Response {
-    let width = ui.available_width().max(220.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 74.0), Sense::click());
-    let hot = heat(ui, &resp).max(if selected { 1.0 } else { 0.0 });
-    plate(ui.painter(), rect, pal, hot);
-    let text_x = rect.left() + 18.0;
-    ui.painter().text(
-        Pos2::new(text_x, rect.center().y - 12.0),
-        Align2::LEFT_CENTER,
-        title,
-        theme::display(20.0),
-        if selected { pal.gold } else { pal.text },
-    );
-    ui.painter().text(
-        Pos2::new(text_x, rect.center().y + 14.0),
-        Align2::LEFT_CENTER,
-        subtitle,
-        theme::ui_font(14.0),
-        pal.muted,
-    );
-    if selected {
-        ui.painter().rect_filled(
-            Rect::from_min_max(
-                Pos2::new(rect.left() + 6.0, rect.top() + 14.0),
-                Pos2::new(rect.left() + 10.0, rect.bottom() - 14.0),
-            ),
-            CornerRadius::same(2),
-            pal.ember,
-        );
-    }
-    resp
-}
-
-#[derive(Clone, Copy)]
-pub enum Mark {
-    Mic,
-    MicOff,
-    Hear,
-    Deaf,
-    Echo,
-    Noise,
-    Gain,
-    Dice,
-    Leave,
-    Talk,
-}
-
-pub fn icon_button(
-    ui: &mut Ui,
-    pal: &Palette,
-    mark: Mark,
-    caption: &str,
-    lit: bool,
-    tip: &str,
-) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(76.0, 84.0), Sense::click());
-    let hot = heat(ui, &resp).max(if lit { 0.75 } else { 0.0 });
-    let draw = if resp.is_pointer_button_down_on() {
-        rect.shrink(1.5)
-    } else {
-        rect
-    };
-    plate(ui.painter(), draw, pal, hot);
-    let color = if lit { pal.ember } else { pal.gold };
-    let icon = Rect::from_center_size(
-        Pos2::new(draw.center().x, draw.top() + 32.0),
-        Vec2::splat(28.0),
-    );
-    paint_mark(ui.painter(), icon, mark, color);
-    ui.painter().text(
-        Pos2::new(draw.center().x, draw.bottom() - 16.0),
-        Align2::CENTER_CENTER,
-        caption,
-        theme::ui_font(12.0),
-        pal.text,
-    );
-    hover(resp, tip)
-}
-
-pub fn hold_talk(ui: &mut Ui, pal: &Palette) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(168.0, 84.0), Sense::click_and_drag());
-    let down = resp.is_pointer_button_down_on();
-    let hot = if down { 1.0 } else { heat(ui, &resp) };
-    plate(ui.painter(), rect, pal, hot);
-    if down {
-        ui.painter().rect_filled(
-            rect.shrink(6.0),
-            CornerRadius::same(6),
-            theme::tint(pal.ember, 180),
-        );
-    }
-    ui.painter().text(
-        rect.center() - Vec2::new(0.0, 10.0),
-        Align2::CENTER_CENTER,
-        "Hold to talk",
-        theme::ui_font(16.0),
-        if down { pal.on_ember } else { pal.text },
-    );
-    ui.painter().text(
-        rect.center() + Vec2::new(0.0, 14.0),
-        Align2::CENTER_CENTER,
-        "Space",
-        theme::ui_font(12.0),
-        pal.muted,
-    );
-    down
-}
-
-pub struct Portrait<'a> {
-    pub name: &'a str,
-    pub line: &'a str,
-    pub title: &'a str,
-    pub level: u32,
-    pub sigil: u8,
-    pub ink: [u8; 3],
-    pub meter: f32,
-    pub status: &'a str,
-}
-
-pub fn portrait(ui: &mut Ui, pal: &Palette, card: &Portrait<'_>, now: f64, reduced: bool) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(220.0, 276.0), Sense::hover());
-    let speaking = card.meter > 0.18;
-    let hot = if speaking {
-        0.45 + 0.55 * theme::pulse(now, reduced) * card.meter.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    plate(ui.painter(), rect, pal, hot);
-    let ink = Color32::from_rgb(card.ink[0], card.ink[1], card.ink[2]);
-    let center = Pos2::new(rect.center().x, rect.top() + 92.0);
-    aura(
-        ui.painter(),
-        center,
-        52.0,
-        &Glow {
-            meter: card.meter,
-            ink,
-            ember: pal.ember,
-            now,
-            reduced,
-        },
-    );
-    medallion(ui.painter(), center, 46.0, card.sigil, ink, pal);
-    let name_y = rect.top() + 162.0;
-    ui.painter().text(
-        Pos2::new(rect.center().x, name_y),
-        Align2::CENTER_CENTER,
-        card.name,
-        theme::display(22.0),
-        pal.text,
-    );
-    ui.painter().text(
-        Pos2::new(rect.center().x, name_y + 26.0),
-        Align2::CENTER_CENTER,
-        card.line,
-        theme::ui_font(14.0),
-        pal.muted,
-    );
-    let rank = if card.title.is_empty() {
-        format!("Level {}", card.level)
-    } else {
-        format!("Level {} · {}", card.level, card.title)
-    };
-    ui.painter().text(
-        Pos2::new(rect.center().x, name_y + 48.0),
-        Align2::CENTER_CENTER,
-        rank,
-        theme::ui_font(14.0),
-        pal.gold,
-    );
-    if !card.status.is_empty() {
-        ribbon(
-            ui.painter(),
-            Rect::from_center_size(
-                Pos2::new(rect.center().x, rect.bottom() - 28.0),
-                Vec2::new(rect.width() - 28.0, 28.0),
-            ),
-            card.status,
-            pal,
-            now,
-            reduced,
-        );
-    }
-}
-
-pub fn hud(
-    ui: &mut Ui,
-    pal: &Palette,
-    card: &Portrait<'_>,
-    xp: f32,
-    xp_label: &str,
-    now: f64,
-    reduced: bool,
-) {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 132.0), Sense::hover());
-    let speaking = card.meter > 0.18 && card.status != "Silenced";
-    let hot = if speaking {
-        0.4 + 0.6 * theme::pulse(now, reduced)
-    } else {
-        0.15
-    };
-    plate(ui.painter(), rect, pal, hot);
-    let ink = Color32::from_rgb(card.ink[0], card.ink[1], card.ink[2]);
-    let center = Pos2::new(rect.left() + 74.0, rect.center().y - 6.0);
-    aura(
-        ui.painter(),
-        center,
-        46.0,
-        &Glow {
-            meter: card.meter,
-            ink,
-            ember: pal.ember,
-            now,
-            reduced,
-        },
-    );
-    medallion(ui.painter(), center, 40.0, card.sigil, ink, pal);
-    let text_x = rect.left() + 132.0;
-    ui.painter().text(
-        Pos2::new(text_x, rect.top() + 28.0),
-        Align2::LEFT_CENTER,
-        card.name,
-        theme::display(26.0),
-        pal.text,
-    );
-    ui.painter().text(
-        Pos2::new(text_x, rect.top() + 54.0),
-        Align2::LEFT_CENTER,
-        format!("{}  ·  {}", card.line, {
-            if card.title.is_empty() {
-                format!("Level {}", card.level)
-            } else {
-                format!("Level {} {}", card.level, card.title)
-            }
-        }),
-        theme::ui_font(15.0),
-        pal.muted,
-    );
-    let bar = Rect::from_min_size(Pos2::new(text_x, rect.top() + 74.0), Vec2::new(280.0, 14.0));
-    xp_bar(ui.painter(), bar, xp, pal);
-    ui.painter().text(
-        Pos2::new(text_x, rect.top() + 104.0),
-        Align2::LEFT_CENTER,
-        xp_label,
-        theme::ui_font(13.0),
-        pal.gold,
-    );
-    if !card.status.is_empty() {
-        ribbon(
-            ui.painter(),
-            Rect::from_min_size(
-                Pos2::new(rect.right() - 168.0, rect.top() + 16.0),
-                Vec2::new(148.0, 28.0),
-            ),
-            card.status,
-            pal,
-            now,
-            reduced,
-        );
-    }
-}
-
-fn xp_bar(painter: &egui::Painter, rect: Rect, frac: f32, pal: &Palette) {
-    painter.rect_filled(rect, CornerRadius::same(4), pal.bg_deep);
-    let mut fill = rect;
-    fill.set_width((rect.width() * frac.clamp(0.0, 1.0)).max(0.0));
-    if fill.width() > 1.0 {
-        painter.rect_filled(fill, CornerRadius::same(4), pal.gold);
-        let ember_w = fill.width() * 0.25;
-        let mut tip = fill;
-        tip.set_left(fill.right() - ember_w);
-        painter.rect_filled(tip, CornerRadius::same(4), pal.ember);
-    }
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(4),
-        pen(1.0, pal.gold_dim),
-        StrokeKind::Inside,
-    );
-}
-
-pub fn class_card(
-    ui: &mut Ui,
-    pal: &Palette,
-    name: &str,
-    blurb: &str,
-    sigil: u8,
-    ink: [u8; 3],
-    selected: bool,
-) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(196.0, 248.0), Sense::click());
-    let hot = heat(ui, &resp).max(if selected { 1.0 } else { 0.0 });
-    plate(ui.painter(), rect, pal, hot);
-    mark_chosen(ui.painter(), rect, pal, selected);
-    let color = Color32::from_rgb(ink[0], ink[1], ink[2]);
-    medallion(
-        ui.painter(),
-        Pos2::new(rect.center().x, rect.top() + 78.0),
-        52.0,
-        sigil,
-        color,
-        pal,
-    );
-    ui.painter().text(
-        Pos2::new(rect.center().x, rect.top() + 148.0),
-        Align2::CENTER_CENTER,
-        name,
-        theme::display(20.0),
-        if selected { pal.gold } else { pal.text },
-    );
-    let galley = ui.painter().layout(
-        blurb.to_string(),
-        theme::ui_font(13.0),
-        pal.muted,
-        rect.width() - 24.0,
-    );
-    ui.painter().galley(
-        Pos2::new(rect.left() + 12.0, rect.top() + 168.0),
-        galley,
-        pal.muted,
-    );
-    resp
-}
-
-pub fn ancestry_card(
-    ui: &mut Ui,
-    pal: &Palette,
-    name: &str,
-    blurb: &str,
-    selected: bool,
-) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(168.0, 132.0), Sense::click());
-    let hot = heat(ui, &resp).max(if selected { 1.0 } else { 0.0 });
-    plate(ui.painter(), rect, pal, hot);
-    mark_chosen(ui.painter(), rect, pal, selected);
-    ui.painter().text(
-        Pos2::new(rect.left() + 14.0, rect.top() + 28.0),
-        Align2::LEFT_CENTER,
-        name,
-        theme::display(18.0),
-        if selected { pal.gold } else { pal.text },
-    );
-    let galley = ui.painter().layout(
-        blurb.to_string(),
-        theme::ui_font(13.0),
-        pal.muted,
-        rect.width() - 24.0,
-    );
-    ui.painter().galley(
-        Pos2::new(rect.left() + 12.0, rect.top() + 48.0),
-        galley,
-        pal.muted,
-    );
-    resp
-}
-
-pub fn sigil_cell(ui: &mut Ui, pal: &Palette, kind: u8, ink: Color32, selected: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(84.0), Sense::click());
-    let hot = heat(ui, &resp).max(if selected { 1.0 } else { 0.0 });
-    plate(ui.painter(), rect, pal, hot);
-    mark_chosen(ui.painter(), rect, pal, selected);
-    medallion(ui.painter(), rect.center(), 30.0, kind, ink, pal);
-    resp
-}
-
-pub fn ink_swatch(
-    ui: &mut Ui,
-    pal: &Palette,
-    ink: [u8; 3],
-    name: &str,
-    selected: bool,
-) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(104.0, 96.0), Sense::click());
-    let hot = heat(ui, &resp).max(if selected { 1.0 } else { 0.0 });
-    plate(ui.painter(), rect, pal, hot);
-    mark_chosen(ui.painter(), rect, pal, selected);
-    let color = Color32::from_rgb(ink[0], ink[1], ink[2]);
-    painter_circle(
-        ui,
-        rect.center() - Vec2::new(0.0, 10.0),
-        18.0,
-        color,
-        pal,
-        selected,
-    );
-    ui.painter().text(
-        Pos2::new(rect.center().x, rect.bottom() - 16.0),
-        Align2::CENTER_CENTER,
-        name,
-        theme::ui_font(12.0),
-        pal.text,
-    );
-    resp
-}
-
-fn mark_chosen(painter: &egui::Painter, rect: Rect, pal: &Palette, selected: bool) {
-    if !selected {
+/// Round light: `inner` at the centre, gone at `radius`. The falloff is
+/// shaped so it reads as light, not as a disc.
+pub fn glow(painter: &Painter, center: Pos2, radius: f32, inner: Color32) {
+    if radius <= 1.0 || inner.a() == 0 {
         return;
     }
-    painter.rect_filled(rect, CornerRadius::same(8), theme::tint(pal.ember, 48));
-    painter.rect_filled(
-        Rect::from_min_max(
-            Pos2::new(rect.left() + 7.0, rect.top() + 12.0),
-            Pos2::new(rect.left() + 12.0, rect.bottom() - 12.0),
-        ),
-        CornerRadius::same(2),
-        pal.ember,
-    );
-    painter.rect_stroke(
-        rect.expand(3.0),
-        CornerRadius::same(10),
-        pen(3.0, pal.ember),
-        StrokeKind::Outside,
-    );
-}
-
-fn painter_circle(
-    ui: &Ui,
-    center: Pos2,
-    radius: f32,
-    color: Color32,
-    pal: &Palette,
-    selected: bool,
-) {
-    ui.painter().circle_filled(center, radius, color);
-    ui.painter().circle_stroke(
-        center,
-        radius,
-        pen(
-            if selected { 3.0 } else { 1.5 },
-            if selected { pal.gold } else { pal.gold_dim },
-        ),
-    );
-}
-
-pub fn step_pips(ui: &mut Ui, pal: &Palette, step: usize) {
-    ui.horizontal(|ui| {
-        for (i, name) in theme::STEPS.iter().enumerate() {
-            let on = i == step;
-            let color = if i < step {
-                pal.gold
-            } else if on {
-                pal.ember
-            } else {
-                pal.muted
-            };
-            let label = format!("{}  {name}", i + 1);
-            ui.label(
-                egui::RichText::new(label)
-                    .font(if on {
-                        theme::display(16.0)
-                    } else {
-                        theme::ui_font(14.0)
-                    })
-                    .color(color),
-            );
-            if i + 1 != theme::STEPS.len() {
-                ui.label(egui::RichText::new("·").color(pal.gold_dim));
-            }
-        }
-    });
-}
-
-pub fn preview_card(
-    ui: &mut Ui,
-    pal: &Palette,
-    name: &str,
-    ancestry: &str,
-    class_name: &str,
-    sigil: u8,
-    ink: [u8; 3],
-) {
-    let width = ui.available_width().clamp(220.0, 320.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 420.0), Sense::hover());
-    plate(ui.painter(), rect, pal, 0.35);
-    ui.painter().text(
-        Pos2::new(rect.center().x, rect.top() + 28.0),
-        Align2::CENTER_CENTER,
-        "YOUR SEAT",
-        theme::display(16.0),
-        pal.gold,
-    );
-    let color = Color32::from_rgb(ink[0], ink[1], ink[2]);
-    medallion(
-        ui.painter(),
-        Pos2::new(rect.center().x, rect.top() + 150.0),
-        72.0,
-        sigil,
-        color,
-        pal,
-    );
-    let shown = if name.trim().is_empty() {
-        "Unnamed"
-    } else {
-        name
-    };
-    ui.painter().text(
-        Pos2::new(rect.center().x, rect.top() + 250.0),
-        Align2::CENTER_CENTER,
-        shown,
-        theme::display(28.0),
-        pal.text,
-    );
-    ui.painter().text(
-        Pos2::new(rect.center().x, rect.top() + 286.0),
-        Align2::CENTER_CENTER,
-        format!("{ancestry} · {class_name}"),
-        theme::ui_font(16.0),
-        pal.muted,
-    );
-    ui.painter().text(
-        Pos2::new(rect.center().x, rect.bottom() - 36.0),
-        Align2::CENTER_CENTER,
-        "Stays on this computer",
-        theme::ui_font(13.0),
-        pal.gold_dim,
-    );
-}
-
-pub fn dice_overlay(ui: &Ui, pal: &Palette, sides: u32, face: u32, age: f32, reduced: bool) {
-    let settle = theme::die_settle(age, reduced);
-    let rect = ui.clip_rect();
-    let scrim = theme::tint(Color32::BLACK, (180.0 * settle.min(1.0)) as u8);
-    ui.painter().rect_filled(rect, CornerRadius::ZERO, scrim);
-    let flair = theme::flair(sides, face);
-    let plate_rect = Rect::from_center_size(rect.center(), Vec2::new(300.0, 340.0));
-    let hot = match flair {
-        Flair::Crit => 1.0,
-        Flair::Fumble => 0.65,
-        Flair::None => 0.35,
-    };
-    plate(ui.painter(), plate_rect, pal, hot * settle);
-    let spin = if settle >= 1.0 {
-        0.0
-    } else {
-        (1.0 - settle) * 14.0
-    };
-    let pop = if settle > 0.72 {
-        let t = ((settle - 0.72) / 0.28).clamp(0.0, 1.0);
-        1.0 + (1.0 - t) * 0.18 * (t * 4.0).sin().abs()
-    } else {
-        1.0
-    };
-    let die_center = plate_rect.center() - Vec2::new(0.0, 28.0);
-    let size = 132.0 * pop;
-    paint_die(ui.painter(), die_center, size, spin, face, settle, pal);
-    if settle > 0.66 {
-        let (word, color) = match flair {
-            Flair::Crit => ("CRITICAL", pal.gold),
-            Flair::Fumble => ("FUMBLE", pal.danger),
-            Flair::None => ("", pal.text),
-        };
-        ui.painter().text(
-            Pos2::new(plate_rect.center().x, plate_rect.bottom() - 72.0),
-            Align2::CENTER_CENTER,
-            format!("d{sides}  ·  {face}"),
-            theme::display(26.0),
-            pal.text,
-        );
-        if !word.is_empty() {
-            ui.painter().text(
-                Pos2::new(plate_rect.center().x, plate_rect.bottom() - 40.0),
-                Align2::CENTER_CENTER,
-                word,
-                theme::display(20.0),
+    let stops = [
+        (0.0, 1.0),
+        (0.22, 0.72),
+        (0.5, 0.3),
+        (0.76, 0.09),
+        (1.0, 0.0),
+    ];
+    let n = segments(radius);
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(center, inner);
+    for &(at, a) in &stops[1..] {
+        let color = inner.gamma_multiply(a);
+        for i in 0..n {
+            let turn = i as f32 / n as f32 * TAU;
+            mesh.colored_vertex(
+                center + Vec2::new(turn.cos(), turn.sin()) * radius * at,
                 color,
             );
         }
     }
-}
-
-fn paint_die(
-    painter: &egui::Painter,
-    center: Pos2,
-    size: f32,
-    spin: f32,
-    face: u32,
-    settle: f32,
-    pal: &Palette,
-) {
-    let half = size * 0.5;
-    let corners = [
-        Vec2::new(-half, -half),
-        Vec2::new(half, -half),
-        Vec2::new(half, half),
-        Vec2::new(-half, half),
-    ];
-    painter.add(egui::Shape::convex_polygon(
-        corners
-            .into_iter()
-            .map(|v| rotate(center, center + v, spin))
-            .collect(),
-        pal.bg_deep,
-        pen(4.0, pal.gold),
-    ));
-    painter.add(egui::Shape::convex_polygon(
-        corners
-            .into_iter()
-            .map(|v| rotate(center, center + v * 0.78, spin))
-            .collect(),
-        pal.panel,
-        pen(2.0, pal.ember),
-    ));
-    if settle > 0.45 {
-        painter.text(
-            center,
-            Align2::CENTER_CENTER,
-            face.to_string(),
-            theme::display(size * 0.42),
-            pal.ember,
-        );
-    } else {
-        // Motion pips, not the result, while the die is still turning.
-        for offset in [Vec2::new(-16.0, -16.0), Vec2::ZERO, Vec2::new(16.0, 16.0)] {
-            painter.circle_filled(rotate(center, center + offset, spin), 5.0, pal.gold);
+    let n32 = n as u32;
+    for i in 0..n32 {
+        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n32);
+    }
+    for ring in 0..(stops.len() as u32 - 2) {
+        let a0 = 1 + ring * n32;
+        let b0 = a0 + n32;
+        for i in 0..n32 {
+            let j = (i + 1) % n32;
+            mesh.add_triangle(a0 + i, a0 + j, b0 + i);
+            mesh.add_triangle(a0 + j, b0 + j, b0 + i);
         }
     }
+    painter.add(Shape::mesh(mesh));
 }
 
-fn rotate(origin: Pos2, point: Pos2, turns: f32) -> Pos2 {
-    let v = point - origin;
-    let a = turns * std::f32::consts::TAU;
-    let (s, c) = a.sin_cos();
-    origin + Vec2::new(c * v.x - s * v.y, s * v.x + c * v.y)
+/// Outline of a rounded rectangle, clockwise from the top-left arc, with the
+/// outward normal at each point.
+pub fn rounded_outline(rect: Rect, radius: f32) -> Vec<(Pos2, Vec2)> {
+    let r = radius
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5)
+        .max(0.0);
+    let corners = [
+        (Pos2::new(rect.left() + r, rect.top() + r), PI),
+        (Pos2::new(rect.right() - r, rect.top() + r), PI * 1.5),
+        (Pos2::new(rect.right() - r, rect.bottom() - r), 0.0),
+        (Pos2::new(rect.left() + r, rect.bottom() - r), PI * 0.5),
+    ];
+    let steps = ((r / 2.0) as usize).clamp(2, 12);
+    let mut out = Vec::with_capacity(corners.len() * (steps + 1));
+    for (c, start) in corners {
+        for i in 0..=steps {
+            let a = start + (i as f32 / steps as f32) * PI * 0.5;
+            let n = Vec2::new(a.cos(), a.sin());
+            out.push((c + n * r, n));
+        }
+    }
+    out
 }
 
-fn ribbon(painter: &egui::Painter, rect: Rect, word: &str, pal: &Palette, now: f64, reduced: bool) {
-    let color = match word {
-        "Silenced" => pal.danger,
-        "Attuning" => pal.gold,
-        _ => pal.ember,
-    };
-    let breathe = if reduced {
-        1.0
-    } else {
-        0.75 + 0.25 * theme::pulse(now, false)
-    };
-    painter.rect_filled(
+/// A rounded rectangle lit from above: `top` at the top edge, `bottom` at the
+/// bottom, anti-aliased by a one-pixel feather.
+pub fn gradient_rect(painter: &Painter, rect: Rect, radius: f32, top: Color32, bottom: Color32) {
+    if rect.width() < 1.0 || rect.height() < 1.0 {
+        return;
+    }
+    let at = |p: Pos2| lerp_color(top, bottom, (p.y - rect.top()) / rect.height());
+    let outline = rounded_outline(rect, radius);
+    let f = feather(painter);
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.center(), at(rect.center()));
+    for (p, _) in &outline {
+        mesh.colored_vertex(*p, at(*p));
+    }
+    for (p, n) in &outline {
+        mesh.colored_vertex(*p + *n * f, Color32::TRANSPARENT);
+    }
+    let n = outline.len() as u32;
+    for i in 0..n {
+        let j = (i + 1) % n;
+        mesh.add_triangle(0, 1 + i, 1 + j);
+        mesh.add_triangle(1 + i, 1 + j, 1 + n + i);
+        mesh.add_triangle(1 + j, 1 + n + j, 1 + n + i);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// A straight hairline that fades out at both ends.
+pub fn fade_line(painter: &Painter, a: Pos2, b: Pos2, color: Color32, width: f32) {
+    let dir = (b - a).normalized();
+    let side = Vec2::new(-dir.y, dir.x) * width * 0.5;
+    let mid = a + (b - a) * 0.5;
+    let mut mesh = Mesh::default();
+    for (p, c) in [
+        (a, Color32::TRANSPARENT),
+        (mid, color),
+        (b, Color32::TRANSPARENT),
+    ] {
+        mesh.colored_vertex(p - side, c);
+        mesh.colored_vertex(p + side, c);
+    }
+    for k in 0..2u32 {
+        let i = k * 2;
+        mesh.add_triangle(i, i + 1, i + 2);
+        mesh.add_triangle(i + 1, i + 3, i + 2);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+pub fn shadow(painter: &Painter, rect: Rect, radius: f32, blur: f32, drop: f32, color: Color32) {
+    let shape = Shadow {
+        offset: [0, drop.clamp(-120.0, 120.0) as i8],
+        blur: blur.clamp(0.0, 255.0) as u8,
+        spread: 0,
+        color,
+    }
+    .as_shape(rect, CornerRadius::same(radius.clamp(0.0, 255.0) as u8));
+    painter.add(shape);
+}
+
+/// A raised surface: soft shadow, a lit gradient, a thin highlight on the
+/// top edge, and one faint hairline. `lift` 0..1 deepens the shadow.
+pub fn surface(painter: &Painter, rect: Rect, pal: &Palette, radius: f32, lift: f32) {
+    shadow(
+        painter,
         rect,
-        CornerRadius::same(4),
-        theme::tint(color, (150.0 * breathe) as u8),
+        radius,
+        22.0 + lift * 14.0,
+        8.0 + lift * 6.0,
+        pal.shadow,
     );
+    let (top, bottom) = if pal.obsidian {
+        (
+            theme::tint(theme::mix(pal.panel_hi, pal.gold, 0.04 + lift * 0.04), 238),
+            theme::tint(pal.panel, 236),
+        )
+    } else {
+        (pal.panel_hi, pal.panel)
+    };
+    gradient_rect(painter, rect, radius, top, bottom);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(4),
-        pen(1.0, color),
+        CornerRadius::same(radius as u8),
+        pen(1.0, theme::tint(pal.gold, 24 + (lift * 30.0) as u8)),
         StrokeKind::Inside,
     );
-    let ink = if pal.obsidian {
-        pal.bg_deep
-    } else {
-        Color32::from_rgb(255, 248, 236)
-    };
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        word.to_uppercase(),
-        theme::display(14.0),
-        ink,
+    let inset = radius.max(12.0);
+    fade_line(
+        painter,
+        Pos2::new(rect.left() + inset, rect.top() + 0.75),
+        Pos2::new(rect.right() - inset, rect.top() + 0.75),
+        theme::tint(pal.gold, if pal.obsidian { 70 } else { 40 }),
+        1.0,
     );
 }
 
-struct Glow {
-    meter: f32,
-    ink: Color32,
-    ember: Color32,
-    now: f64,
-    reduced: bool,
+/// A sunken well for lists and fields inside a surface.
+pub fn well(painter: &Painter, rect: Rect, pal: &Palette, radius: f32) {
+    let fill = if pal.obsidian {
+        theme::tint(pal.bg_deep, 150)
+    } else {
+        theme::tint(pal.bg_deep, 110)
+    };
+    painter.rect_filled(rect, CornerRadius::same(radius as u8), fill);
 }
 
-fn aura(painter: &egui::Painter, center: Pos2, radius: f32, glow: &Glow) {
-    let meter = glow.meter.clamp(0.0, 1.0);
-    if meter < 0.02 {
-        return;
-    }
-    let breathe = theme::pulse(glow.now + meter as f64, glow.reduced);
-    let reach = radius
-        + 6.0
-        + if glow.reduced {
-            4.0
-        } else {
-            breathe * 10.0 * meter
-        };
-    for i in 0..3 {
-        let a = (40.0 + meter * 140.0) as u8 / (i as u8 + 1);
-        painter.circle_stroke(
-            center,
-            reach + i as f32 * 5.0,
-            pen(2.0 + meter * 2.0, theme::tint(glow.ink, a)),
+// ---------------------------------------------------------------- backdrop
+
+/// The room behind every page: a hearth glow on the left, a cooler corner,
+/// a vignette, and a few motes of dust. Motes drift only when `moving`.
+pub fn backdrop(painter: &Painter, rect: Rect, pal: &Palette, now: f64, moving: bool) {
+    painter.rect_filled(rect, CornerRadius::ZERO, pal.bg);
+    let big = rect.width().max(rect.height());
+    let flicker = if moving {
+        0.94 + 0.06 * ((now * 1.7).sin() * (now * 2.9).sin()) as f32
+    } else {
+        1.0
+    };
+    let hearth = Pos2::new(
+        rect.left() + rect.width() * 0.24,
+        rect.top() + rect.height() * 0.30,
+    );
+    let (warm, floor) = if pal.obsidian {
+        (54.0, 26.0)
+    } else {
+        (40.0, 30.0)
+    };
+    glow(
+        painter,
+        hearth,
+        big * 0.78,
+        theme::tint(pal.glow, (warm * flicker) as u8),
+    );
+    glow(
+        painter,
+        Pos2::new(rect.center().x, rect.bottom() + rect.height() * 0.15),
+        big * 0.6,
+        theme::tint(pal.ember, (floor * flicker) as u8),
+    );
+    if pal.obsidian {
+        glow(
+            painter,
+            rect.right_top() + Vec2::new(-rect.width() * 0.05, rect.height() * 0.05),
+            big * 0.55,
+            Color32::from_rgba_unmultiplied(40, 52, 70, 26),
         );
     }
-    arc(painter, center, radius + 4.0, meter, pen(3.0, glow.ember));
+    vignette(painter, rect, if pal.obsidian { 170 } else { 70 });
+    motes(painter, rect, pal, if moving { now } else { 0.0 });
 }
 
-fn arc(painter: &egui::Painter, center: Pos2, radius: f32, frac: f32, stroke: Stroke) {
-    let n = 24;
-    let sweep = frac.clamp(0.0, 1.0);
-    if sweep <= 0.01 {
-        return;
+fn vignette(painter: &Painter, rect: Rect, strength: u8) {
+    // An ellipse through the rect's corners, so the corners land on the
+    // darkest ring whatever the aspect.
+    let c = rect.center();
+    let radii = rect.size() * 0.5 * std::f32::consts::SQRT_2;
+    let n = 72usize;
+    let dark = Color32::from_rgba_unmultiplied(0, 0, 0, strength);
+    let rings = [
+        (0.5, Color32::TRANSPARENT),
+        (0.8, dark.gamma_multiply(0.4)),
+        (1.0, dark),
+    ];
+    let mut mesh = Mesh::default();
+    for (at, color) in rings {
+        for i in 0..n {
+            let a = i as f32 / n as f32 * TAU;
+            let p = c + Vec2::new(a.cos() * radii.x, a.sin() * radii.y) * at;
+            mesh.colored_vertex(p, color);
+        }
     }
-    let start = 0.75;
-    let mut prev = polar(center, radius, start);
-    for i in 1..=n {
-        let t = start + sweep * (i as f32 / n as f32);
-        let point = polar(center, radius, t);
-        painter.line_segment([prev, point], stroke);
-        prev = point;
+    let n32 = n as u32;
+    for ring in 0..2u32 {
+        let a0 = ring * n32;
+        let b0 = a0 + n32;
+        for i in 0..n32 {
+            let j = (i + 1) % n32;
+            mesh.add_triangle(a0 + i, a0 + j, b0 + i);
+            mesh.add_triangle(a0 + j, b0 + j, b0 + i);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+fn hash(n: u32) -> u32 {
+    let n = n.wrapping_mul(374_761_393).wrapping_add(668_265_263);
+    let n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
+    n ^ (n >> 16)
+}
+
+fn unit(n: u32) -> f32 {
+    (hash(n) % 10_000) as f32 / 10_000.0
+}
+
+fn motes(painter: &Painter, rect: Rect, pal: &Palette, now: f64) {
+    let count = ((rect.width() * rect.height()) / 26_000.0) as u32;
+    let tone = if pal.obsidian { pal.gold } else { pal.gold_dim };
+    for i in 0..count.min(90) {
+        let x = rect.left() + unit(i * 3 + 1) * rect.width();
+        let speed = 6.0 + unit(i * 3 + 2) * 14.0;
+        let span = rect.height() + 40.0;
+        let y0 = unit(i * 3 + 3) * span;
+        let y = rect.bottom() + 20.0 - ((y0 + now as f32 * speed) % span);
+        let sway = ((now as f32 * 0.4 + i as f32) * 0.9).sin() * 6.0;
+        let size = 0.8 + unit(i * 7) * 1.4;
+        let alpha = (18.0 + unit(i * 11) * 40.0) as u8;
+        painter.circle_filled(Pos2::new(x + sway, y), size, theme::tint(tone, alpha));
     }
 }
 
-fn medallion(
-    painter: &egui::Painter,
+// ----------------------------------------------------------------- text
+
+pub fn text(
+    painter: &Painter,
+    pos: Pos2,
+    align: Align2,
+    s: &str,
+    font: FontId,
+    color: Color32,
+) -> Rect {
+    painter.text(pos, align, s, font, color)
+}
+
+/// Wrapped text whose top-left is `pos`. Returns the rect it filled.
+pub fn para(
+    painter: &Painter,
+    pos: Pos2,
+    width: f32,
+    s: &str,
+    font: FontId,
+    color: Color32,
+) -> Rect {
+    let galley = painter.layout(s.to_string(), font, color, width.max(10.0));
+    let rect = Rect::from_min_size(pos, galley.size());
+    painter.galley(pos, galley, color);
+    rect
+}
+
+/// Wrapped text centred on `center_x`, top at `top`.
+pub fn para_centered(
+    painter: &Painter,
+    center_x: f32,
+    top: f32,
+    width: f32,
+    s: &str,
+    font: FontId,
+    color: Color32,
+) -> Rect {
+    let mut job = egui::text::LayoutJob::simple(s.to_string(), font, color, width.max(10.0));
+    job.halign = egui::Align::Center;
+    let galley = painter.layout_job(job);
+    let size = galley.size();
+    let pos = Pos2::new(center_x, top);
+    painter.galley(pos, galley, color);
+    Rect::from_center_size(Pos2::new(center_x, top + size.y * 0.5), size)
+}
+
+pub fn measure(painter: &Painter, s: &str, font: FontId) -> Vec2 {
+    painter
+        .layout_no_wrap(s.to_string(), font, Color32::WHITE)
+        .size()
+}
+
+/// The largest size (down to `min`) at which `s` fits in `width` on one line.
+pub fn fit(
+    painter: &Painter,
+    s: &str,
+    width: f32,
+    max: f32,
+    min: f32,
+    make: fn(f32) -> FontId,
+) -> f32 {
+    let mut size = max;
+    while size > min && measure(painter, s, make(size)).x > width {
+        size -= 1.0;
+    }
+    size
+}
+
+// --------------------------------------------------------------- buttons
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Primary,
+    Secondary,
+    Ghost,
+}
+
+fn heat(ui: &Ui, id: Id, on: bool) -> f32 {
+    let reduced = ui.style().animation_time <= 0.0;
+    ui.ctx()
+        .animate_bool_with_time(id, on, if reduced { 0.0 } else { 0.14 })
+}
+
+/// A button in an exact rect. Hover lifts it; press settles it.
+pub fn button_at(
+    ui: &mut Ui,
+    pal: &Palette,
+    rect: Rect,
+    id: Id,
+    label: &str,
+    icon: Option<Icon>,
+    tone: Tone,
+) -> Response {
+    let resp = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let hot = heat(ui, id.with("hot"), resp.hovered() || resp.has_focus());
+    let down = resp.is_pointer_button_down_on();
+    let rect = if down {
+        rect.shrink(1.0)
+    } else {
+        rect.translate(Vec2::new(0.0, -hot))
+    };
+    let radius = (rect.height() * 0.5).min(14.0);
+    let painter = ui.painter();
+    let font = button_font(ui.ctx(), rect.height());
+    let (ink, _) = match tone {
+        Tone::Primary => {
+            shadow(
+                painter,
+                rect,
+                radius,
+                24.0 + hot * 18.0,
+                6.0,
+                theme::tint(pal.ember, (70.0 + hot * 70.0) as u8),
+            );
+            let (top, bottom) = if down {
+                (pal.ember, pal.ember_lo)
+            } else {
+                (
+                    theme::mix(pal.ember_hi, Color32::WHITE, hot * 0.08),
+                    pal.ember_lo,
+                )
+            };
+            gradient_rect(painter, rect, radius, top, bottom);
+            fade_line(
+                painter,
+                Pos2::new(rect.left() + radius, rect.top() + 1.0),
+                Pos2::new(rect.right() - radius, rect.top() + 1.0),
+                theme::tint(Color32::WHITE, 110),
+                1.0,
+            );
+            (pal.on_ember, ())
+        }
+        Tone::Secondary => {
+            shadow(painter, rect, radius, 14.0 + hot * 8.0, 4.0, pal.shadow);
+            let top = theme::mix(pal.panel_hi, pal.gold, 0.05 + hot * 0.07);
+            gradient_rect(painter, rect, radius, top, pal.panel);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius as u8),
+                pen(1.0, theme::tint(pal.gold, (60.0 + hot * 90.0) as u8)),
+                StrokeKind::Inside,
+            );
+            (pal.text, ())
+        }
+        Tone::Ghost => {
+            if hot > 0.01 {
+                painter.rect_filled(
+                    rect,
+                    CornerRadius::same(radius as u8),
+                    theme::tint(pal.panel_hi, (170.0 * hot) as u8),
+                );
+            }
+            (theme::mix(pal.muted, pal.text, hot), ())
+        }
+    };
+    let label_size = measure(painter, label, font.clone());
+    let icon_size = (rect.height() * 0.42).clamp(14.0, 22.0);
+    let gap = if icon.is_some() && !label.is_empty() {
+        10.0
+    } else {
+        0.0
+    };
+    let total = label_size.x + if icon.is_some() { icon_size + gap } else { 0.0 };
+    let mut x = rect.center().x - total * 0.5;
+    if let Some(icon) = icon {
+        paint_icon(
+            painter,
+            Rect::from_center_size(
+                Pos2::new(x + icon_size * 0.5, rect.center().y),
+                Vec2::splat(icon_size),
+            ),
+            icon,
+            ink,
+        );
+        x += icon_size + gap;
+    }
+    if !label.is_empty() {
+        painter.text(
+            Pos2::new(x, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            font,
+            ink,
+        );
+    }
+    resp
+}
+
+fn button_font(ctx: &egui::Context, height: f32) -> FontId {
+    if height >= 52.0 {
+        theme::display(theme::scale(ctx.content_rect().width(), 18.0, 21.0))
+    } else {
+        theme::strong(if height >= 40.0 { 16.0 } else { 15.0 })
+    }
+}
+
+/// How wide [`button_at`] needs to be for `label` at `height`.
+pub fn button_width(painter: &Painter, label: &str, icon: bool, height: f32) -> f32 {
+    let font = button_font(painter.ctx(), height);
+    let icon_w = if icon {
+        (height * 0.42).clamp(14.0, 22.0) + 10.0
+    } else {
+        0.0
+    };
+    measure(painter, label, font).x + icon_w + height.max(32.0) * 0.9
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Round {
+    /// Ready and doing its job (mic open, sound on).
+    Plain,
+    /// Switched off by you (muted, deafened). Shown in red with a slash.
+    Off,
+    /// Lit by an action in progress (push to talk held, tray open).
+    Lit,
+    /// Leaves the call.
+    Leave,
+}
+
+/// A round control for the call dock.
+pub fn round_button(
+    ui: &mut Ui,
+    pal: &Palette,
     center: Pos2,
     radius: f32,
-    kind: u8,
-    ink: Color32,
+    id: Id,
+    icon: Icon,
+    state: Round,
+) -> Response {
+    let rect = Rect::from_center_size(center, Vec2::splat(radius * 2.0));
+    let resp = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let hot = heat(ui, id.with("hot"), resp.hovered());
+    let down = resp.is_pointer_button_down_on();
+    let r = if down {
+        radius - 1.5
+    } else {
+        radius + hot * 1.5
+    };
+    let painter = ui.painter();
+    let (fill_top, fill_bottom, ring, ink, halo) = match state {
+        Round::Plain => (
+            theme::mix(pal.panel_hi, pal.gold, 0.06 + hot * 0.08),
+            pal.panel,
+            theme::tint(pal.gold, (50.0 + hot * 80.0) as u8),
+            pal.text,
+            pal.shadow,
+        ),
+        Round::Off => (
+            theme::mix(pal.panel_hi, pal.danger, 0.32 + hot * 0.1),
+            theme::mix(pal.panel, pal.danger, 0.18),
+            theme::tint(pal.danger, 200),
+            theme::mix(pal.danger, Color32::WHITE, 0.25),
+            theme::tint(pal.danger, 70),
+        ),
+        Round::Lit => (
+            pal.ember_hi,
+            pal.ember_lo,
+            theme::tint(pal.ember_hi, 220),
+            pal.on_ember,
+            theme::tint(pal.ember, 120),
+        ),
+        Round::Leave => (
+            theme::mix(pal.danger, Color32::WHITE, 0.1 + hot * 0.08),
+            theme::mix(pal.danger, Color32::BLACK, 0.22),
+            theme::tint(pal.danger, 220),
+            Color32::from_rgb(255, 246, 240),
+            theme::tint(pal.danger, 90),
+        ),
+    };
+    let disc = Rect::from_center_size(center, Vec2::splat(r * 2.0));
+    shadow(painter, disc, r, 18.0 + hot * 10.0, 5.0, halo);
+    gradient_rect(painter, disc, r, fill_top, fill_bottom);
+    painter.circle_stroke(center, r - 0.5, pen(1.0, ring));
+    let size = r * 0.95;
+    paint_icon(
+        painter,
+        Rect::from_center_size(center, Vec2::splat(size)),
+        icon,
+        ink,
+    );
+    resp
+}
+
+/// A quiet square icon button for bars (settings, close).
+pub fn icon_button(
+    ui: &mut Ui,
     pal: &Palette,
-) {
-    painter.circle_filled(center, radius + 6.0, theme::tint(ink, 50));
-    painter.circle_filled(center, radius, pal.bg_deep);
-    painter.circle_stroke(center, radius, pen(2.0, ink));
-    painter.circle_stroke(center, radius * 0.82, pen(1.0, pal.gold_dim));
-    let tile = radius / 0.36;
-    let rect = Rect::from_center_size(center, Vec2::splat(tile));
-    sigil::paint(painter, rect, kind, ink);
-}
-
-fn polar(center: Pos2, radius: f32, turns: f32) -> Pos2 {
-    let a = turns * std::f32::consts::TAU;
-    center + Vec2::new(a.cos(), a.sin()) * radius
-}
-
-fn heat(ui: &Ui, resp: &Response) -> f32 {
-    let reduced = ui.style().animation_time <= 0.0;
-    let time = if reduced { 0.0 } else { 0.12 };
-    ui.ctx()
-        .animate_bool_with_time(resp.id, resp.hovered(), time)
-}
-
-fn hover(resp: Response, tip: &str) -> Response {
+    rect: Rect,
+    id: Id,
+    icon: Icon,
+    tip: &str,
+) -> Response {
+    let resp = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let hot = heat(ui, id.with("hot"), resp.hovered());
+    let painter = ui.painter();
+    if hot > 0.01 {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(10),
+            theme::tint(pal.panel_hi, (190.0 * hot) as u8),
+        );
+    }
+    paint_icon(
+        painter,
+        Rect::from_center_size(rect.center(), Vec2::splat(rect.height() * 0.5)),
+        icon,
+        theme::mix(pal.muted, pal.gold, hot),
+    );
     if tip.is_empty() {
         resp
     } else {
@@ -972,88 +632,888 @@ fn hover(resp: Response, tip: &str) -> Response {
     }
 }
 
-fn paint_mark(painter: &egui::Painter, rect: Rect, mark: Mark, color: Color32) {
-    let c = rect.center();
-    let s = pen(2.2, color);
-    match mark {
-        Mark::Mic | Mark::MicOff => {
-            let body = Rect::from_center_size(c + Vec2::new(0.0, -4.0), Vec2::new(10.0, 16.0));
-            painter.rect_stroke(body, CornerRadius::same(4), s, StrokeKind::Inside);
-            painter.line_segment([c + Vec2::new(-8.0, 2.0), c + Vec2::new(-8.0, 6.0)], s);
-            painter.line_segment([c + Vec2::new(8.0, 2.0), c + Vec2::new(8.0, 6.0)], s);
-            painter.line_segment([c + Vec2::new(-8.0, 6.0), c + Vec2::new(8.0, 6.0)], s);
-            painter.line_segment([c + Vec2::new(0.0, 6.0), c + Vec2::new(0.0, 12.0)], s);
-            if matches!(mark, Mark::MicOff) {
+/// The encryption lock. Small, gold, and always in the same corner.
+pub fn lock_badge(
+    ui: &mut Ui,
+    pal: &Palette,
+    right_center: Pos2,
+    label: &str,
+    open: bool,
+) -> Response {
+    let font = theme::strong(14.0);
+    let w = measure(ui.painter(), label, font.clone()).x + 48.0;
+    let rect = Rect::from_min_size(
+        Pos2::new(right_center.x - w, right_center.y - 17.0),
+        Vec2::new(w, 34.0),
+    );
+    let id = ui.id().with("lock-badge");
+    let resp = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let hot = heat(ui, id.with("hot"), resp.hovered() || open);
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(17),
+        theme::tint(pal.gold, (18.0 + hot * 22.0) as u8),
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(17),
+        pen(1.0, theme::tint(pal.gold, (60.0 + hot * 80.0) as u8)),
+        StrokeKind::Inside,
+    );
+    paint_icon(
+        painter,
+        Rect::from_center_size(
+            Pos2::new(rect.left() + 21.0, rect.center().y),
+            Vec2::splat(17.0),
+        ),
+        Icon::Lock,
+        pal.gold,
+    );
+    painter.text(
+        Pos2::new(rect.left() + 36.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        pal.gold,
+    );
+    resp
+}
+
+/// A small rounded label.
+pub fn chip(
+    painter: &Painter,
+    left_center: Pos2,
+    label: &str,
+    color: Color32,
+    pal: &Palette,
+) -> Rect {
+    let font = theme::strong(12.0);
+    let size = measure(painter, label, font.clone());
+    let rect = Rect::from_min_size(
+        Pos2::new(left_center.x, left_center.y - 10.0),
+        Vec2::new(size.x + 16.0, 20.0),
+    );
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(10),
+        theme::tint(color, if pal.obsidian { 34 } else { 40 }),
+    );
+    painter.text(rect.center(), Align2::CENTER_CENTER, label, font, color);
+    rect
+}
+
+/// An on/off switch with a label to its left, filling `rect`.
+pub fn switch(
+    ui: &mut Ui,
+    pal: &Palette,
+    rect: Rect,
+    id: Id,
+    on: &mut bool,
+    label: &str,
+    detail: &str,
+) -> Response {
+    let mut resp = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = heat(ui, id.with("knob"), *on);
+    let hot = heat(ui, id.with("hot"), resp.hovered());
+    let painter = ui.painter();
+    let track = Rect::from_center_size(
+        Pos2::new(rect.right() - 24.0, rect.center().y),
+        Vec2::new(44.0, 24.0),
+    );
+    let off_fill = theme::tint(pal.bg_deep, 200);
+    gradient_rect(
+        painter,
+        track,
+        12.0,
+        lerp_color(off_fill, pal.ember_hi, t),
+        lerp_color(off_fill, pal.ember_lo, t),
+    );
+    painter.rect_stroke(
+        track,
+        CornerRadius::same(12),
+        pen(1.0, theme::tint(pal.gold, (50.0 + hot * 70.0) as u8)),
+        StrokeKind::Inside,
+    );
+    let knob = Pos2::new(track.left() + 12.0 + t * 20.0, track.center().y);
+    painter.circle_filled(
+        knob + Vec2::new(0.0, 1.0),
+        9.0,
+        theme::tint(Color32::BLACK, 80),
+    );
+    painter.circle_filled(knob, 9.0, theme::mix(pal.text, Color32::WHITE, 0.3));
+    let text_w = rect.width() - 70.0;
+    if detail.is_empty() {
+        painter.text(
+            Pos2::new(rect.left(), rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            theme::strong(15.0),
+            pal.text,
+        );
+    } else {
+        painter.text(
+            Pos2::new(rect.left(), rect.center().y - 10.0),
+            Align2::LEFT_CENTER,
+            label,
+            theme::strong(15.0),
+            pal.text,
+        );
+        let galley = painter.layout(detail.to_string(), theme::ui_font(13.5), pal.faint, text_w);
+        painter.galley(
+            Pos2::new(rect.left(), rect.center().y + 1.0),
+            galley,
+            pal.faint,
+        );
+    }
+    resp
+}
+
+/// Pick one of a few words. Returns the newly picked index.
+pub fn segmented(
+    ui: &mut Ui,
+    pal: &Palette,
+    rect: Rect,
+    id: Id,
+    options: &[&str],
+    selected: usize,
+) -> Option<usize> {
+    let painter = ui.painter().clone();
+    well(&painter, rect, pal, 12.0);
+    let n = options.len().max(1) as f32;
+    let w = rect.width() / n;
+    let reduced = ui.style().animation_time <= 0.0;
+    let x = ui.ctx().animate_value_with_time(
+        id.with("slide"),
+        selected as f32,
+        if reduced { 0.0 } else { 0.18 },
+    );
+    let pill = Rect::from_min_size(
+        Pos2::new(rect.left() + 3.0 + x * w, rect.top() + 3.0),
+        Vec2::new(w - 6.0, rect.height() - 6.0),
+    );
+    shadow(&painter, pill, 9.0, 10.0, 2.0, pal.shadow);
+    gradient_rect(
+        &painter,
+        pill,
+        9.0,
+        theme::mix(pal.panel_hi, pal.gold, 0.1),
+        pal.panel_hi,
+    );
+    painter.rect_stroke(
+        pill,
+        CornerRadius::same(9),
+        pen(1.0, theme::tint(pal.gold, 90)),
+        StrokeKind::Inside,
+    );
+    let mut picked = None;
+    for (i, label) in options.iter().enumerate() {
+        let cell = Rect::from_min_size(
+            Pos2::new(rect.left() + i as f32 * w, rect.top()),
+            Vec2::new(w, rect.height()),
+        );
+        let resp = ui
+            .interact(cell, id.with(i), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if resp.clicked() && i != selected {
+            picked = Some(i);
+        }
+        let color = if i == selected {
+            pal.text
+        } else if resp.hovered() {
+            theme::mix(pal.muted, pal.text, 0.5)
+        } else {
+            pal.muted
+        };
+        painter.text(
+            cell.center(),
+            Align2::CENTER_CENTER,
+            *label,
+            theme::strong(14.5),
+            color,
+        );
+    }
+    picked
+}
+
+// ----------------------------------------------------------- portraits
+
+/// A character's round seal: lit stone, a gold rim, and their sigil in ink.
+pub fn medallion(painter: &Painter, center: Pos2, r: f32, kind: u8, rgb: [u8; 3], pal: &Palette) {
+    let ink = theme::ink(rgb);
+    let bright = theme::ink_glow(rgb, pal);
+    painter.circle_filled(
+        center + Vec2::new(0.0, r * 0.1),
+        r * 1.04,
+        theme::tint(Color32::BLACK, if pal.obsidian { 110 } else { 40 }),
+    );
+    let disc = Rect::from_center_size(center, Vec2::splat(r * 2.0));
+    let (top, bottom) = if pal.obsidian {
+        (
+            theme::mix(pal.panel_hi, ink, 0.45),
+            theme::mix(pal.bg_deep, ink, 0.12),
+        )
+    } else {
+        (
+            theme::mix(pal.panel_hi, ink, 0.18),
+            theme::mix(pal.bg_deep, ink, 0.3),
+        )
+    };
+    gradient_rect(painter, disc, r, top, bottom);
+    glow(
+        painter,
+        center - Vec2::new(r * 0.2, r * 0.3),
+        r * 0.85,
+        theme::tint(bright, if pal.obsidian { 46 } else { 30 }),
+    );
+    painter.circle_stroke(
+        center,
+        r - 0.5,
+        pen(
+            (r * 0.05).clamp(1.5, 3.0),
+            theme::mix(pal.gold_dim, pal.gold, 0.5),
+        ),
+    );
+    painter.circle_stroke(center, r * 0.86, pen(1.0, theme::tint(bright, 70)));
+    sigil::paint(
+        painter,
+        Rect::from_center_size(center, Vec2::splat(r * 1.5)),
+        kind,
+        bright,
+    );
+}
+
+/// Light around someone who is speaking. `level` 0..1. Without a clock
+/// the rings hold still.
+pub fn aura(
+    painter: &Painter,
+    center: Pos2,
+    r: f32,
+    level: f32,
+    rgb: [u8; 3],
+    pal: &Palette,
+    clock: Option<f64>,
+) {
+    let level = level.clamp(0.0, 1.0);
+    if level < 0.02 {
+        return;
+    }
+    let bright = theme::ink_glow(rgb, pal);
+    let warm = theme::mix(pal.ember_hi, bright, 0.35);
+    let breathe = clock.map_or(0.5, |now| 0.5 + 0.5 * ((now * 5.2).sin() as f32));
+    glow(
+        painter,
+        center,
+        r * (1.7 + 0.35 * level),
+        theme::tint(warm, (40.0 + 120.0 * level) as u8),
+    );
+    painter.circle_stroke(
+        center,
+        r + 4.0 + 3.0 * level * breathe,
+        pen(2.5, theme::tint(pal.ember_hi, (90.0 + 160.0 * level) as u8)),
+    );
+    painter.circle_stroke(
+        center,
+        r + 10.0 + 6.0 * level * breathe,
+        pen(1.5, theme::tint(warm, (40.0 + 80.0 * level) as u8)),
+    );
+}
+
+pub struct Seat<'a> {
+    pub name: &'a str,
+    pub line: &'a str,
+    pub level: u32,
+    pub sigil: u8,
+    pub ink: [u8; 3],
+    /// Smoothed 0..1 voice level.
+    pub voice: f32,
+    pub me: bool,
+    pub muted: bool,
+    pub joining: bool,
+}
+
+/// One person at the table, drawn into `rect`.
+pub fn seat_card(
+    painter: &Painter,
+    pal: &Palette,
+    rect: Rect,
+    seat: &Seat<'_>,
+    now: f64,
+    reduced: bool,
+) {
+    let speaking = !seat.muted && seat.voice > 0.12;
+    let level = if seat.muted {
+        0.0
+    } else {
+        ((seat.voice - 0.06) / 0.5).clamp(0.0, 1.0)
+    };
+    if speaking {
+        shadow(
+            painter,
+            rect,
+            20.0,
+            34.0,
+            0.0,
+            theme::tint(pal.ember, (60.0 * level + 20.0) as u8),
+        );
+    }
+    surface(painter, rect, pal, 20.0, if speaking { 0.6 } else { 0.0 });
+    if speaking {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(20),
+            pen(1.5, theme::tint(pal.ember_hi, (80.0 + 140.0 * level) as u8)),
+            StrokeKind::Inside,
+        );
+    }
+    let r = (rect.width() * 0.27).min(rect.height() * 0.24).max(22.0);
+    let center = Pos2::new(rect.center().x, rect.top() + rect.height() * 0.42);
+    aura(
+        painter,
+        center,
+        r,
+        level,
+        seat.ink,
+        pal,
+        (!reduced).then_some(now),
+    );
+    medallion(painter, center, r, seat.sigil, seat.ink, pal);
+    if seat.me && seat.muted {
+        let badge = center + Vec2::new(r * 0.72, r * 0.72);
+        let br = (r * 0.3).clamp(11.0, 18.0);
+        painter.circle_filled(badge, br + 2.0, pal.bg_deep);
+        painter.circle_filled(badge, br, theme::mix(pal.panel, pal.danger, 0.4));
+        paint_icon(
+            painter,
+            Rect::from_center_size(badge, Vec2::splat(br * 1.3)),
+            Icon::MicOff,
+            Color32::from_rgb(255, 236, 228),
+        );
+    }
+    if seat.me {
+        chip(
+            painter,
+            Pos2::new(rect.left() + 14.0, rect.top() + 22.0),
+            "YOU",
+            pal.gold,
+            pal,
+        );
+    }
+    let name_size = (rect.width() * 0.095).clamp(16.0, 26.0);
+    let name_y = center.y + r + 14.0 + name_size * 0.6;
+    let shown = fit_name(painter, seat.name, rect.width() - 24.0, name_size);
+    painter.text(
+        Pos2::new(rect.center().x, name_y),
+        Align2::CENTER_CENTER,
+        &shown,
+        theme::display(name_size),
+        if speaking {
+            theme::mix(pal.text, pal.ember_hi, 0.35)
+        } else {
+            pal.text
+        },
+    );
+    let sub_size = (rect.width() * 0.06).clamp(13.0, 15.5);
+    let sub = if seat.joining {
+        "Pulling up a chair…".to_string()
+    } else if seat.level == 0 {
+        if seat.line.is_empty() {
+            "Just a voice for now".to_string()
+        } else {
+            seat.line.to_string()
+        }
+    } else if seat.line.is_empty() {
+        format!("Level {}", seat.level)
+    } else {
+        format!("{}  ·  Lv {}", seat.line, seat.level)
+    };
+    painter.text(
+        Pos2::new(rect.center().x, name_y + name_size * 0.6 + 12.0),
+        Align2::CENTER_CENTER,
+        sub,
+        theme::ui_font(sub_size),
+        if seat.joining { pal.faint } else { pal.muted },
+    );
+}
+
+fn fit_name(painter: &Painter, name: &str, width: f32, size: f32) -> String {
+    let font = theme::display(size);
+    if measure(painter, name, font.clone()).x <= width {
+        return name.to_string();
+    }
+    let mut out: String = name.to_string();
+    while out.chars().count() > 2 {
+        out.pop();
+        let tried = format!("{}…", out.trim_end());
+        if measure(painter, &tried, font.clone()).x <= width {
+            return tried;
+        }
+    }
+    out
+}
+
+/// A level track: gold that warms to ember at the tip.
+pub fn xp_bar(painter: &Painter, rect: Rect, frac: f32, pal: &Palette) {
+    let r = rect.height() * 0.5;
+    well(painter, rect, pal, r);
+    let mut fill = rect;
+    fill.set_width((rect.width() * frac.clamp(0.0, 1.0)).max(rect.height()));
+    if frac > 0.0 {
+        shadow(painter, fill, r, 12.0, 0.0, theme::tint(pal.ember, 70));
+        gradient_rect(
+            painter,
+            fill,
+            r,
+            pal.gold,
+            theme::mix(pal.gold, pal.ember, 0.55),
+        );
+        glow(
+            painter,
+            Pos2::new(fill.right() - r, fill.center().y),
+            r * 3.0,
+            theme::tint(pal.ember_hi, 120),
+        );
+    }
+}
+
+/// Rotating rune rings, for "waiting" pages. A medallion sits in the middle.
+pub fn ward(painter: &Painter, center: Pos2, r: f32, pal: &Palette, now: f64, reduced: bool) {
+    let t = if reduced { 0.0 } else { now as f32 };
+    glow(
+        painter,
+        center,
+        r * 2.6,
+        theme::tint(pal.glow, if pal.obsidian { 54 } else { 40 }),
+    );
+    if !reduced {
+        for k in 0..2 {
+            let phase = ((t * 0.45 + k as f32 * 0.5) % 1.0).clamp(0.0, 1.0);
+            let rr = r * (1.08 + phase * 0.9);
+            painter.circle_stroke(
+                center,
+                rr,
+                pen(
+                    1.5,
+                    theme::tint(pal.ember_hi, ((1.0 - phase) * 120.0) as u8),
+                ),
+            );
+        }
+    }
+    let ring = r * 1.28;
+    painter.circle_stroke(center, ring, pen(1.0, theme::tint(pal.gold, 80)));
+    let ticks = 36;
+    for i in 0..ticks {
+        let a = i as f32 / ticks as f32 * TAU + t * 0.12;
+        let long = i % 3 == 0;
+        let inner = ring - if long { 7.0 } else { 3.5 };
+        let p0 = center + Vec2::new(a.cos(), a.sin()) * inner;
+        let p1 = center + Vec2::new(a.cos(), a.sin()) * ring;
+        painter.line_segment(
+            [p0, p1],
+            pen(1.2, theme::tint(pal.gold, if long { 150 } else { 80 })),
+        );
+    }
+    let outer = r * 1.52;
+    for i in 0..6 {
+        let a0 = i as f32 / 6.0 * TAU - t * 0.2;
+        arc(
+            painter,
+            center,
+            outer,
+            a0,
+            a0 + TAU / 6.0 * 0.62,
+            pen(1.5, theme::tint(pal.gold, 110)),
+        );
+    }
+}
+
+fn arc(painter: &Painter, center: Pos2, r: f32, a0: f32, a1: f32, stroke: Stroke) {
+    let n = (((a1 - a0).abs() * r / 4.0) as usize).clamp(6, 96);
+    let points: Vec<Pos2> = (0..=n)
+        .map(|i| {
+            let a = a0 + (a1 - a0) * i as f32 / n as f32;
+            center + Vec2::new(a.cos(), a.sin()) * r
+        })
+        .collect();
+    painter.add(Shape::line(points, stroke));
+}
+
+// ---------------------------------------------------------------- dice
+
+pub fn dice_overlay(
+    painter: &Painter,
+    rect: Rect,
+    pal: &Palette,
+    sides: u32,
+    face: u32,
+    age: f32,
+    reduced: bool,
+) {
+    let settle = theme::die_settle(age, reduced);
+    let fade_out = if reduced {
+        1.0
+    } else {
+        (1.0 - ((age - 2.3) / 0.5)).clamp(0.0, 1.0)
+    };
+    let a = settle.min(0.4) / 0.4 * fade_out;
+    painter.rect_filled(
+        rect,
+        CornerRadius::ZERO,
+        theme::tint(Color32::BLACK, (150.0 * a) as u8),
+    );
+    let flair = theme::flair(sides, face);
+    let center = rect.center() - Vec2::new(0.0, 20.0);
+    let burst = match flair {
+        Flair::Crit => pal.gold,
+        Flair::Fumble => pal.danger,
+        Flair::None => pal.ember,
+    };
+    glow(
+        painter,
+        center,
+        220.0 * (0.6 + settle * 0.4),
+        theme::tint(burst, (110.0 * a) as u8),
+    );
+    let spin = if settle >= 1.0 {
+        0.0
+    } else {
+        (1.0 - settle).powi(2) * 9.0
+    };
+    let pop = if settle > 0.72 {
+        let k = ((settle - 0.72) / 0.28).clamp(0.0, 1.0);
+        1.0 + (1.0 - k) * 0.16 * (k * 4.0).sin().abs()
+    } else {
+        1.0
+    };
+    let r = (rect.height().min(rect.width()) * 0.15).clamp(78.0, 124.0) * pop;
+    let hex: Vec<Pos2> = (0..6)
+        .map(|i| {
+            let ang = (i as f32 / 6.0 + spin) * TAU - PI / 2.0;
+            center + Vec2::new(ang.cos(), ang.sin()) * r
+        })
+        .collect();
+    let alpha = |c: Color32| c.gamma_multiply(fade_out);
+    painter.add(Shape::convex_polygon(
+        hex.clone(),
+        alpha(pal.bg_deep),
+        pen(3.0, alpha(pal.gold)),
+    ));
+    let tri: Vec<Pos2> = (0..3)
+        .map(|i| {
+            let ang = (i as f32 / 3.0 + spin) * TAU - PI / 2.0;
+            center + Vec2::new(ang.cos(), ang.sin()) * r * 0.66
+        })
+        .collect();
+    painter.add(Shape::closed_line(
+        tri.clone(),
+        pen(1.5, alpha(theme::tint(pal.ember, 200))),
+    ));
+    for (i, p) in tri.iter().enumerate() {
+        painter.line_segment(
+            [*p, hex[i * 2]],
+            pen(1.0, alpha(theme::tint(pal.gold, 120))),
+        );
+    }
+    if settle > 0.45 {
+        painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            face.to_string(),
+            theme::display(r * 0.62),
+            alpha(pal.text),
+        );
+    }
+    if settle > 0.66 {
+        let (word, color) = match flair {
+            Flair::Crit => ("Critical!", pal.gold),
+            Flair::Fumble => ("Fumble", pal.danger),
+            Flair::None => ("", pal.text),
+        };
+        painter.text(
+            Pos2::new(center.x, center.y + r + 34.0),
+            Align2::CENTER_CENTER,
+            format!("Rolled a d{sides}"),
+            theme::strong(18.0),
+            alpha(pal.muted),
+        );
+        if !word.is_empty() {
+            painter.text(
+                Pos2::new(center.x, center.y + r + 66.0),
+                Align2::CENTER_CENTER,
+                word,
+                theme::display(28.0),
+                alpha(color),
+            );
+        }
+    }
+}
+
+// --------------------------------------------------------------- icons
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Mic,
+    MicOff,
+    Headphones,
+    HeadphonesOff,
+    Leave,
+    Dice,
+    File,
+    Star,
+    Gear,
+    Lock,
+    Copy,
+    Paste,
+    Spark,
+    Check,
+    Edit,
+    Back,
+    Chevron,
+    Close,
+    Satchel,
+    People,
+    Shield,
+    Folder,
+    Hold,
+}
+
+/// Draw an icon on a 24-unit grid scaled into `rect`. One stroke weight for
+/// every icon, so the set reads as a family.
+pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
+    let s = rect.width().min(rect.height()) / 24.0;
+    let o = rect.center() - Vec2::splat(12.0 * s);
+    let p = |x: f32, y: f32| o + Vec2::new(x * s, y * s);
+    let w = (1.9 * s).clamp(1.3, 3.2);
+    let st = pen(w, color);
+    let line = |pts: &[(f32, f32)]| {
+        painter.add(Shape::line(pts.iter().map(|&(x, y)| p(x, y)).collect(), st));
+    };
+    let closed = |pts: &[(f32, f32)]| {
+        painter.add(Shape::closed_line(
+            pts.iter().map(|&(x, y)| p(x, y)).collect(),
+            st,
+        ));
+    };
+    let ring =
+        |cx: f32, cy: f32, r: f32, a0: f32, a1: f32| arc(painter, p(cx, cy), r * s, a0, a1, st);
+    let rrect = |x0: f32, y0: f32, x1: f32, y1: f32, r: f32| {
+        painter.rect_stroke(
+            Rect::from_min_max(p(x0, y0), p(x1, y1)),
+            CornerRadius::same((r * s) as u8),
+            st,
+            StrokeKind::Middle,
+        );
+    };
+    let slash = || {
+        painter.line_segment([p(4.0, 3.5), p(20.0, 20.5)], pen(w * 1.05, color));
+    };
+    match icon {
+        Icon::Mic | Icon::MicOff => {
+            rrect(9.0, 3.0, 15.0, 14.5, 3.0);
+            ring(12.0, 11.0, 6.5, 0.0, PI);
+            line(&[(12.0, 17.5), (12.0, 21.0)]);
+            line(&[(8.5, 21.0), (15.5, 21.0)]);
+            if icon == Icon::MicOff {
+                slash();
+            }
+        }
+        Icon::Headphones | Icon::HeadphonesOff => {
+            ring(12.0, 13.0, 8.0, PI, TAU);
+            line(&[(4.0, 13.0), (4.0, 17.0)]);
+            line(&[(20.0, 13.0), (20.0, 17.0)]);
+            rrect(4.0, 13.5, 8.0, 20.5, 2.0);
+            rrect(16.0, 13.5, 20.0, 20.5, 2.0);
+            if icon == Icon::HeadphonesOff {
+                slash();
+            }
+        }
+        Icon::Leave => {
+            line(&[(13.0, 4.0), (5.5, 4.0), (5.5, 20.0), (13.0, 20.0)]);
+            line(&[(10.0, 12.0), (20.5, 12.0)]);
+            line(&[(16.5, 8.0), (20.5, 12.0), (16.5, 16.0)]);
+        }
+        Icon::Dice => {
+            let hex: Vec<(f32, f32)> = (0..6)
+                .map(|i| {
+                    let a = i as f32 / 6.0 * TAU - PI / 2.0;
+                    (12.0 + a.cos() * 9.0, 12.0 + a.sin() * 9.0)
+                })
+                .collect();
+            closed(&hex);
+            closed(&[(12.0, 6.5), (17.0, 15.0), (7.0, 15.0)]);
+            line(&[(12.0, 3.0), (12.0, 6.5)]);
+            line(&[(4.2, 16.5), (7.0, 15.0)]);
+            line(&[(19.8, 16.5), (17.0, 15.0)]);
+        }
+        Icon::File => {
+            closed(&[
+                (6.0, 3.0),
+                (14.0, 3.0),
+                (19.0, 8.0),
+                (19.0, 21.0),
+                (6.0, 21.0),
+            ]);
+            line(&[(14.0, 3.0), (14.0, 8.0), (19.0, 8.0)]);
+            line(&[(9.0, 13.0), (16.0, 13.0)]);
+            line(&[(9.0, 17.0), (14.0, 17.0)]);
+        }
+        Icon::Star => {
+            let pts: Vec<(f32, f32)> = (0..10)
+                .map(|i| {
+                    let a = i as f32 / 10.0 * TAU - PI / 2.0;
+                    let r = if i % 2 == 0 { 9.5 } else { 4.2 };
+                    (12.0 + a.cos() * r, 12.8 + a.sin() * r)
+                })
+                .collect();
+            closed(&pts);
+        }
+        Icon::Gear => {
+            painter.circle_stroke(p(12.0, 12.0), 3.2 * s, st);
+            painter.circle_stroke(p(12.0, 12.0), 6.6 * s, st);
+            for i in 0..8 {
+                let a = i as f32 / 8.0 * TAU;
+                let (c, sn) = (a.cos(), a.sin());
                 painter.line_segment(
                     [
-                        rect.left_bottom() + Vec2::new(4.0, -4.0),
-                        rect.right_top() + Vec2::new(-4.0, 4.0),
+                        p(12.0 + c * 6.6, 12.0 + sn * 6.6),
+                        p(12.0 + c * 9.6, 12.0 + sn * 9.6),
                     ],
-                    pen(2.4, color),
+                    pen(w * 1.5, color),
                 );
             }
         }
-        Mark::Hear | Mark::Deaf => {
-            painter.line_segment([c + Vec2::new(-8.0, -2.0), c + Vec2::new(-2.0, -2.0)], s);
-            painter.line_segment([c + Vec2::new(-2.0, -8.0), c + Vec2::new(-2.0, 8.0)], s);
-            painter.line_segment([c + Vec2::new(-2.0, -8.0), c + Vec2::new(4.0, -2.0)], s);
-            painter.line_segment([c + Vec2::new(4.0, -2.0), c + Vec2::new(4.0, 6.0)], s);
-            painter.line_segment([c + Vec2::new(-2.0, 8.0), c + Vec2::new(4.0, 6.0)], s);
-            if matches!(mark, Mark::Hear) {
-                painter.circle_stroke(c + Vec2::new(8.0, 0.0), 4.0, pen(1.6, color));
-                painter.circle_stroke(c + Vec2::new(8.0, 0.0), 8.0, pen(1.4, color));
-            } else {
-                painter.line_segment(
-                    [
-                        rect.left_bottom() + Vec2::new(4.0, -4.0),
-                        rect.right_top() + Vec2::new(-4.0, 4.0),
-                    ],
-                    pen(2.4, color),
-                );
-            }
+        Icon::Lock => {
+            rrect(5.0, 10.5, 19.0, 21.0, 2.5);
+            ring(12.0, 9.5, 4.5, PI, TAU);
+            line(&[(7.5, 9.5), (7.5, 10.5)]);
+            line(&[(16.5, 9.5), (16.5, 10.5)]);
+            painter.circle_filled(p(12.0, 15.2), 1.4 * s, color);
+            line(&[(12.0, 15.5), (12.0, 18.0)]);
         }
-        Mark::Echo => {
-            painter.circle_stroke(c, 4.0, s);
-            painter.circle_stroke(c, 9.0, pen(1.6, color));
-            painter.circle_stroke(c, 14.0, pen(1.3, color));
+        Icon::Copy => {
+            rrect(8.5, 8.5, 20.0, 20.0, 2.5);
+            line(&[
+                (15.5, 5.5),
+                (15.5, 4.0),
+                (4.0, 4.0),
+                (4.0, 15.5),
+                (5.5, 15.5),
+            ]);
         }
-        Mark::Noise => {
-            let pts = [
-                Vec2::new(-12.0, 4.0),
-                Vec2::new(-6.0, -8.0),
-                Vec2::new(-1.0, 8.0),
-                Vec2::new(5.0, -6.0),
-                Vec2::new(12.0, 3.0),
-            ];
-            for pair in pts.windows(2) {
-                painter.line_segment([c + pair[0], c + pair[1]], s);
-            }
+        Icon::Paste => {
+            rrect(5.0, 5.0, 19.0, 21.0, 2.5);
+            rrect(9.0, 3.0, 15.0, 7.0, 1.5);
+            line(&[(8.5, 12.0), (15.5, 12.0)]);
+            line(&[(8.5, 16.0), (13.5, 16.0)]);
         }
-        Mark::Gain => {
-            for (i, h) in [8.0, 14.0, 20.0].into_iter().enumerate() {
-                let x = -10.0 + i as f32 * 10.0;
-                painter.line_segment([c + Vec2::new(x, 8.0), c + Vec2::new(x, 8.0 - h)], s);
-            }
+        Icon::Spark => {
+            let fill = |pts: [(f32, f32); 4]| {
+                painter.add(Shape::convex_polygon(
+                    pts.iter().map(|&(x, y)| p(x, y)).collect(),
+                    color,
+                    Stroke::NONE,
+                ));
+            };
+            fill([(12.0, 2.0), (14.0, 12.0), (12.0, 22.0), (10.0, 12.0)]);
+            fill([(2.0, 12.0), (12.0, 10.0), (22.0, 12.0), (12.0, 14.0)]);
+            painter.circle_filled(p(19.0, 5.0), 1.5 * s, color);
+            painter.circle_filled(p(5.0, 19.5), 1.1 * s, color);
         }
-        Mark::Dice => {
-            let die = Rect::from_center_size(c, Vec2::splat(20.0));
-            painter.rect_stroke(die, CornerRadius::same(3), s, StrokeKind::Inside);
-            for offset in [Vec2::new(-5.0, -5.0), Vec2::ZERO, Vec2::new(5.0, 5.0)] {
-                painter.circle_filled(c + offset, 1.8, color);
-            }
+        Icon::Check => line(&[(5.0, 12.5), (10.0, 17.5), (19.0, 7.0)]),
+        Icon::Edit => {
+            closed(&[
+                (15.5, 4.5),
+                (19.5, 8.5),
+                (9.0, 19.0),
+                (4.5, 19.5),
+                (5.0, 15.0),
+            ]);
+            line(&[(13.0, 7.0), (17.0, 11.0)]);
         }
-        Mark::Talk => {
-            let key = Rect::from_center_size(c, Vec2::new(18.0, 14.0));
-            painter.rect_stroke(key, CornerRadius::same(2), s, StrokeKind::Inside);
-            painter.line_segment([c + Vec2::new(-4.0, 1.0), c + Vec2::new(4.0, 1.0)], s);
+        Icon::Back => line(&[(15.0, 5.0), (8.0, 12.0), (15.0, 19.0)]),
+        Icon::Chevron => line(&[(9.0, 5.0), (16.0, 12.0), (9.0, 19.0)]),
+        Icon::Close => {
+            line(&[(6.0, 6.0), (18.0, 18.0)]);
+            line(&[(18.0, 6.0), (6.0, 18.0)]);
         }
-        Mark::Leave => {
-            let door = Rect::from_center_size(c + Vec2::new(-2.0, 1.0), Vec2::new(14.0, 20.0));
-            painter.rect_stroke(door, CornerRadius::same(2), s, StrokeKind::Inside);
-            painter.circle_filled(c + Vec2::new(2.0, 2.0), 1.6, color);
-            painter.line_segment([c + Vec2::new(8.0, 0.0), c + Vec2::new(14.0, 0.0)], s);
-            painter.line_segment([c + Vec2::new(11.0, -3.0), c + Vec2::new(14.0, 0.0)], s);
-            painter.line_segment([c + Vec2::new(11.0, 3.0), c + Vec2::new(14.0, 0.0)], s);
+        Icon::Satchel => {
+            rrect(4.0, 9.0, 20.0, 21.0, 3.0);
+            ring(12.0, 9.0, 4.0, PI, TAU);
+            line(&[(4.0, 13.5), (20.0, 13.5)]);
+            rrect(10.5, 12.5, 13.5, 16.0, 1.0);
         }
+        Icon::People => {
+            painter.circle_stroke(p(9.0, 8.5), 3.5 * s, st);
+            ring(9.0, 20.5, 6.5, PI, TAU);
+            painter.circle_stroke(p(16.5, 9.5), 2.8 * s, st);
+            ring(17.0, 20.0, 5.0, PI * 1.25, TAU);
+        }
+        Icon::Shield => {
+            closed(&[
+                (12.0, 3.0),
+                (19.5, 6.0),
+                (19.0, 13.0),
+                (12.0, 21.0),
+                (5.0, 13.0),
+                (4.5, 6.0),
+            ]);
+            line(&[(8.5, 12.0), (11.0, 14.5), (15.5, 9.5)]);
+        }
+        Icon::Folder => {
+            closed(&[
+                (3.5, 6.0),
+                (9.5, 6.0),
+                (11.5, 8.5),
+                (20.5, 8.5),
+                (20.5, 19.5),
+                (3.5, 19.5),
+            ]);
+        }
+        Icon::Hold => {
+            rrect(3.5, 7.0, 20.5, 17.0, 3.0);
+            line(&[(8.0, 12.0), (16.0, 12.0)]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounded_outline_stays_on_the_rect_and_faces_out() {
+        let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(100.0, 40.0));
+        let pts = rounded_outline(rect, 12.0);
+        assert!(pts.len() >= 12);
+        for (p, n) in &pts {
+            assert!(rect.expand(0.01).contains(*p), "{p:?}");
+            assert!(
+                (*p - rect.center()).dot(*n) > 0.0,
+                "normal points inward at {p:?}"
+            );
+            assert!((n.length() - 1.0).abs() < 1e-3);
+        }
+        // A radius larger than the rect is clamped to a pill.
+        let pill = rounded_outline(rect, 500.0);
+        for (p, _) in &pill {
+            assert!(rect.expand(0.01).contains(*p));
+        }
+    }
+
+    #[test]
+    fn colours_blend_in_premultiplied_space() {
+        let a = Color32::from_rgba_premultiplied(0, 0, 0, 0);
+        let b = Color32::from_rgba_premultiplied(200, 100, 50, 200);
+        let mid = lerp_color(a, b, 0.5);
+        assert_eq!(mid, Color32::from_rgba_premultiplied(100, 50, 25, 100));
+        assert_eq!(lerp_color(a, b, 2.0), b);
     }
 }

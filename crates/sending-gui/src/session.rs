@@ -23,12 +23,30 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+/// One file on its way in or out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Transfer {
+    pub name: String,
+    pub outgoing: bool,
+    /// 0..1 of the bytes moved.
+    pub done: f32,
+    /// "Waiting for a yes", "12 MB of 40 MB", and so on.
+    pub words: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub screen: Screen,
     pub headline: String,
     pub detail: String,
+    /// Something the person should know (an old client, a broken mic).
     pub note: String,
+    /// Ports, addresses, and router replies. Shown only on request.
+    pub tech: String,
+    /// Who the call is with, as the party list names them.
+    pub with: String,
+    /// True when this computer holds the door and can let more people in.
+    pub hosting: bool,
     pub mic: f32,
     pub speaker: f32,
     pub people: Vec<PersonLevel>,
@@ -44,7 +62,7 @@ pub struct Snapshot {
     pub faces: Vec<state::Face>,
     pub chat: Vec<String>,
     pub offer: Option<Offer>,
-    pub transfers: Vec<String>,
+    pub transfers: Vec<Transfer>,
     /// Bumps when a chime should play. The window remembers the last value.
     pub chime: u64,
     pub chime_kind: Cue,
@@ -60,6 +78,9 @@ impl Default for Snapshot {
             headline: String::new(),
             detail: String::new(),
             note: String::new(),
+            tech: String::new(),
+            with: String::new(),
+            hosting: false,
             mic: 0.0,
             speaker: 0.0,
             people: Vec::new(),
@@ -84,6 +105,7 @@ impl Default for Snapshot {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JobIntent {
     Call { who: String },
     Wait { only: Option<String> },
@@ -108,14 +130,11 @@ enum Cmd {
     Mute(bool),
     Deafen(bool),
     Talk(bool),
-    Echo(bool),
-    Denoise(bool),
-    Agc(bool),
-    Ptt(bool),
     Say(String),
     Accept { leg: u8, id: u32 },
     Decline { leg: u8, id: u32 },
     SaveTo(PathBuf),
+    SendFile(PathBuf),
     Cancel,
     Leave,
     Shutdown,
@@ -126,6 +145,9 @@ struct Shared {
     cancel: Arc<AtomicBool>,
     leave: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    /// Set when a new join code was written while the door is open, so the
+    /// listener reloads the codes it accepts.
+    fresh: Arc<AtomicBool>,
     cmds: Receiver<Cmd>,
 }
 
@@ -134,6 +156,7 @@ pub struct Session {
     cancel: Arc<AtomicBool>,
     leave: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    fresh: Arc<AtomicBool>,
     snap: Arc<Mutex<Snapshot>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -144,12 +167,14 @@ impl Session {
         let cancel = Arc::new(AtomicBool::new(false));
         let leave = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let fresh = Arc::new(AtomicBool::new(false));
         let snap = Arc::new(Mutex::new(Snapshot::default()));
         let shared = Shared {
             snap: snap.clone(),
             cancel: cancel.clone(),
             leave: leave.clone(),
             shutdown: shutdown.clone(),
+            fresh: fresh.clone(),
             cmds: rx,
         };
         let thread = thread::Builder::new()
@@ -161,6 +186,7 @@ impl Session {
             cancel,
             leave,
             shutdown,
+            fresh,
             snap,
             thread: Some(thread),
         }
@@ -173,7 +199,18 @@ impl Session {
     pub fn begin(&self, job: Job) {
         self.cancel.store(false, Ordering::Relaxed);
         self.leave.store(false, Ordering::Relaxed);
+        self.fresh.store(false, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Start(Box::new(job)));
+    }
+
+    /// A join code was just written to disk. An open door starts accepting
+    /// it within a fraction of a second.
+    pub fn fresh_invite(&self) {
+        self.fresh.store(true, Ordering::Relaxed);
+    }
+
+    pub fn send_file(&self, path: PathBuf) {
+        let _ = self.tx.send(Cmd::SendFile(path));
     }
 
     pub fn set_mute(&self, on: bool) {
@@ -186,22 +223,6 @@ impl Session {
 
     pub fn set_talk(&self, on: bool) {
         let _ = self.tx.send(Cmd::Talk(on));
-    }
-
-    pub fn set_echo(&self, on: bool) {
-        let _ = self.tx.send(Cmd::Echo(on));
-    }
-
-    pub fn set_denoise(&self, on: bool) {
-        let _ = self.tx.send(Cmd::Denoise(on));
-    }
-
-    pub fn set_agc(&self, on: bool) {
-        let _ = self.tx.send(Cmd::Agc(on));
-    }
-
-    pub fn set_ptt(&self, on: bool) {
-        let _ = self.tx.send(Cmd::Ptt(on));
     }
 
     pub fn say(&self, text: String) {
@@ -300,6 +321,9 @@ fn show_ended(shared: &Shared, message: &str, reward: &str, leveled: bool) {
     snap.people.clear();
     snap.faces.clear();
     snap.offer = None;
+    snap.transfers.clear();
+    snap.tech.clear();
+    snap.hosting = false;
     snap.show_people = false;
     snap.chime = chime;
     if leveled {
@@ -325,14 +349,23 @@ fn relay_choice(settings: &CallSettings, home: &Home, invite: Option<&Invite>) -
         .or_else(|| home.default_relay().ok().flatten())
 }
 
-fn publish_wait(shared: &Shared, kind: WaitingKind, detail: &str, note: &str, elapsed: Duration) {
+struct WaitView<'a> {
+    kind: WaitingKind,
+    detail: &'a str,
+    note: &'a str,
+    tech: &'a str,
+    elapsed: Duration,
+}
+
+fn publish_wait(shared: &Shared, view: WaitView<'_>) {
     let mut snap = lock_snap(&shared.snap);
     snap.screen = Screen::Waiting;
-    snap.headline = kind.headline().into();
-    snap.flavor = kind.flavor().into();
-    snap.detail = detail.to_string();
-    snap.note = note.to_string();
-    snap.elapsed = elapsed;
+    snap.headline = view.kind.headline().into();
+    snap.flavor = view.kind.flavor().into();
+    snap.detail = view.detail.to_string();
+    snap.note = view.note.to_string();
+    snap.tech = view.tech.to_string();
+    snap.elapsed = view.elapsed;
     snap.mic = 0.0;
     snap.speaker = 0.0;
     snap.people.clear();
@@ -444,10 +477,13 @@ fn dial(req: DialReq<'_>) -> Result<Dial, String> {
         |elapsed| {
             publish_wait(
                 shared_tick,
-                kind,
-                &sentence,
-                "Encrypted once you are connected.",
-                elapsed,
+                WaitView {
+                    kind,
+                    detail: &sentence,
+                    note: "",
+                    tech: "Encrypted once you are connected.",
+                    elapsed,
+                },
             );
         },
         move || {
@@ -467,8 +503,8 @@ fn dial(req: DialReq<'_>) -> Result<Dial, String> {
 
 fn no_answer(name: &str, detail: &str) -> String {
     format!(
-        "No answer from {name} ({detail}). Are they waiting, and on the same network, \
-         Tailscale, or reachable through the relay?"
+        "No answer from {name} ({detail}). Check that their party is still open. \
+         Calls work on the same Wi-Fi, over Tailscale, or through a relay."
     )
 }
 
@@ -476,7 +512,7 @@ fn run_call(shared: &Shared, job: &Job, who: &str) -> Result<(), String> {
     let home = home_at(&job.home_dir);
     let (name, invite) = home.resolve(who).map_err(|e| e.to_string())?;
     if invite.id == job.me.public {
-        return Err("That is your own invite. Send it to a friend, then press Wait.".into());
+        return Err("That's your own invite. Send it to a friend instead.".into());
     }
     let known = home
         .contacts()
@@ -619,10 +655,7 @@ fn wait_lists(home: &Home, me: &PublicId, only: Option<&str>) -> Result<WaitList
         Vec::new()
     };
     if allowed.is_empty() && tokens.is_empty() {
-        return Err(
-            "Your party is empty. Paste a friend's join line and press Call, or create an invite and wait."
-                .into(),
-        );
+        return Err("Nobody is invited yet. Start a party to make an invite.".into());
     }
     let ids = allowed.iter().map(|(_, id)| *id).collect();
     let party = allowed.iter().map(|(n, id)| (*id, n.clone())).collect();
@@ -682,38 +715,43 @@ fn router_note(status: &portmap::Status) -> String {
     }
 }
 
+/// What to tell someone waiting at the door, and the plumbing underneath
+/// it for anyone who asks.
 fn wait_note(
     base: &str,
     router: &Option<portmap::Background>,
     party: &[(PublicId, String)],
-) -> String {
-    if let Some(who) = sending_proto::session::recent_old_version_caller() {
-        let name = party
-            .iter()
-            .find(|(id, _)| *id == who)
-            .map(|(_, n)| n.as_str())
-            .unwrap_or("Someone");
-        return format!("{name} tried to call with an older Sending. Ask them to update.");
-    }
-    if let Some((who, skew)) = sending_proto::session::recent_clock_refusal() {
-        let name = party
-            .iter()
-            .find(|(id, _)| *id == who)
-            .map(|(_, n)| n.as_str())
-            .unwrap_or("Someone");
-        let mins = skew.unsigned_abs().div_ceil(60);
-        let which = if skew > 0 { "ahead of" } else { "behind" };
-        return format!(
-            "{name} tried to call, but their clock is {mins} minutes {which} yours. Fix the clock and try again."
-        );
-    }
-    match router {
+) -> (String, String) {
+    let tech = match router {
         Some(r) => {
             let status = r.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
             format!("{base} {}", router_note(&status))
         }
         None => base.to_string(),
-    }
+    };
+    let name_of = |who: PublicId| {
+        party
+            .iter()
+            .find(|(id, _)| *id == who)
+            .map(|(_, n)| n.clone())
+            .unwrap_or_else(|| "Someone".into())
+    };
+    let note = if let Some(who) = sending_proto::session::recent_old_version_caller() {
+        format!(
+            "{} tried to join with an older Sending. Ask them to update.",
+            name_of(who)
+        )
+    } else if let Some((who, skew)) = sending_proto::session::recent_clock_refusal() {
+        let mins = skew.unsigned_abs().div_ceil(60);
+        let which = if skew > 0 { "ahead of" } else { "behind" };
+        format!(
+            "{} tried to join, but their clock is {mins} minutes {which} yours. Fix the clock and try again.",
+            name_of(who)
+        )
+    } else {
+        String::new()
+    };
+    (note, tech)
 }
 
 enum Accept {
@@ -725,8 +763,8 @@ enum Accept {
 struct AcceptReq<'a> {
     shared: &'a Shared,
     job: &'a Job,
-    host: &'a HostSetup,
-    tokens: &'a [JoinCode],
+    /// Its `tokens` are the codes accepted. A fresh invite reloads them.
+    host: &'a mut HostSetup,
     sentence: &'a str,
     party: &'a [(PublicId, String)],
     router: &'a Option<portmap::Background>,
@@ -746,26 +784,55 @@ fn accept_one(req: AcceptReq<'_>) -> Result<Accept, String> {
             .map(|ip| format!(" ({ip})"))
             .unwrap_or_default()
     );
-    let allow = req.host.allowed_now();
-    let digests = digests_of(req.tokens);
-    let rooms: Option<RelayRooms> = req.host.rooms(req.tokens);
-    let cancel = req.shared.cancel.clone();
-    let me = Arc::clone(&req.job.me);
-    let sentence = req.sentence.to_string();
-    let kind = req.kind;
-    let note_base = base.clone();
-    let outcome = block_for(
-        |elapsed| {
-            let note = wait_note(&note_base, req.router, req.party);
-            publish_wait(req.shared, kind, &sentence, &note, elapsed);
-        },
-        move || Connection::accept_multi(sock, &me, &allow, &digests, rooms, &[], None, &cancel),
-    )?;
-    Ok(match outcome {
-        Ok(conn) => Accept::Connected(Box::new(conn)),
-        Err(_) if req.shared.cancel.load(Ordering::Relaxed) => Accept::Cancelled,
-        Err(e) => Accept::Failed(e.to_string()),
-    })
+    let started = Instant::now();
+    loop {
+        req.shared.fresh.store(false, Ordering::Relaxed);
+        let allow = req.host.allowed_now();
+        let digests = digests_of(&req.host.tokens);
+        let rooms: Option<RelayRooms> = req.host.rooms(&req.host.tokens);
+        // Stops this accept for a cancel, or to pick up a new join code.
+        let halt = Arc::new(AtomicBool::new(false));
+        let stop = halt.clone();
+        let me = Arc::clone(&req.job.me);
+        let sentence = req.sentence.to_string();
+        let kind = req.kind;
+        let shared = req.shared;
+        let (router, party) = (req.router, req.party);
+        let socket = sock.clone();
+        let outcome = block_for(
+            |_| {
+                let (note, tech) = wait_note(&base, router, party);
+                publish_wait(
+                    shared,
+                    WaitView {
+                        kind,
+                        detail: &sentence,
+                        note: &note,
+                        tech: &tech,
+                        elapsed: started.elapsed(),
+                    },
+                );
+                if shared.cancel.load(Ordering::Relaxed) || shared.fresh.load(Ordering::Relaxed) {
+                    halt.store(true, Ordering::Relaxed);
+                }
+            },
+            move || {
+                Connection::accept_multi(socket, &me, &allow, &digests, rooms, &[], None, &stop)
+            },
+        )?;
+        match outcome {
+            Ok(conn) => return Ok(Accept::Connected(Box::new(conn))),
+            Err(_) if req.shared.cancel.load(Ordering::Relaxed) => return Ok(Accept::Cancelled),
+            Err(_) if req.shared.fresh.load(Ordering::Relaxed) => {
+                if let Some(dir) = &req.host.party_dir {
+                    if let Ok(codes) = home_at(dir).join_codes(&req.job.me.public) {
+                        req.host.tokens = codes;
+                    }
+                }
+            }
+            Err(e) => return Ok(Accept::Failed(e.to_string())),
+        }
+    }
 }
 
 fn run_wait(shared: &Shared, job: &Job, only: Option<&str>) -> Result<(), String> {
@@ -796,8 +863,7 @@ fn run_wait(shared: &Shared, job: &Job, only: Option<&str>) -> Result<(), String
     let mut conn = match accept_one(AcceptReq {
         shared,
         job,
-        host: &host,
-        tokens: &host.tokens.clone(),
+        host: &mut host,
         sentence: &sentence,
         party: &lists.party,
         router: &router,
@@ -855,12 +921,11 @@ fn run_wait(shared: &Shared, job: &Job, only: Option<&str>) -> Result<(), String
             .filter(|c| valid.contains(c))
             .copied()
             .collect();
-        host.tokens.clone_from(&tokens);
+        host.tokens = tokens;
         conn = match accept_one(AcceptReq {
             shared,
             job,
-            host: &host,
-            tokens: &tokens,
+            host: &mut host,
             sentence: &again,
             party: &lists.party,
             router: &router,
@@ -990,7 +1055,7 @@ impl Book {
             self.notes.push(format!("{n} joined."));
         } else {
             self.pending.push((id, remote));
-            self.notes.push("Someone joined with a join code.".into());
+            self.notes.push("A new friend joined.".into());
         }
     }
 
@@ -1239,7 +1304,15 @@ fn start_call(
                 call.hang_up();
                 return Err("Could not keep the door open.".into());
             };
-            match spawn_door(controls.clone(), (*host).clone(), sock.clone(), joins, door) {
+            let fresh = inn.shared.fresh.clone();
+            match spawn_door(
+                controls.clone(),
+                (*host).clone(),
+                sock.clone(),
+                joins,
+                door,
+                fresh,
+            ) {
                 Ok(handle) => Ok(Built {
                     call,
                     door: Some(handle),
@@ -1273,10 +1346,11 @@ fn spawn_door(
     sock: Arc<std::net::UdpSocket>,
     joins: Handshakes,
     door: Door,
+    fresh: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, String> {
     thread::Builder::new()
         .name("door".into())
-        .spawn(move || door_loop(ctl, host, sock, joins, door))
+        .spawn(move || door_loop(ctl, host, sock, joins, door, fresh))
         .map_err(|e| format!("Could not wait for more people: {e}"))
 }
 
@@ -1286,9 +1360,36 @@ fn door_loop(
     sock: Arc<std::net::UdpSocket>,
     joins: Handshakes,
     door: Door,
+    fresh: Arc<AtomicBool>,
 ) {
     let mut tokens = host.tokens.clone();
+    // `halt` ends one accept: for a hang-up, or to take a new join code.
+    let halt = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let (halt, done, ctl, fresh) = (halt.clone(), done.clone(), ctl.clone(), fresh.clone());
+        thread::Builder::new()
+            .name("door-watch".into())
+            .spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    if ctl.stop.load(Ordering::Relaxed) || fresh.load(Ordering::Relaxed) {
+                        halt.store(true, Ordering::Relaxed);
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            })
+            .ok()
+    };
     while !ctl.stop.load(Ordering::Relaxed) {
+        if fresh.swap(false, Ordering::Relaxed) {
+            if let Some(dir) = &host.party_dir {
+                if let Ok(codes) = home_at(dir).join_codes(&host.me.public) {
+                    tokens = codes;
+                }
+            }
+        }
+        halt.store(false, Ordering::Relaxed);
+        let stop: &AtomicBool = if watcher.is_some() { &halt } else { &ctl.stop };
         match Connection::accept_queued_by(
             sock.clone(),
             &joins,
@@ -1297,7 +1398,7 @@ fn door_loop(
             &digests_of(&tokens),
             host.rooms(&tokens),
             None,
-            &ctl.stop,
+            stop,
         ) {
             Ok(conn) => {
                 if let Some(token) = conn.joined_with {
@@ -1309,8 +1410,13 @@ fn door_loop(
                     host.remember(who);
                 }
             }
+            Err(_) if fresh.load(Ordering::Relaxed) => {}
             Err(_) => thread::sleep(Duration::from_millis(50)),
         }
+    }
+    done.store(true, Ordering::Relaxed);
+    if let Some(w) = watcher {
+        let _ = w.join();
     }
 }
 
@@ -1338,10 +1444,6 @@ fn apply_cmds(
                 controls.talk.store(on, Ordering::Relaxed);
                 line.talk = on;
             }
-            Cmd::Echo(on) => controls.echo_cancel.store(on, Ordering::Relaxed),
-            Cmd::Denoise(on) => controls.denoise.store(on, Ordering::Relaxed),
-            Cmd::Agc(on) => controls.agc.store(on, Ordering::Relaxed),
-            Cmd::Ptt(on) => controls.ptt_mode.store(on, Ordering::Relaxed),
             Cmd::Say(text) => {
                 if call.send_text(&text).is_err() {
                     hud.push(format!("(only on this screen: {text})"));
@@ -1350,6 +1452,17 @@ fn apply_cmds(
                 }
             }
             Cmd::SaveTo(dir) => call.set_save_dir(dir),
+            Cmd::SendFile(path) => {
+                let name = path
+                    .file_name()
+                    .map(|n| clean(&n.to_string_lossy()))
+                    .unwrap_or_default();
+                match call.send_file(&path) {
+                    Ok(0) => hud.push("Nobody is at the table to take a file yet.".into()),
+                    Ok(_) => hud.push(format!("Offering {name}.")),
+                    Err(e) => hud.push(format!("Couldn't share {name}: {e}")),
+                }
+            }
             Cmd::Accept { leg, id } => {
                 let saved = if call.accept_file(leg, id).is_ok() {
                     hud.offer.take_if(|o| o.leg == leg && o.id == id)
@@ -1577,6 +1690,9 @@ fn publish_live(shared: &Shared, view: &LivePaint<'_>) {
     snap.headline = state::headline(&flags).into();
     snap.flavor = state::flavor(&flags).into();
     snap.detail = format!("{} · {route} · {}", view.name, state::clock(view.elapsed));
+    snap.with = view.name.to_string();
+    snap.hosting = view.call.is_host();
+    snap.tech.clear();
     snap.note = note;
     snap.mic = view.meters.mic;
     snap.speaker = view.meters.speaker;
@@ -1599,17 +1715,29 @@ fn publish_live(shared: &Shared, view: &LivePaint<'_>) {
     snap.show_people = state::show_people(view.meters.roster_len, view.meters.remote_voices);
 }
 
-fn transfer_line(p: &Progress) -> String {
-    let way = match p.dir {
-        transfer::Direction::Down => "in",
-        transfer::Direction::Up => "out",
+fn transfer_line(p: &Progress) -> Transfer {
+    let outgoing = matches!(p.dir, transfer::Direction::Up);
+    let words = match p.phase {
+        transfer::Phase::Preparing => "Getting it ready".to_string(),
+        transfer::Phase::Offered if outgoing => "Waiting for a yes".to_string(),
+        transfer::Phase::Offered => "Waiting for you".to_string(),
+        transfer::Phase::Verifying => "Checking it arrived whole".to_string(),
+        transfer::Phase::Moving => format!(
+            "{} of {}",
+            transfer::human_size(p.done_bytes),
+            transfer::human_size(p.size)
+        ),
     };
-    format!(
-        "{way} {} {} / {}",
-        p.name,
-        transfer::human_size(p.done_bytes),
-        transfer::human_size(p.size)
-    )
+    Transfer {
+        name: clean(&p.name),
+        outgoing,
+        done: if p.size == 0 {
+            0.0
+        } else {
+            (p.done_bytes as f64 / p.size as f64).clamp(0.0, 1.0) as f32
+        },
+        words,
+    }
 }
 
 fn bank_xp(job: &Job, elapsed: Duration, rejoined: bool) -> (String, bool) {
