@@ -1,37 +1,43 @@
-//! The desktop window. Call state lives in [`crate::session`]; this file only
-//! draws it and turns clicks into commands.
+//! The desktop window. Call state lives in [`crate::session`]; this module
+//! holds the window's own state and the pieces every page shares. Each page
+//! is drawn by a child module.
+
+mod call;
+mod home;
+mod settings;
+mod sheet;
+mod shots;
 
 use crate::character::{self, Draft};
+use crate::flow::{self, Flow, Friend, Go, Page};
 use crate::hotkey::{self, GlobalKey};
-use crate::look::{self, Mark, Portrait};
-use crate::session::{Job, JobIntent, Session, Snapshot};
-use crate::state::{self, GuiSettings, Planned, RelayEdit};
+use crate::look::{self, Icon};
+use crate::session::{Job, Session, Snapshot};
+use crate::state::{self, GuiSettings, Screen};
 use crate::theme::{self, Palette};
+use egui::{Align2, Id, Pos2, Rect, UiBuilder, Vec2};
 use sending::config::{write_private, Home};
-use sending::cue::Cue;
-use sending::hero::{self, Ancestry, Class, Dice, Hero, OsDice};
+use sending::hero::{self, Class, Hero};
 use sending::table::{self, CallSettings};
 use sending::{audio, portmap};
-use sending_proto::identity::{Identity, Invite};
+use sending_proto::identity::{join_digest, Identity, Invite, JoinDigest};
 use sending_proto::{DEFAULT_PORT, PROTOCOL_VERSION};
 use std::net::SocketAddrV4;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use egui::{Color32, RichText, Vec2};
-
-const HINT: &str = "A party name, or a join line a friend sent you";
+/// Height of the bar across the top of every page.
+const BAR: f32 = 64.0;
 
 pub fn run() -> eframe::Result {
-    let shot = parse_shot_dir();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let shot = parse_shot_dir(&args);
+    let link = flow::link_from_args(args.iter().cloned());
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size(if shot.is_some() {
-            [1280.0, 800.0]
-        } else {
-            [1180.0, 800.0]
-        })
-        .with_min_inner_size([880.0, 640.0])
+        .with_inner_size(theme::WINDOW)
+        .with_min_inner_size(theme::WINDOW_MIN)
         .with_title("Sending");
     if shot.is_some() {
         viewport = viewport.with_always_on_top();
@@ -44,23 +50,25 @@ pub fn run() -> eframe::Result {
     eframe::run_native(
         "Sending",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, shot.clone())))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, shot.clone(), link.clone())))),
     )
 }
 
-fn parse_shot_dir() -> Option<PathBuf> {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
+fn parse_shot_dir(args: &[String]) -> Option<PathBuf> {
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
         if arg == "--shots" {
-            let Some(dir) = args.next() else {
-                eprintln!("Usage: sending-gui --shots DIR");
+            let Some(dir) = it.next() else {
+                eprintln!("Usage: sending-gui [--shots DIR] [sending:INVITE]");
                 std::process::exit(2);
             };
             return Some(PathBuf::from(dir));
         }
         if arg == "--help" || arg == "-h" {
             eprintln!(
-                "Usage: sending-gui [--shots DIR]\n\n--shots writes one PNG per major screen and exits."
+                "Usage: sending-gui [--shots DIR] [sending:INVITE]\n\n\
+                 sending:INVITE   open the window with that invite ready to join\n\
+                 --shots DIR      write one PNG per major screen and exit"
             );
             std::process::exit(0);
         }
@@ -68,11 +76,90 @@ fn parse_shot_dir() -> Option<PathBuf> {
     None
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Desk {
-    Tavern,
-    Settings,
-    Hero,
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn login() -> Option<String> {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+}
+
+/// The hero as the window draws it. Read from disk only when it changes.
+#[derive(Clone, Debug)]
+struct MeView {
+    name: String,
+    line: String,
+    level: u32,
+    frac: f32,
+    xp: String,
+    sigil: u8,
+    ink: [u8; 3],
+    /// A finished sheet. Without one the home page offers to make it.
+    made: bool,
+}
+
+impl MeView {
+    fn blank() -> Self {
+        MeView {
+            name: String::new(),
+            line: String::new(),
+            level: 1,
+            frac: 0.0,
+            xp: String::new(),
+            sigil: Class::Bard.index() as u8,
+            ink: hero::class_ink(Class::Bard),
+            made: false,
+        }
+    }
+
+    fn of(hero: &Hero) -> Self {
+        let level = hero.level();
+        let floor = hero::xp_for_level(level);
+        let ceil = hero::xp_for_level(level.saturating_add(1));
+        let span = ceil.saturating_sub(floor).max(1);
+        let frac = hero.xp.saturating_sub(floor) as f32 / span as f32;
+        MeView {
+            name: hero.name.clone(),
+            line: format!("{} {}", hero.ancestry.name(), hero.class.name()),
+            level,
+            frac: frac.clamp(0.0, 1.0),
+            xp: if level >= hero::MAX_LEVEL {
+                format!("{} XP", hero.xp)
+            } else {
+                format!("{} / {ceil} XP", hero.xp)
+            },
+            sigil: hero.sigil,
+            ink: hero.ink,
+            made: hero.is_complete(),
+        }
+    }
+}
+
+/// The invite "Start a party" made. Only its digest is on disk.
+struct OpenInvite {
+    digest: JoinDigest,
+    /// The share line, once the addresses are known.
+    line: Option<String>,
+    /// No address was found. A relay can still carry it.
+    empty: bool,
+    copied_at: f64,
+}
+
+struct Minted {
+    digest: JoinDigest,
+    code: String,
+    empty: bool,
+}
+
+struct Toast {
+    text: String,
+    warn: bool,
+    at: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -82,10 +169,18 @@ struct DiceShow {
     started: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayTab {
+    Dice,
+    Files,
+    Journey,
+}
+
 struct ShotRun {
     dir: PathBuf,
     index: usize,
-    warm: u8,
+    /// When the current shot was staged; it is taken once things settle.
+    since: f64,
     armed: bool,
     retries: u8,
     done: bool,
@@ -96,81 +191,113 @@ struct App {
     session: Session,
     home: Option<Home>,
     me: Option<Arc<Identity>>,
-    created: bool,
     sealed: bool,
     passphrase: String,
     settings: GuiSettings,
-    peer: String,
     relay: String,
     inputs: Vec<String>,
     outputs: Vec<String>,
     devices_loaded: bool,
-    invite_line: String,
-    banner: String,
-    styled: bool,
+    flow: Flow,
+    draft: Draft,
+    hero: MeView,
+    friends: Vec<Friend>,
+    contacts: Vec<String>,
+    contacts_at: f64,
+    invite: Option<OpenInvite>,
+    invite_rx: Option<Receiver<Minted>>,
+    toast: Option<Toast>,
+    lock_open: bool,
+    lock_anchor: Rect,
+    advanced_open: bool,
+    tech_open: bool,
+    tray_open: bool,
+    tray_tab: TrayTab,
+    save_folder: String,
     hold_talk: bool,
     talking: bool,
-    arm_repaint: bool,
-    draft: Draft,
-    desk: Desk,
-    step: u8,
-    step_at: f64,
-    have_hero: bool,
-    save_folder: String,
     global_down: bool,
     last_chime: u64,
+    last_chat: Option<String>,
+    last_note: String,
+    system_reduced: bool,
     reduced: bool,
+    styled_for: Option<(bool, bool)>,
+    now: f64,
+    last_screen: Screen,
+    screen_at: f64,
+    page_at: f64,
+    last_page: Page,
+    prompt_at: f64,
+    had_prompt: bool,
+    paste_asked: bool,
+    files_hovering: bool,
     dice: Option<DiceShow>,
-    dice_open: bool,
+    arm_repaint: bool,
     demo: bool,
     force: Option<Snapshot>,
-    demo_names: Vec<String>,
     shot: Option<ShotRun>,
     staged: Option<usize>,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>) -> Self {
-        let reduced = theme::prefers_reduced_motion();
-        theme::install(&cc.egui_ctx, reduced);
+    fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>, link: Option<String>) -> Self {
+        let system_reduced = theme::prefers_reduced_motion();
+        theme::install(&cc.egui_ctx, system_reduced);
         let demo = shot.is_some();
         let mut app = App {
             session: Session::spawn(),
             home: None,
             me: None,
-            created: false,
             sealed: false,
             passphrase: String::new(),
             settings: GuiSettings::default(),
-            peer: String::new(),
             relay: String::new(),
             inputs: Vec::new(),
             outputs: Vec::new(),
             devices_loaded: false,
-            invite_line: String::new(),
-            banner: String::new(),
-            styled: true,
+            flow: Flow::default(),
+            draft: Draft::fresh(),
+            hero: MeView::blank(),
+            friends: Vec::new(),
+            contacts: Vec::new(),
+            contacts_at: 0.0,
+            invite: None,
+            invite_rx: None,
+            toast: None,
+            lock_open: false,
+            lock_anchor: Rect::NOTHING,
+            advanced_open: false,
+            tech_open: false,
+            tray_open: false,
+            tray_tab: TrayTab::Dice,
+            save_folder: String::new(),
             hold_talk: false,
             talking: false,
-            arm_repaint: false,
-            draft: Draft::fresh(),
-            desk: Desk::Tavern,
-            step: 0,
-            step_at: -1.0,
-            have_hero: false,
-            save_folder: String::new(),
             global_down: false,
             last_chime: 0,
-            reduced,
+            last_chat: None,
+            last_note: String::new(),
+            system_reduced,
+            reduced: system_reduced,
+            styled_for: None,
+            now: 0.0,
+            last_screen: Screen::Lobby,
+            screen_at: 0.0,
+            page_at: 0.0,
+            last_page: Page::Home,
+            prompt_at: 0.0,
+            had_prompt: false,
+            paste_asked: false,
+            files_hovering: false,
             dice: None,
-            dice_open: false,
+            arm_repaint: false,
             demo,
             force: None,
-            demo_names: Vec::new(),
             shot: shot.map(|dir| ShotRun {
                 dir,
                 index: 0,
-                warm: 0,
+                since: 0.0,
                 armed: false,
                 retries: 0,
                 done: false,
@@ -179,32 +306,23 @@ impl App {
             staged: None,
         };
         if demo {
-            app.demo_names = vec![
-                "Mira's circle".into(),
-                "The North Gate".into(),
-                "Torin".into(),
-            ];
-            app.relay = "hearth.example.com:7601".into();
-            app.inputs = vec!["Tavern microphone".into()];
-            app.outputs = vec!["Hall speakers".into()];
-            app.settings.input = Some("Tavern microphone".into());
-            app.settings.output = Some("Hall speakers".into());
-            app.devices_loaded = true;
-            app.have_hero = true;
-            app.draft.name = "Thalia".into();
-            app.draft.class = Class::Wizard;
-            app.draft.sigil = Class::Wizard.index() as u8;
-            app.draft.ink = hero::class_ink(Class::Wizard);
-        } else {
-            match Home::new(None) {
-                Ok(home) => {
-                    app.sealed = home.identity_is_sealed().unwrap_or(false);
-                    app.home = Some(home);
-                    if !app.sealed {
-                        app.unlock();
-                    }
+            shots::seed(&mut app);
+            return app;
+        }
+        match Home::new(None) {
+            Ok(home) => {
+                app.sealed = home.identity_is_sealed().unwrap_or(false);
+                app.home = Some(home);
+                if !app.sealed {
+                    app.unlock();
                 }
-                Err(e) => app.banner = e.to_string(),
+            }
+            Err(e) => app.say(e.to_string(), true),
+        }
+        if let Some(link) = link {
+            let me = app.me.as_ref().map(|m| m.public);
+            if let Some(miss) = app.flow.paste(&link, me.as_ref(), true) {
+                app.say(miss.words(), true);
             }
         }
         app
@@ -228,15 +346,22 @@ impl App {
             home.identity()
         };
         match result {
-            Ok((id, created)) => {
+            Ok((id, _created)) => {
                 self.me = Some(Arc::new(id));
-                self.created = created;
                 self.sealed = false;
                 self.load_saved();
                 self.refresh_hero();
-                self.banner.clear();
+                self.refresh_contacts();
             }
-            Err(e) => self.banner = e.to_string(),
+            Err(e) => {
+                let text = e.to_string();
+                let text = if text.contains("passphrase") {
+                    "That passphrase didn't fit. Try again.".to_string()
+                } else {
+                    text
+                };
+                self.say(text, true);
+            }
         }
     }
 
@@ -244,65 +369,86 @@ impl App {
         let Some(home) = &self.home else {
             return;
         };
-        let path = home.dir.join("gui.txt");
-        if let Ok(text) = std::fs::read_to_string(path) {
+        if let Ok(text) = std::fs::read_to_string(home.dir.join("gui.txt")) {
             self.settings = GuiSettings::parse(&text);
         }
         if let Ok(Some(relay)) = home.default_relay() {
             self.relay = relay;
         }
-    }
-
-    fn refresh_hero(&mut self) {
-        let Some(home) = &self.home else {
-            return;
-        };
-        let seat = character::seated(home);
-        self.have_hero = seat.ready;
-        self.desk = if seat.ready { Desk::Tavern } else { Desk::Hero };
-        self.draft = match Hero::load(&home.sheet_path()) {
-            Ok(Some(hero)) => Draft::from_hero(&hero),
-            _ => Draft::fresh(),
-        };
         if let Some(dir) = &self.settings.save_dir {
             self.save_folder.clone_from(dir);
         }
     }
 
+    fn refresh_hero(&mut self) {
+        if self.demo {
+            return;
+        }
+        let Some(home) = &self.home else {
+            return;
+        };
+        match Hero::load(&home.sheet_path()) {
+            Ok(Some(hero)) => {
+                self.hero = MeView::of(&hero);
+                self.draft = Draft::from_hero(&hero);
+            }
+            _ => {
+                self.hero = MeView::blank();
+                self.draft = Draft::fresh();
+            }
+        }
+    }
+
+    fn refresh_contacts(&mut self) {
+        self.contacts_at = self.now;
+        if self.demo {
+            return;
+        }
+        let Some(home) = &self.home else {
+            return;
+        };
+        self.contacts = home
+            .contacts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        self.friends = flow::friends(&self.contacts, &self.settings.recent);
+    }
+
     fn persist(&self) {
+        if self.demo {
+            return;
+        }
         let Some(home) = &self.home else {
             return;
         };
         let _ = write_private(&home.dir.join("gui.txt"), &self.settings.to_file());
     }
 
-    fn commit_relay(&mut self) -> Result<(), String> {
-        let edit = state::normalize_relay(&self.relay);
-        let saved = {
-            let Some(home) = self.home.as_ref() else {
-                return Err("No config folder.".into());
-            };
-            match &edit {
-                RelayEdit::Off => home.set_default_relay(None).map(|()| None),
-                RelayEdit::Invalid(msg) => return Err((*msg).into()),
-                RelayEdit::Host(host) => {
-                    table::resolve(host, 7601)
-                        .map_err(|e| format!("Can't find relay {host}: {e}"))?;
-                    home.set_default_relay(Some(host))
-                        .map(|()| Some(host.clone()))
-                }
-            }
-        };
-        match saved {
-            Ok(None) => {
-                self.relay.clear();
-                Ok(())
-            }
-            Ok(Some(host)) => {
-                self.relay = host;
-                Ok(())
-            }
-            Err(e) => Err(e.to_string()),
+    fn say(&mut self, text: impl Into<String>, warn: bool) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            warn,
+            at: self.now,
+        });
+    }
+
+    fn unlocked(&self) -> bool {
+        self.demo || self.me.is_some()
+    }
+
+    fn obsidian(&self) -> bool {
+        theme::is_obsidian(self.settings.theme)
+    }
+
+    /// The name the table sees. Falls back to the login name before a
+    /// character exists.
+    fn shown_name(&self) -> String {
+        if self.hero.name.is_empty() {
+            flow::default_name(login().as_deref())
+        } else {
+            self.hero.name.clone()
         }
     }
 
@@ -320,7 +466,9 @@ impl App {
                 settings.save_dir = Some(path);
             }
         }
-        settings.start_muted = true;
+        // Talk as soon as you sit down. The mic button is the first control
+        // on the call screen, and M mutes.
+        settings.start_muted = false;
         settings.start_deafened = false;
         settings.share_card = true;
         settings.open_router_port = true;
@@ -331,22 +479,41 @@ impl App {
         settings
     }
 
-    fn launch(&mut self, intent: JobIntent) {
+    /// Nobody has to make a character before a first call. Without one,
+    /// a plain bard named after the login takes the seat; it can be edited
+    /// later and keeps its XP.
+    fn ensure_hero(&mut self) {
+        if self.demo || self.hero.made {
+            return;
+        }
+        let Some(home) = &self.home else {
+            return;
+        };
+        let mut draft = Draft::fresh();
+        draft.name = if self.hero.name.is_empty() {
+            flow::default_name(login().as_deref())
+        } else {
+            self.hero.name.clone()
+        };
+        if character::save(home, &draft).is_ok() {
+            self.refresh_hero();
+        }
+    }
+
+    fn launch(&mut self, go: Go) {
+        if self.demo {
+            return;
+        }
+        self.ensure_hero();
         let settings = self.call_settings();
-        let prepared = self.home.as_ref().map(|home| {
-            let seat = character::seated(home);
-            (home.dir.clone(), seat)
-        });
-        let Some((home_dir, seat)) = prepared else {
+        let (Some(home), Some(me)) = (&self.home, self.me.clone()) else {
             return;
         };
-        let Some(me) = self.me.clone() else {
-            return;
-        };
+        let seat = character::seated(home);
         self.session.begin(Job {
-            home_dir,
+            home_dir: home.dir.clone(),
             me,
-            intent,
+            intent: go.intent(),
             settings,
             card: seat.card,
             hero_name: seat.name,
@@ -356,69 +523,135 @@ impl App {
             ink: seat.ink,
             blurb: seat.blurb,
         });
-        self.banner.clear();
+        self.tray_open = false;
+        self.tech_open = false;
+        self.lock_open = false;
         self.arm_repaint = true;
     }
 
-    fn go(&mut self, call: bool) {
+    fn start_party(&mut self, ctx: &egui::Context) {
         if self.demo {
             return;
         }
-        if let Err(e) = self.commit_relay() {
-            self.banner = e;
+        self.ensure_hero();
+        if self.invite_still_open() {
+            self.copy_invite(ctx);
+        } else if let Err(e) = self.mint_invite() {
+            self.say(format!("Couldn't make an invite: {e}"), true);
             return;
         }
-        self.persist();
-        match state::plan(&self.peer, call) {
-            Err(e) => self.banner = e.into(),
-            Ok(Planned::Call(who)) => self.launch(JobIntent::Call { who }),
-            Ok(Planned::WaitAll) => self.launch(JobIntent::Wait { only: None }),
-            Ok(Planned::WaitFor(name)) => self.launch(JobIntent::Wait { only: Some(name) }),
+        let go = self.flow.start_party();
+        self.launch(go);
+    }
+
+    fn join(&mut self, go: Go) {
+        self.launch(go);
+    }
+
+    fn invite_still_open(&self) -> bool {
+        let (Some(inv), Some(home), Some(me)) = (&self.invite, &self.home, &self.me) else {
+            return false;
+        };
+        home.join_codes(&me.public)
+            .map(|codes| codes.iter().any(|c| c.digest == inv.digest))
+            .unwrap_or(false)
+    }
+
+    /// Write a one-time join code now; find this computer's addresses on
+    /// a worker thread, because asking for the public address can take a
+    /// few seconds.
+    fn mint_invite(&mut self) -> Result<(), String> {
+        let (Some(home), Some(me)) = (&self.home, &self.me) else {
+            return Err("no identity yet".into());
+        };
+        let token = home.new_join_token(&me.public).map_err(|e| e.to_string())?;
+        let digest = join_digest(&token);
+        let dir = home.dir.clone();
+        let id = me.public;
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("invite".into())
+            .spawn(move || {
+                let home = Home { dir };
+                let public = portmap::public_ip().map(|ip| SocketAddrV4::new(ip, DEFAULT_PORT));
+                let addrs = table::invite_addresses(&home, DEFAULT_PORT, public);
+                let invite = Invite {
+                    id,
+                    addr: (!addrs.is_empty()).then(|| addrs.join(",")),
+                    token: Some(token),
+                };
+                let _ = tx.send(Minted {
+                    digest,
+                    code: invite.encode(),
+                    empty: addrs.is_empty(),
+                });
+            })
+            .map_err(|e| e.to_string())?;
+        self.invite = Some(OpenInvite {
+            digest,
+            line: None,
+            empty: false,
+            copied_at: -1.0,
+        });
+        self.invite_rx = Some(rx);
+        Ok(())
+    }
+
+    /// Another invite for the open party: the old one may already be spent.
+    fn new_invite(&mut self) {
+        if self.demo {
+            return;
+        }
+        match self.mint_invite() {
+            Ok(()) => self.session.fresh_invite(),
+            Err(e) => self.say(format!("Couldn't make an invite: {e}"), true),
         }
     }
 
-    fn create_invite(&mut self) {
-        if self.demo {
+    fn poll_invite(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.invite_rx else {
             return;
-        }
-        if let Err(e) = self.commit_relay() {
-            self.banner = e;
-            return;
-        }
-        let built = {
-            let (Some(home), Some(me)) = (&self.home, &self.me) else {
-                return;
-            };
-            let public = portmap::public_ip().map(|ip| SocketAddrV4::new(ip, DEFAULT_PORT));
-            let addrs = table::invite_addresses(home, DEFAULT_PORT, public);
-            let addr = if addrs.is_empty() {
-                None
-            } else {
-                Some(addrs.join(","))
-            };
-            let empty = addrs.is_empty();
-            match home.new_join_token(&me.public) {
-                Ok(token) => {
-                    let invite = Invite {
-                        id: me.public,
-                        addr,
-                        token: Some(token),
-                    };
-                    Ok((format!("sending join '{}'", invite.encode()), empty))
-                }
-                Err(e) => Err(e.to_string()),
-            }
         };
-        match built {
-            Ok((line, empty)) => {
-                self.invite_line = line;
-                self.banner = if empty {
-                    "No network address yet. Set a relay, or try again on a network.".into()
-                } else {
-                    "Join line ready. It works once, and expires in 7 days.".into()
-                };
+        match rx.try_recv() {
+            Ok(minted) => {
+                self.invite_rx = None;
+                let line = flow::share_line(&self.shown_name(), &minted.code);
+                let mine = self
+                    .invite
+                    .as_mut()
+                    .filter(|inv| inv.digest == minted.digest);
+                if let Some(inv) = mine {
+                    inv.line = Some(line);
+                    inv.empty = minted.empty;
+                    self.copy_invite(ctx);
+                }
             }
-            Err(e) => self.banner = e,
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.invite_rx = None;
+                self.say("Couldn't finish the invite. Try New invite.", true);
+            }
+        }
+    }
+
+    fn copy_invite(&mut self, ctx: &egui::Context) {
+        let now = self.now;
+        let Some(inv) = self.invite.as_mut() else {
+            return;
+        };
+        let Some(line) = inv.line.clone() else {
+            return;
+        };
+        ctx.copy_text(line);
+        inv.copied_at = now;
+        let empty = inv.empty;
+        if empty {
+            self.say(
+                "Invite copied. No network found yet, so it only works through a relay.",
+                true,
+            );
+        } else {
+            self.say("Invite copied. Send it to a friend.", false);
         }
     }
 
@@ -432,7 +665,7 @@ impl App {
                 self.inputs = inputs;
                 self.outputs = outputs;
             }
-            Err(e) => self.banner = format!("Couldn't list audio devices: {e}"),
+            Err(e) => self.say(format!("Couldn't list audio devices: {e}"), true),
         }
     }
 
@@ -440,7 +673,7 @@ impl App {
         if self.demo {
             return;
         }
-        let live = snap.screen == crate::state::Screen::Live && snap.ptt;
+        let live = snap.screen == Screen::Live && snap.ptt;
         let typing = ctx.wants_keyboard_input();
         self.global_down = false;
         if live && self.settings.global_ptt && !typing {
@@ -454,20 +687,138 @@ impl App {
         }
     }
 
-    fn obsidian(&self) -> bool {
-        theme::is_obsidian(self.settings.theme)
+    fn open_page(&mut self, page: Page) {
+        if page == Page::Character {
+            self.refresh_hero();
+            if !self.hero.made && self.draft.name.is_empty() {
+                self.draft.name = self.shown_name();
+            }
+        }
+        if page == Page::Settings {
+            self.load_devices();
+        }
+        self.flow.page = page;
+        self.lock_open = false;
+    }
+
+    /// Bookkeeping when the screen changes, and while a call runs.
+    fn track(&mut self, snap: &Snapshot) {
+        if snap.screen != self.last_screen {
+            self.last_screen = snap.screen;
+            self.screen_at = self.now;
+            self.flow.saw(snap.screen);
+            self.lock_open = false;
+            if matches!(snap.screen, Screen::Lobby | Screen::Ended) {
+                self.refresh_hero();
+                self.refresh_contacts();
+                self.tray_open = false;
+            }
+            if snap.screen == Screen::Live {
+                self.last_chat = snap.chat.last().cloned();
+                self.last_note = snap.note.clone();
+            }
+        }
+        if self.flow.page != self.last_page {
+            self.last_page = self.flow.page;
+            self.page_at = self.now;
+        }
+        let has_prompt = self.flow.prompt.is_some();
+        if has_prompt && !self.had_prompt {
+            self.prompt_at = self.now;
+        }
+        self.had_prompt = has_prompt;
+        if snap.screen != Screen::Live || self.demo {
+            return;
+        }
+        if self.now - self.contacts_at > 2.0 {
+            self.refresh_contacts();
+            let stamp = unix_now();
+            let mut changed = false;
+            let names = std::iter::once(snap.with.as_str())
+                .chain(snap.faces.iter().filter(|f| !f.me).map(|f| f.name.as_str()));
+            for name in names {
+                if self.contacts.iter().any(|c| c == name) {
+                    changed |= state::touch_recent(&mut self.settings.recent, name, stamp);
+                }
+            }
+            if changed {
+                self.persist();
+                self.friends = flow::friends(&self.contacts, &self.settings.recent);
+            }
+        }
+        let latest = snap.chat.last().cloned();
+        if latest != self.last_chat {
+            if let Some(line) = &latest {
+                self.say(line.clone(), false);
+            }
+            self.last_chat = latest;
+        }
+        if snap.note != self.last_note {
+            self.last_note = snap.note.clone();
+            if !snap.note.is_empty() {
+                self.say(snap.note.clone(), false);
+            }
+        }
+    }
+
+    /// Pasted text and dropped files.
+    fn take_input(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        let typing = ctx.wants_keyboard_input();
+        let pasted: Vec<String> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Paste(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        let asked = std::mem::take(&mut self.paste_asked);
+        if snap.screen == Screen::Lobby && self.unlocked() && (!typing || asked) {
+            for text in pasted {
+                let me = self.me.as_ref().map(|m| m.public);
+                if let Some(miss) = self.flow.paste(&text, me.as_ref(), asked) {
+                    self.say(miss.words(), true);
+                }
+            }
+        }
+        let (hovering, dropped) = ctx.input(|i| {
+            (
+                !i.raw.hovered_files.is_empty(),
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        self.files_hovering = hovering;
+        if !dropped.is_empty() {
+            if snap.screen == Screen::Live {
+                for path in dropped {
+                    self.session.send_file(path);
+                }
+                self.tray_open = true;
+                self.tray_tab = TrayTab::Files;
+            } else {
+                self.say("Join a party first, then drop a file to share it.", false);
+            }
+        }
     }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.styled {
-            theme::install(ctx, self.reduced);
-            self.styled = true;
+        self.now = ctx.input(|i| i.time);
+        self.reduced = self.system_reduced || self.settings.calm;
+        let obsidian = self.obsidian();
+        if self.styled_for != Some((obsidian, self.reduced)) {
+            self.styled_for = Some((obsidian, self.reduced));
+            ctx.set_visuals(theme::visuals(&theme::palette(obsidian)));
+            ctx.style_mut(|s| theme::set_motion(s, self.reduced));
         }
         self.stage_shot(ctx);
-        let pal = theme::palette(self.obsidian());
-        ctx.set_visuals(theme::visuals(&pal));
+        let pal = theme::palette(obsidian);
         let mut snap = self.session.snapshot();
         if let Some(forced) = &self.force {
             snap = forced.clone();
@@ -479,72 +830,94 @@ impl eframe::App for App {
                 sending::cue::play(snap.chime_kind);
             }
         }
-        let now = ctx.input(|i| i.time);
+        self.poll_invite(ctx);
+        self.track(&snap);
+        self.take_input(ctx, &snap);
         if !self.demo {
             if let Some(roll) = self.dice {
-                if now - roll.started > 2.8 {
+                if self.now - roll.started > 2.8 {
                     self.dice = None;
                 }
             }
         }
-        let moving = snap.screen == state::Screen::Live
+
+        let fresh_page = self.now - self.page_at.max(self.screen_at).max(self.prompt_at) < 0.4;
+        let toast_up = self.toast.as_ref().is_some_and(|t| self.now - t.at < 5.0);
+        let busy = matches!(snap.screen, Screen::Waiting | Screen::Live);
+        if busy
             || self.dice.is_some()
+            || fresh_page
+            || toast_up
+            || self.arm_repaint
             || self.shot.is_some()
-            || (self.desk == Desk::Hero && self.step_at >= 0.0 && now - self.step_at < 0.45);
-        if moving || snap.screen != state::Screen::Lobby || self.arm_repaint {
+        {
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.invite_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
-        if snap.screen != state::Screen::Lobby {
+        if snap.screen != Screen::Lobby {
             self.arm_repaint = false;
         }
         self.hold_talk = false;
-        let frame = egui::Frame::new().inner_margin(22.0).fill(pal.bg);
-        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            look::backdrop(
-                ui.painter(),
-                ui.max_rect(),
-                &pal,
-                if moving && !self.reduced {
-                    theme::pulse(now, false)
-                } else {
-                    0.0
-                },
-            );
-            let screen = snap.screen;
-            let unlocked = self.demo || self.me.is_some();
-            match screen {
-                state::Screen::Lobby if self.desk == Desk::Hero && unlocked => {
-                    self.hero_page(ui, &pal)
-                }
-                state::Screen::Lobby if self.desk == Desk::Settings && unlocked => {
-                    self.settings_page(ui, &pal)
-                }
-                state::Screen::Lobby => self.lobby(ui, &pal),
-                state::Screen::Waiting => self.waiting(ui, &snap, &pal),
-                state::Screen::Live => self.live(ui, &snap, &pal),
-                state::Screen::Ended => self.ended(ui, &snap, &pal),
-            }
-            if let Some(roll) = self.dice {
-                look::dice_overlay(
-                    ui,
-                    &pal,
-                    roll.sides,
-                    roll.face,
-                    (now - roll.started) as f32,
-                    self.reduced,
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(pal.bg))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let moving = busy && !self.reduced;
+                look::backdrop(ui.painter(), rect, &pal, self.now, moving);
+                let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), BAR));
+                let body = Rect::from_min_max(Pos2::new(rect.left(), bar.bottom()), rect.max);
+                let since = match snap.screen {
+                    Screen::Lobby => self.page_at.max(self.screen_at),
+                    _ => self.screen_at,
+                };
+                let shown = theme::fade(self.now, since, 0.32, self.reduced);
+                ui.scope_builder(
+                    UiBuilder::new().max_rect(body.translate(Vec2::new(0.0, (1.0 - shown) * 10.0))),
+                    |ui| {
+                        ui.set_opacity(shown);
+                        self.page(ui, &snap, &pal);
+                    },
                 );
-            }
-        });
-        self.sync_talk(ctx, &snap);
-        if snap.screen == state::Screen::Live && !ctx.wants_keyboard_input() && !self.demo {
-            if ctx.input(|i| i.key_pressed(egui::Key::M)) {
-                self.session.set_mute(!snap.muted);
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::O)) {
-                self.session.set_deafen(!snap.deafened);
-            }
+                self.top_bar(ui, bar, &snap, &pal);
+                if let Some(roll) = self.dice {
+                    look::dice_overlay(
+                        ui.painter(),
+                        rect,
+                        &pal,
+                        roll.sides,
+                        roll.face,
+                        (self.now - roll.started) as f32,
+                        self.reduced,
+                    );
+                }
+                if self.files_hovering && snap.screen == Screen::Live {
+                    call::drop_hint(ui, rect, &pal);
+                }
+                self.toast_view(ui, rect, &snap, &pal);
+            });
+        if self.lock_open {
+            self.lock_popover(ctx, &snap, &pal);
         }
+        self.sync_talk(ctx, &snap);
+        self.keys(ctx, &snap);
         self.capture(ctx);
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // Screenshots show resting controls, wherever the X pointer sits.
+        if self.demo {
+            raw.events.retain(|e| {
+                !matches!(
+                    e,
+                    egui::Event::PointerMoved(_)
+                        | egui::Event::MouseMoved(_)
+                        | egui::Event::PointerButton { .. }
+                )
+            });
+            raw.events.push(egui::Event::PointerGone);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -553,1409 +926,299 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn lobby(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        self.load_devices();
-        self.banner_line(ui, pal);
-        self.masthead(ui, pal, "The circle is open");
-        ui.add_space(6.0);
-        look::heading(ui, "Enter the tavern", 42.0, pal.text);
-        ui.label(
-            RichText::new("Pull up a chair. Voice in this room is sealed end to end.")
-                .color(pal.muted)
-                .font(theme::ui_font(17.0)),
-        );
-        if let Some(line) = self.you_line() {
-            ui.label(
-                RichText::new(line)
-                    .color(pal.gold)
-                    .font(theme::ui_font(14.0)),
-            );
-        }
-        if self.created {
-            ui.label("New identity on this computer. The terminal app uses the same one.");
-        }
-        if self.me.is_none() && !self.demo {
-            if self.sealed {
-                self.locked(ui, pal);
-            }
-            self.footer(ui, pal);
-            return;
-        }
-        ui.add_space(12.0);
-        let wide = ui.available_width() >= 860.0;
-        if wide {
-            ui.horizontal_top(|ui| {
-                let left = (ui.available_width() - 16.0) * 0.56;
-                ui.vertical(|ui| {
-                    ui.set_width(left);
-                    self.circle_list(ui, pal);
-                });
-                ui.add_space(16.0);
-                ui.vertical(|ui| {
-                    self.join_column(ui, pal);
-                });
-            });
-        } else {
-            self.join_column(ui, pal);
-            ui.add_space(8.0);
-            self.circle_list(ui, pal);
-        }
-        self.footer(ui, pal);
-    }
-
-    fn you_line(&self) -> Option<String> {
-        if self.demo {
-            return Some("You: 4f8a · 21c0".into());
-        }
-        self.me
-            .as_ref()
-            .map(|me| format!("You: {}", me.public.short()))
-    }
-
-    fn circle_list(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        ui.label(
-            RichText::new("CIRCLES")
-                .font(theme::display(14.0))
-                .color(pal.gold),
-        );
-        let names = self.party_names();
-        let open = self.peer.trim().is_empty();
-        if look::banner(
-            ui,
-            pal,
-            "Open hearth",
-            "Wait for anyone who knows the way",
-            open,
-        )
-        .clicked()
-        {
-            self.peer.clear();
-        }
-        if names.is_empty() {
-            ui.label(
-                RichText::new("No known circles yet. Paste a join line, or wait by the fire.")
-                    .color(pal.muted),
-            );
-        }
-        for name in &names {
-            let selected = self.peer == *name;
-            if look::banner(ui, pal, name, "A known circle", selected).clicked() {
-                self.peer.clone_from(name);
-            }
-        }
-        ui.add_space(8.0);
-        let relay = if self.relay.trim().is_empty() {
-            "No relay. Calls go direct.".to_string()
-        } else {
-            format!("Relay hearth · {}", self.relay.trim())
-        };
-        ui.label(
-            RichText::new(relay)
-                .color(pal.muted)
-                .font(theme::ui_font(14.0)),
-        );
-    }
-
-    fn party_names(&self) -> Vec<String> {
-        if self.demo {
-            return self.demo_names.clone();
-        }
-        self.home
-            .as_ref()
-            .and_then(|h| h.contacts().ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|c| c.name)
-            .collect()
-    }
-
-    fn join_column(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        ui.label(
-            RichText::new("JOIN")
-                .font(theme::display(14.0))
-                .color(pal.gold),
-        );
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut self.peer)
-                .hint_text(HINT)
-                .desired_width(f32::INFINITY),
-        );
-        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        ui.add_space(4.0);
-        ui.label(RichText::new("Relay (blank is off)").color(pal.muted));
-        let relay = ui.add(
-            egui::TextEdit::singleline(&mut self.relay)
-                .hint_text("relay.example.com:7601")
-                .desired_width(f32::INFINITY),
-        );
-        if relay.lost_focus() && !self.demo {
-            if let Err(e) = self.commit_relay() {
-                self.banner = e;
-            }
-        }
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            if look::command(ui, pal, "Call", "Enter", true).clicked() || enter {
-                self.go(true);
-            }
-            if look::command(ui, pal, "Wait", "Wait by the fire", false).clicked() {
-                self.go(false);
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            if look::command(ui, pal, "Create invite", "One use, seven days", false).clicked() {
-                self.create_invite();
-            }
-            if look::command(
-                ui,
-                pal,
-                "Character",
-                "Name, ancestry, class, sigil, color",
-                false,
-            )
-            .clicked()
-            {
-                self.open_character();
-            }
-            if look::command(ui, pal, "Settings", "Devices, ward theme, keys", false).clicked() {
-                self.desk = Desk::Settings;
-            }
-        });
-        ui.label(
-            RichText::new("Enter calls the name in the box.")
-                .color(pal.gold_dim)
-                .font(theme::ui_font(13.0)),
-        );
-        if !self.invite_line.is_empty() {
-            self.invite_box(ui, pal);
-        }
-    }
-
-    fn locked(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        ui.add_space(18.0);
-        look::heading(ui, "The chest is sealed", 32.0, pal.text);
-        ui.label("This identity is sealed. The passphrase is not saved.");
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut self.passphrase)
-                .password(true)
-                .hint_text("Passphrase")
-                .desired_width(f32::INFINITY),
-        );
-        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if look::command(ui, pal, "Unlock", "", true).clicked() || enter {
-            self.unlock();
-        }
-    }
-
-    fn invite_box(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new("Join line (works once, for 7 days)")
-                .color(pal.gold)
-                .font(theme::display(16.0)),
-        );
-        let mut shown = self.invite_line.clone();
-        ui.add(
-            egui::TextEdit::multiline(&mut shown)
-                .font(egui::TextStyle::Monospace)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY),
-        );
-        if look::command(ui, pal, "Copy", "Copy the join line", false).clicked() {
-            copy_text(ui, &self.invite_line);
-            self.banner = "Copied the join line.".into();
-        }
-    }
-
-    fn settings_page(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        self.load_devices();
-        self.banner_line(ui, pal);
-        self.masthead(ui, pal, "The back room");
-        ui.add_space(4.0);
-        look::heading(ui, "Settings", 36.0, pal.text);
-        let room = (ui.available_height() - 88.0).clamp(220.0, 480.0);
-        let (scroll_rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), room), egui::Sense::hover());
-        ui.scope_builder(egui::UiBuilder::new().max_rect(scroll_rect), |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("settings")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                ui.label(
-                    RichText::new("THEME")
-                        .font(theme::display(14.0))
-                        .color(pal.gold),
-                );
-                let obsidian = self.obsidian();
-                if look::banner(
-                    ui,
-                    pal,
-                    "Obsidian",
-                    "Charcoal, gold, and ember. The default war-room.",
-                    obsidian,
-                )
-                .clicked()
-                    && !obsidian
-                {
-                    self.settings.theme = Some(state::ThemeChoice::Dark);
-                    self.persist();
-                }
-                if look::banner(
-                    ui,
-                    pal,
-                    "Parchment",
-                    "A lighter page, if you want it. Not the default.",
-                    !obsidian,
-                )
-                .clicked()
-                    && obsidian
-                {
-                    self.settings.theme = Some(state::ThemeChoice::Light);
-                    self.persist();
-                }
-                ui.add_space(8.0);
-                self.device_rows(ui);
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("RUNES")
-                        .font(theme::display(14.0))
-                        .color(pal.gold),
-                );
-                ui.label(
-                    RichText::new("These are on unless you douse them. A lit rune is the feature, not a warning.")
-                        .color(pal.muted),
-                );
-                self.rune_row(ui, pal, false);
-                ui.add_space(6.0);
-                if toggle_line(ui, pal, &mut self.settings.cues, "Sound cues").changed() {
-                    self.persist();
-                }
-                let was = self.settings.global_ptt;
-                if toggle_line(ui, pal, &mut self.settings.global_ptt, "Global push-to-talk").changed()
-                {
-                    if self.settings.global_ptt && !was && !hotkey::available() {
-                        self.banner =
-                            "This session can't see a global key. Hold Space in the window.".into();
-                    }
-                    self.persist();
-                }
-                ui.label(
-                    RichText::new(
-                        "Off until you turn it on. It reads whether the key is held, even when another app is in front, and it does not take the key. It does not ask macOS for Accessibility or Input Monitoring. If the system hides that read, hold Space in this window. On Linux it needs X11 or XWayland.",
-                    )
-                    .color(pal.muted)
-                    .font(theme::ui_font(14.0)),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Global key");
-                    for key in [GlobalKey::Alt, GlobalKey::Ctrl, GlobalKey::Space, GlobalKey::F13] {
-                        let on = GlobalKey::parse(&self.settings.global_key) == key;
-                        if ui.selectable_label(on, key.label()).clicked() {
-                            self.settings.global_key = key.as_str().into();
-                            self.persist();
-                        }
-                    }
-                });
-                ui.label("Save folder for incoming files (blank uses Downloads)");
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.save_folder)
-                        .hint_text("~/Downloads")
-                        .desired_width(f32::INFINITY),
-                );
-                if resp.lost_focus() {
-                    self.commit_folder();
-                }
-            });
-        });
-        ui.add_space(12.0);
-        if look::command(ui, pal, "Back to the tavern", "", false).clicked() {
-            self.desk = Desk::Tavern;
-        }
-        self.footer(ui, pal);
-    }
-
-    fn commit_folder(&mut self) {
-        let trimmed = self.save_folder.trim();
-        if trimmed.is_empty() {
-            self.settings.save_dir = None;
-        } else {
-            let path = sending::transfer::clean_typed_path(trimmed);
-            if path.is_dir() {
-                self.settings.save_dir = Some(self.save_folder.trim().to_string());
-                self.banner.clear();
-            } else {
-                self.banner = "That folder does not exist yet.".into();
-            }
-        }
-        self.persist();
-    }
-
-    fn device_rows(&mut self, ui: &mut egui::Ui) {
-        let inputs = self.inputs.clone();
-        let outputs = self.outputs.clone();
-        ui.horizontal_wrapped(|ui| {
-            if let Some(pick) = device_menu(ui, "Mic", &self.settings.input, &inputs) {
-                self.settings.input = pick;
-                self.persist();
-            }
-            if let Some(pick) = device_menu(ui, "Speaker", &self.settings.output, &outputs) {
-                self.settings.output = pick;
-                self.persist();
-            }
-            if ui.button("Refresh devices").clicked() {
-                self.devices_loaded = false;
-                self.load_devices();
-            }
-        });
-    }
-
-    fn rune_row(&mut self, ui: &mut egui::Ui, pal: &Palette, live: bool) {
-        ui.horizontal_wrapped(|ui| {
-            if look::icon_button(
-                ui,
-                pal,
-                Mark::Echo,
-                "Echo",
-                self.settings.echo_cancel,
-                "Echo cancel. Douses the speaker coming back through the mic.",
-            )
-            .clicked()
-            {
-                self.settings.echo_cancel = !self.settings.echo_cancel;
-                self.persist();
-                if live {
-                    self.session.set_echo(self.settings.echo_cancel);
-                }
-            }
-            if look::icon_button(
-                ui,
-                pal,
-                Mark::Noise,
-                "Noise",
-                self.settings.denoise,
-                "Noise suppression. Softens the room behind your voice.",
-            )
-            .clicked()
-            {
-                self.settings.denoise = !self.settings.denoise;
-                self.persist();
-                if live {
-                    self.session.set_denoise(self.settings.denoise);
-                }
-            }
-            if look::icon_button(
-                ui,
-                pal,
-                Mark::Gain,
-                "Gain",
-                self.settings.agc,
-                "Auto gain. Lifts a quiet microphone.",
-            )
-            .clicked()
-            {
-                self.settings.agc = !self.settings.agc;
-                self.persist();
-                if live {
-                    self.session.set_agc(self.settings.agc);
-                }
-            }
-            if look::icon_button(
-                ui,
-                pal,
-                Mark::Talk,
-                "Push",
-                self.settings.ptt,
-                "Push to talk. When lit, hold Space or the talk button.",
-            )
-            .clicked()
-            {
-                self.settings.ptt = !self.settings.ptt;
-                self.persist();
-                if live {
-                    self.session.set_ptt(self.settings.ptt);
-                }
-            }
-        });
-    }
-
-    fn waiting(&mut self, ui: &mut egui::Ui, snap: &Snapshot, pal: &Palette) {
-        self.banner_line(ui, pal);
-        self.masthead(ui, pal, "Hold the circle");
-        ui.add_space(28.0);
-        let now = ui.input(|i| i.time);
-        let (rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), egui::Sense::hover());
-        look::ward(
-            ui.painter(),
-            rect.center(),
-            36.0 + if self.reduced {
-                0.0
-            } else {
-                theme::pulse(now, false) * 4.0
+    fn page(&mut self, ui: &mut egui::Ui, snap: &Snapshot, pal: &Palette) {
+        match snap.screen {
+            Screen::Lobby if !self.unlocked() => self.unlock_page(ui, pal),
+            Screen::Lobby => match self.flow.page {
+                Page::Home => self.home_page(ui, pal),
+                Page::Character => self.sheet_page(ui, pal),
+                Page::Settings => self.settings_page(ui, pal),
             },
-            pal,
-            theme::pulse(now, self.reduced),
-        );
-        let big = if snap.flavor.is_empty() {
-            snap.headline.as_str()
-        } else {
-            snap.flavor.as_str()
-        };
-        look::heading(ui, big, 48.0, pal.gold);
-        if snap.flavor != snap.headline && !snap.headline.is_empty() {
-            ui.label(RichText::new(&snap.headline).color(pal.muted).size(14.0));
+            Screen::Waiting => self.waiting_page(ui, snap, pal),
+            Screen::Live => self.live_page(ui, snap, pal),
+            Screen::Ended => self.ended_page(ui, snap, pal),
         }
-        if !snap.detail.is_empty() {
-            ui.label(RichText::new(&snap.detail).size(20.0));
-        }
-        ui.label(
-            RichText::new(state::clock(snap.elapsed))
-                .font(theme::display(20.0))
-                .color(pal.text),
-        );
-        if !snap.note.is_empty() {
-            ui.label(&snap.note);
-        }
-        ui.add_space(16.0);
-        if look::command(ui, pal, "Cancel", "", false).clicked() {
-            self.session.cancel();
-        }
-        self.footer(ui, pal);
     }
 
-    fn live(&mut self, ui: &mut egui::Ui, snap: &Snapshot, pal: &Palette) {
-        self.banner_line(ui, pal);
-        let clock = state::clock(snap.elapsed);
-        self.masthead(ui, pal, &clock);
-        let big = if snap.flavor.is_empty() {
-            snap.headline.as_str()
-        } else {
-            snap.flavor.as_str()
-        };
-        ui.horizontal(|ui| {
-            look::heading(ui, big, 36.0, flavor_color(big, pal));
-            if !snap.headline.is_empty() && snap.headline != big {
-                ui.label(RichText::new(&snap.headline).color(pal.muted).size(14.0));
-            }
+    fn keys(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        if ctx.wants_keyboard_input() || self.demo {
+            return;
+        }
+        let (m, o, esc, enter) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::M),
+                i.key_pressed(egui::Key::O),
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Enter),
+            )
         });
-        if !snap.detail.is_empty() {
-            ui.label(RichText::new(&snap.detail).color(pal.muted));
-        }
-        if !snap.safety.is_empty() {
-            ui.label(
-                RichText::new(format!("Safety number  {}", snap.safety))
-                    .font(theme::mono(14.0))
-                    .color(pal.gold),
-            );
-        }
-        if let Some(offer) = snap.offer.clone() {
-            ui.add_space(6.0);
-            self.offer_panel(ui, pal, &offer);
-        }
-        let now = ui.input(|i| i.time);
-        let (mine, others) = split_party(snap);
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.set_min_width(ui.available_width());
-            for face in &others {
-                let (line, title, level) = theme::split_blurb(&face.subtitle);
-                let status = theme::banner_for(false, face.meter, false, face.subtitle.is_empty());
-                look::portrait(
-                    ui,
-                    pal,
-                    &Portrait {
-                        name: &face.name,
-                        line: &line,
-                        title: &title,
-                        level,
-                        sigil: face.sigil,
-                        ink: face.ink,
-                        meter: face.meter,
-                        status,
-                    },
-                    now,
-                    self.reduced,
-                );
-            }
-        });
-        if !snap.transfers.is_empty() {
-            for line in &snap.transfers {
-                ui.label(RichText::new(line).color(pal.muted));
-            }
-        }
-        ui.add_space(4.0);
-        if let Some(face) = mine {
-            let (xp_level, xp_frac, xp_label) = self.xp_readout();
-            let (line, title, parsed) = theme::split_blurb(&face.subtitle);
-            let level = if self.demo {
-                xp_level
-            } else {
-                parsed.max(xp_level)
-            };
-            let status = if snap.muted {
-                "Silenced"
-            } else if snap.flavor == "Attuning" {
-                "Attuning"
-            } else {
-                theme::banner_for(true, face.meter, false, false)
-            };
-            look::hud(
-                ui,
-                pal,
-                &Portrait {
-                    name: &face.name,
-                    line: &line,
-                    title: &title,
-                    level,
-                    sigil: face.sigil,
-                    ink: face.ink,
-                    meter: face.meter,
-                    status,
-                },
-                xp_frac,
-                &xp_label,
-                now,
-                self.reduced,
-            );
-        }
-        ui.add_space(6.0);
-        if self.dice_open {
-            ui.horizontal_wrapped(|ui| {
-                for sides in [4u32, 6, 8, 10, 12, 20, 100] {
-                    let label = format!("d{sides}");
-                    if look::command(ui, pal, &label, "Roll and send", sides == 20).clicked() {
-                        self.roll(sides, now);
-                        self.dice_open = false;
+        match snap.screen {
+            Screen::Live => {
+                if m {
+                    self.session.set_mute(!snap.muted);
+                }
+                if o {
+                    self.session.set_deafen(!snap.deafened);
+                }
+                if esc {
+                    if self.lock_open {
+                        self.lock_open = false;
+                    } else {
+                        self.tray_open = false;
                     }
                 }
-            });
+            }
+            Screen::Lobby => {
+                if self.flow.prompt.is_some() {
+                    if enter {
+                        if let Some(go) = self.flow.accept_prompt() {
+                            self.join(go);
+                        }
+                    } else if esc {
+                        self.flow.dismiss_prompt();
+                    }
+                } else if esc {
+                    if self.lock_open {
+                        self.lock_open = false;
+                    } else if self.flow.page != Page::Home {
+                        self.flow.page = Page::Home;
+                    }
+                }
+            }
+            Screen::Waiting | Screen::Ended => {
+                if esc {
+                    self.lock_open = false;
+                }
+            }
         }
-        ui.horizontal_wrapped(|ui| {
-            let (mic_mark, mic_word) = if snap.muted {
-                (Mark::MicOff, "Muted")
-            } else {
-                (Mark::Mic, "Mic")
-            };
-            if look::icon_button(
-                ui,
-                pal,
-                mic_mark,
-                mic_word,
-                snap.muted,
-                "Mute the microphone.  M",
-            )
-            .clicked()
-            {
-                self.session.set_mute(!snap.muted);
-            }
-            let (ear_mark, ear_word) = if snap.deafened {
-                (Mark::Deaf, "Deaf")
-            } else {
-                (Mark::Hear, "Hear")
-            };
-            if look::icon_button(
-                ui,
-                pal,
-                ear_mark,
-                ear_word,
-                snap.deafened,
-                "Deafen. Silence the room.  O",
-            )
-            .clicked()
-            {
-                self.session.set_deafen(!snap.deafened);
-            }
-            self.call_runes(ui, pal, snap);
-            if look::icon_button(
-                ui,
-                pal,
-                Mark::Dice,
-                "Roll",
-                self.dice_open,
-                "Open the dice.",
-            )
-            .clicked()
-            {
-                self.dice_open = !self.dice_open;
-            }
-            if look::icon_button(ui, pal, Mark::Leave, "Leave", false, "Leave the circle.")
-                .clicked()
-            {
-                self.session.leave();
-            }
-            if snap.ptt && look::hold_talk(ui, pal) {
-                self.hold_talk = true;
-            }
-        });
-        let hint = if snap.ptt {
-            let extra = if self.settings.global_ptt {
-                format!(
-                    " Global key: {}.",
-                    GlobalKey::parse(&self.settings.global_key).label()
-                )
-            } else {
-                String::new()
-            };
-            format!("M mute · O deafen · Space or Hold to talk.{extra}")
-        } else {
-            "M mute · O deafen · Voice activated. The mic starts off until you unmute.".into()
-        };
-        ui.label(
-            RichText::new(hint)
-                .color(pal.gold_dim)
-                .font(theme::ui_font(13.0)),
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui, bar: Rect, snap: &Snapshot, pal: &Palette) {
+        let pad = theme::scale(bar.width(), 28.0, 48.0);
+        let painter = ui.painter().clone();
+        let mid = bar.center().y;
+        let mark =
+            Rect::from_center_size(Pos2::new(bar.left() + pad + 10.0, mid), Vec2::splat(20.0));
+        look::glow(&painter, mark.center(), 26.0, theme::tint(pal.ember, 70));
+        look::paint_icon(&painter, mark, Icon::Spark, pal.ember_hi);
+        painter.text(
+            Pos2::new(mark.right() + 10.0, mid + 1.0),
+            Align2::LEFT_CENTER,
+            "SENDING",
+            theme::display(19.0),
+            pal.gold,
         );
-        if !snap.chat.is_empty() {
-            ui.add_space(6.0);
+        let mut right = bar.right() - pad;
+        let lobby_home =
+            snap.screen == Screen::Lobby && self.unlocked() && self.flow.page == Page::Home;
+        if lobby_home {
+            let gear = Rect::from_center_size(Pos2::new(right - 20.0, mid), Vec2::splat(40.0));
+            if look::icon_button(ui, pal, gear, Id::new("gear"), Icon::Gear, "Settings").clicked() {
+                self.open_page(Page::Settings);
+            }
+            right = gear.left() - 10.0;
+        }
+        if self.unlocked() {
+            let label = "Sealed";
+            let resp = look::lock_badge(ui, pal, Pos2::new(right, mid), label, self.lock_open)
+                .on_hover_text("End-to-end encrypted. Click for details.");
+            if resp.clicked() {
+                self.lock_open = !self.lock_open;
+            }
+            self.lock_anchor = resp.rect;
+        }
+        if matches!(snap.screen, Screen::Live) {
+            self.bar_title(&painter, bar, snap, pal);
+        }
+    }
+
+    fn lock_popover(&mut self, ctx: &egui::Context, snap: &Snapshot, pal: &Palette) {
+        let anchor = self.lock_anchor;
+        let area = egui::Area::new(Id::new("lock-popover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(anchor.right(), anchor.bottom() + 10.0))
+            .pivot(Align2::RIGHT_TOP)
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .inner_margin(egui::Margin::same(20))
+                    .corner_radius(16)
+                    .fill(pal.panel)
+                    .show(ui, |ui| {
+                        ui.set_width(340.0);
+                        self.lock_details(ui, snap, pal);
+                    });
+            });
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| !area.response.rect.contains(p) && !anchor.contains(p))
+        });
+        if clicked_outside {
+            self.lock_open = false;
+        }
+    }
+
+    fn lock_details(&self, ui: &mut egui::Ui, snap: &Snapshot, pal: &Palette) {
+        use egui::RichText;
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
+            look::paint_icon(ui.painter(), rect, Icon::Shield, pal.gold);
             ui.label(
-                RichText::new("TABLE")
-                    .font(theme::display(14.0))
-                    .color(pal.gold),
+                RichText::new("Sealed end to end")
+                    .font(theme::display(19.0))
+                    .color(pal.text),
             );
-            for line in snap.chat.iter().rev().take(4).rev() {
-                ui.label(line);
-            }
-        }
-        if !snap.note.is_empty() {
-            ui.add_space(6.0);
-            ui.label(&snap.note);
-        }
-        self.footer(ui, pal);
-    }
-
-    fn call_runes(&mut self, ui: &mut egui::Ui, pal: &Palette, snap: &Snapshot) {
-        // The live switches are the call's, and they are written back so the
-        // next call opens the same way.
-        if look::icon_button(ui, pal, Mark::Echo, "Echo", snap.echo, "Echo cancel.").clicked() {
-            self.settings.echo_cancel = !snap.echo;
-            self.persist();
-            self.session.set_echo(self.settings.echo_cancel);
-        }
-        if look::icon_button(
-            ui,
-            pal,
-            Mark::Noise,
-            "Noise",
-            snap.denoise,
-            "Noise suppression.",
-        )
-        .clicked()
-        {
-            self.settings.denoise = !snap.denoise;
-            self.persist();
-            self.session.set_denoise(self.settings.denoise);
-        }
-        if look::icon_button(ui, pal, Mark::Gain, "Gain", snap.agc, "Auto gain.").clicked() {
-            self.settings.agc = !snap.agc;
-            self.persist();
-            self.session.set_agc(self.settings.agc);
-        }
-    }
-
-    fn ended(&mut self, ui: &mut egui::Ui, snap: &Snapshot, pal: &Palette) {
-        self.banner_line(ui, pal);
-        self.masthead(ui, pal, "The circle closes");
-        ui.add_space(24.0);
-        let big = if snap.flavor.is_empty() {
-            snap.headline.as_str()
-        } else {
-            snap.flavor.as_str()
-        };
-        look::heading(ui, big, 42.0, pal.danger);
-        if !snap.detail.is_empty() {
-            ui.label(RichText::new(&snap.detail).size(20.0));
-        }
-        if !snap.note.is_empty() {
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(&snap.note)
-                    .font(theme::display(22.0))
-                    .color(pal.gold),
-            );
-        }
-        ui.add_space(16.0);
-        if look::command(ui, pal, "Back to the tavern", "", true).clicked() {
-            self.session.back_to_lobby();
-        }
-        self.footer(ui, pal);
-    }
-
-    fn open_character(&mut self) {
-        if let Some(home) = &self.home {
-            if let Ok(Some(hero)) = Hero::load(&home.sheet_path()) {
-                self.draft = Draft::from_hero(&hero);
-            }
-        }
-        self.step = 0;
-        self.step_at = -1.0;
-        self.desk = Desk::Hero;
-    }
-
-    fn commit_character(&mut self) {
-        if self.demo {
-            self.desk = Desk::Tavern;
-            return;
-        }
-        let Some(dir) = self.home.as_ref().map(|h| h.dir.clone()) else {
-            return;
-        };
-        let home = Home { dir };
-        match character::save(&home, &self.draft) {
-            Ok(hero) => {
-                self.banner = format!("Saved {}. {}", hero.name, hero.blurb());
-                self.draft = Draft::from_hero(&hero);
-                self.have_hero = true;
-                self.desk = Desk::Tavern;
-            }
-            Err(e) => self.banner = e,
-        }
-    }
-
-    fn hero_page(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        self.banner_line(ui, pal);
-        self.masthead(ui, pal, "The forging");
-        let title = if self.draft.editing {
-            "Revise your hero"
-        } else {
-            "Forge your hero"
-        };
-        look::heading(ui, title, 36.0, pal.text);
+        });
+        ui.add_space(4.0);
         ui.label(
             RichText::new(
-                "Friends see your name, ancestry, class, and level. The sigil and the color stay here.",
+                "Voice, chat, and files are encrypted between you and your friends. \
+                 Nobody in between can listen in, not even a relay.",
             )
+            .font(theme::ui_font(15.0))
             .color(pal.muted),
         );
-        ui.add_space(6.0);
-        look::step_pips(ui, pal, self.step as usize);
-        ui.add_space(8.0);
-        let now = ui.input(|i| i.time);
-        if self.step_at < 0.0 {
-            self.step_at = now;
-        }
-        let fade = theme::fade(now, self.step_at, 0.28, self.reduced);
-        let wide = ui.available_width() >= 980.0;
-        if wide {
-            ui.horizontal_top(|ui| {
-                let left = ui.available_width() - 340.0;
-                ui.vertical(|ui| {
-                    ui.set_width(left.max(420.0));
-                    self.hero_body(ui, pal, fade);
-                });
-                ui.add_space(16.0);
-                ui.vertical(|ui| {
-                    ui.set_min_width(300.0);
-                    self.hero_preview(ui, pal);
-                });
-            });
-        } else {
-            self.hero_preview(ui, pal);
-            ui.add_space(8.0);
-            self.hero_body(ui, pal, fade);
-        }
-    }
-
-    fn hero_preview(&self, ui: &mut egui::Ui, pal: &Palette) {
-        look::preview_card(
-            ui,
-            pal,
-            &self.draft.name,
-            self.draft.ancestry.name(),
-            self.draft.class.name(),
-            self.draft.sigil,
-            self.draft.ink,
-        );
-    }
-
-    fn hero_body(&mut self, ui: &mut egui::Ui, pal: &Palette, fade: f32) {
-        let slide = (1.0 - fade) * 28.0;
-        ui.set_opacity(fade);
-        // A plain horizontal() starts only one button tall, and a scroll area
-        // will not grow past that. Take the real column height instead.
-        let room = (ui.available_height() - 108.0).clamp(240.0, 640.0);
-        let width = ui.available_width();
-        egui::ScrollArea::vertical()
-            .id_salt("hero-step")
-            .max_height(room)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.set_min_width((width - 12.0).max(280.0));
-                ui.add_space(slide);
-                match self.step {
-                    0 => self.step_name(ui, pal),
-                    1 => self.step_ancestry(ui, pal),
-                    2 => self.step_class(ui, pal),
-                    3 => self.step_sigil(ui, pal),
-                    _ => self.step_color(ui, pal),
-                }
-                ui.add_space(16.0);
-            });
-        ui.set_opacity(1.0);
-        if self.step > 0 && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            let now = ui.input(|i| i.time);
-            self.next_step(now);
-        }
-        ui.add_space(8.0);
-        let now = ui.input(|i| i.time);
-        let last = self.step >= 4;
-        ui.horizontal_wrapped(|ui| {
-            if (self.step > 0 || self.have_hero)
-                && look::command(ui, pal, "Back", "", false).clicked()
-            {
-                self.prev_step(now);
-            }
-            let label = if last { "Take your seat" } else { "Next" };
-            if look::command(ui, pal, label, "Enter", true).clicked() {
-                self.next_step(now);
-            }
-        });
-        ui.label(
-            RichText::new("Enter continues.")
-                .color(pal.gold_dim)
-                .font(theme::ui_font(13.0)),
-        );
-        self.footer(ui, pal);
-    }
-
-    fn step_name(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        look::heading(ui, "What do they call you?", 28.0, pal.text);
-        ui.add_space(8.0);
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut self.draft.name)
-                .desired_width(f32::min(520.0, ui.available_width()))
-                .font(theme::display(28.0)),
-        );
-        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            let now = ui.input(|i| i.time);
-            self.next_step(now);
-        }
-    }
-
-    fn step_ancestry(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        look::heading(ui, "Choose an ancestry", 28.0, pal.text);
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            for ancestry in Ancestry::ALL {
-                let on = self.draft.ancestry == ancestry;
-                if look::ancestry_card(ui, pal, ancestry.name(), ancestry.blurb(), on).clicked() {
-                    self.draft.ancestry = ancestry;
-                }
-            }
-        });
-    }
-
-    fn step_class(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        look::heading(ui, "Choose a class", 28.0, pal.text);
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            for class in Class::ALL {
-                let on = self.draft.class == class;
-                let ink = hero::class_ink(class);
-                let resp = look::class_card(
-                    ui,
-                    pal,
-                    class.name(),
-                    class.blurb(),
-                    class.index() as u8,
-                    ink,
-                    on,
-                );
-                if on && self.demo {
-                    ui.scroll_to_rect_animation(
-                        resp.rect,
-                        Some(egui::Align::Center),
-                        egui::style::ScrollAnimation::none(),
-                    );
-                }
-                if resp.clicked() {
-                    self.pick_class(class);
-                }
-            }
-        });
-    }
-
-    fn pick_class(&mut self, class: Class) {
-        if self.draft.class == class {
-            return;
-        }
-        if self.draft.sigil == self.draft.class.index() as u8 {
-            self.draft.sigil = class.index() as u8;
-        }
-        self.draft.class = class;
-        self.draft.ink = hero::class_ink(class);
-    }
-
-    fn step_sigil(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        look::heading(ui, "Cut a sigil", 28.0, pal.text);
-        ui.label(
-            RichText::new("A mark for your card. It never leaves this computer.").color(pal.muted),
-        );
-        let ink = Color32::from_rgb(self.draft.ink[0], self.draft.ink[1], self.draft.ink[2]);
-        ui.horizontal_wrapped(|ui| {
-            for kind in 0..hero::SIGIL_COUNT {
-                let on = self.draft.sigil == kind;
-                if look::sigil_cell(ui, pal, kind, ink, on).clicked() {
-                    self.draft.sigil = kind;
-                }
-            }
-        });
-    }
-
-    fn step_color(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        look::heading(ui, "Choose a color", 28.0, pal.text);
-        ui.label(
-            RichText::new("Ink for the sigil. Friends still only see the words on your card.")
-                .color(pal.muted),
-        );
-        ui.horizontal_wrapped(|ui| {
-            for class in Class::ALL {
-                let rgb = hero::class_ink(class);
-                let on = self.draft.ink == rgb;
-                if look::ink_swatch(ui, pal, rgb, class.name(), on).clicked() {
-                    self.draft.ink = rgb;
-                }
-            }
-        });
-    }
-
-    fn next_step(&mut self, now: f64) {
-        if self.step == 0 && hero::clean_name(&self.draft.name).is_empty() {
-            self.banner = "Every hero needs a name.".into();
-            return;
-        }
-        if self.step >= 4 {
-            self.commit_character();
-            return;
-        }
-        self.step += 1;
-        self.step_at = now;
-        self.banner.clear();
-    }
-
-    fn prev_step(&mut self, now: f64) {
-        if self.step == 0 {
-            if self.have_hero {
-                self.desk = Desk::Tavern;
-            }
-            return;
-        }
-        self.step -= 1;
-        self.step_at = now;
-    }
-
-    fn offer_panel(&mut self, ui: &mut egui::Ui, pal: &Palette, offer: &state::Offer) {
-        let leg = offer.leg;
-        let id = offer.id;
-        ui.label(
-            RichText::new(format!(
-                "Incoming file: {} ({})",
-                offer.name,
-                sending::transfer::human_size(offer.size)
-            ))
-            .font(theme::display(18.0))
-            .color(pal.gold),
-        );
-        ui.label("Save folder");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.save_folder)
-                .hint_text("~/Downloads")
-                .desired_width(f32::INFINITY),
-        );
-        ui.horizontal(|ui| {
-            if look::command(ui, pal, "Accept", "", true).clicked() {
-                self.take_file(leg, id);
-            }
-            if look::command(ui, pal, "Decline", "", false).clicked() {
-                self.session.decline_offer(leg, id);
-            }
-        });
-    }
-
-    fn take_file(&mut self, leg: u8, id: u32) {
-        let path = if self.save_folder.trim().is_empty() {
-            sending::transfer::default_save_dir()
-        } else {
-            sending::transfer::clean_typed_path(&self.save_folder)
-        };
-        if !path.is_dir() {
-            self.banner = "That folder does not exist yet.".into();
-            return;
-        }
-        if !self.save_folder.trim().is_empty() {
-            self.settings.save_dir = Some(self.save_folder.trim().to_string());
-            self.persist();
-        }
-        self.session.set_save_dir(path);
-        self.session.accept_offer(leg, id);
-        self.banner.clear();
-    }
-
-    fn roll(&mut self, sides: u32, now: f64) {
-        let face = OsDice.roll(sides);
-        let who = self.draft.name.clone();
-        if self.settings.cues && !self.demo {
-            sending::cue::play(Cue::Dice);
-        }
-        if !self.demo {
-            self.session.say(hero::roll_line(&who, sides, face));
-        }
-        self.dice = Some(DiceShow {
-            sides,
-            face,
-            started: now,
-        });
-    }
-
-    fn xp_readout(&self) -> (u32, f32, String) {
-        if self.demo {
-            return (4, 0.62, "Level 4  ·  848 / 1000 XP".into());
-        }
-        let Some(home) = &self.home else {
-            return (1, 0.0, "Level 1".into());
-        };
-        let Ok(Some(hero)) = Hero::load(&home.sheet_path()) else {
-            return (1, 0.0, "Level 1".into());
-        };
-        let level = hero.level();
-        let floor = hero::xp_for_level(level);
-        let ceil = hero::xp_for_level(level.saturating_add(1));
-        let span = ceil.saturating_sub(floor).max(1);
-        let into_level = hero.xp.saturating_sub(floor);
-        let frac = into_level as f32 / span as f32;
-        (
-            level,
-            frac,
-            format!("Level {level}  ·  {} / {ceil} XP", hero.xp),
-        )
-    }
-
-    fn banner_line(&self, ui: &mut egui::Ui, pal: &Palette) {
-        if !self.banner.is_empty() {
-            ui.label(
-                RichText::new(format!("Notice: {}", self.banner))
-                    .color(pal.danger)
-                    .font(theme::ui_font(16.0)),
-            );
+        let row = |ui: &mut egui::Ui, k: &str, v: &str| {
             ui.add_space(6.0);
-        }
-    }
-
-    fn masthead(&self, ui: &mut egui::Ui, pal: &Palette, kicker: &str) {
-        let now = ui.input(|i| i.time);
-        ui.horizontal(|ui| {
-            look::heading(ui, "Sending", 26.0, pal.gold);
+            ui.label(RichText::new(k).font(theme::strong(13.0)).color(pal.faint));
+            ui.label(RichText::new(v).font(theme::mono(14.0)).color(pal.text));
+        };
+        if snap.screen == Screen::Live {
+            let route = if snap.route.contains("RELAY") || snap.route.eq_ignore_ascii_case("relay")
+            {
+                "Through your relay. It passes sealed packets and can't read them."
+            } else {
+                "Straight between your computers."
+            };
+            ui.add_space(6.0);
             ui.label(
-                RichText::new(kicker)
-                    .color(pal.muted)
-                    .font(theme::ui_font(14.0)),
+                RichText::new("Route")
+                    .font(theme::strong(13.0))
+                    .color(pal.faint),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (word, tip) = if self.demo || self.me.is_some() {
-                    (
-                        "Ward sealed",
-                        "Encrypted. The ward is locked. Voice and files stay sealed end to end.",
-                    )
-                } else if self.sealed {
-                    (
-                        "Ward locked",
-                        "This identity is sealed. Unlock it with the passphrase.",
-                    )
-                } else {
-                    ("Ward dark", "No identity on this computer yet.")
-                };
+            ui.label(
+                RichText::new(route)
+                    .font(theme::ui_font(15.0))
+                    .color(pal.text),
+            );
+            if !snap.safety.is_empty() {
+                row(ui, "Safety number", &snap.safety);
                 ui.label(
-                    RichText::new(word)
-                        .color(pal.gold)
-                        .font(theme::ui_font(15.0)),
+                    RichText::new(
+                        "Read it aloud together. If it matches, nobody is in the middle.",
+                    )
+                    .font(theme::ui_font(13.5))
+                    .color(pal.faint),
                 );
-                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
-                look::ward(
-                    ui.painter(),
-                    rect.center(),
-                    14.0,
-                    pal,
-                    theme::pulse(now, self.reduced),
-                );
-                resp.on_hover_text(tip);
-            });
-        });
-    }
-
-    fn footer(&self, ui: &mut egui::Ui, pal: &Palette) {
-        ui.add_space(14.0);
+            }
+        }
+        let id = if self.demo {
+            "4F8A21C0".to_string()
+        } else {
+            self.me
+                .as_ref()
+                .map(|m| m.public.short())
+                .unwrap_or_default()
+        };
+        if !id.is_empty() {
+            row(ui, "Your ID", &id);
+        }
+        ui.add_space(8.0);
         ui.label(
             RichText::new(format!(
                 "Sending {}  ·  protocol {PROTOCOL_VERSION}",
                 env!("CARGO_PKG_VERSION")
             ))
-            .color(pal.gold_dim)
-            .font(theme::ui_font(13.0)),
+            .font(theme::ui_font(13.0))
+            .color(pal.faint),
         );
     }
 
-    fn stage_shot(&mut self, ctx: &egui::Context) {
-        let Some(index) = self.shot.as_ref().map(|s| s.index) else {
+    fn toast_view(&mut self, ui: &mut egui::Ui, rect: Rect, snap: &Snapshot, pal: &Palette) {
+        let Some(toast) = &self.toast else {
             return;
         };
-        if self.shot.as_ref().is_some_and(|s| s.done) {
+        let age = (self.now - toast.at) as f32;
+        let life = if toast.warn { 6.5 } else { 4.5 };
+        if age > life {
+            self.toast = None;
             return;
         }
-        if self.staged == Some(index) {
-            return;
-        }
-        let now = ctx.input(|i| i.time);
-        self.force = None;
-        self.dice = None;
-        self.dice_open = false;
-        self.banner.clear();
-        self.desk = Desk::Tavern;
-        self.draft.ancestry = Ancestry::Human;
-        self.draft.class = Class::Bard;
-        self.draft.sigil = 1;
-        self.draft.ink = hero::class_ink(Class::Bard);
-        self.draft.name = "Thalia".into();
-        self.draft.editing = false;
-        match theme::SHOTS.get(index).copied().unwrap_or("lobby") {
-            "create-name" => {
-                self.desk = Desk::Hero;
-                self.step = 0;
-                self.draft.name.clear();
-                self.step_at = now - 10.0;
-            }
-            "create-ancestry" => {
-                self.desk = Desk::Hero;
-                self.step = 1;
-                self.draft.ancestry = Ancestry::Elf;
-                self.step_at = now - 10.0;
-            }
-            "create-class" => {
-                self.desk = Desk::Hero;
-                self.step = 2;
-                self.draft.ancestry = Ancestry::Elf;
-                self.pick_class(Class::Wizard);
-                self.step_at = now - 10.0;
-            }
-            "create-sigil" => {
-                self.desk = Desk::Hero;
-                self.step = 3;
-                self.draft.ancestry = Ancestry::Elf;
-                self.pick_class(Class::Wizard);
-                self.draft.sigil = 2;
-                self.step_at = now - 10.0;
-            }
-            "create-color" => {
-                self.desk = Desk::Hero;
-                self.step = 4;
-                self.draft.ancestry = Ancestry::Elf;
-                self.pick_class(Class::Wizard);
-                self.draft.sigil = 2;
-                self.step_at = now - 10.0;
-            }
-            "call" => self.force = Some(mock_call()),
-            "dice" => {
-                self.force = Some(mock_call());
-                self.dice = Some(DiceShow {
-                    sides: 20,
-                    face: 20,
-                    started: now - 5.0,
-                });
-            }
-            "settings" => self.desk = Desk::Settings,
-            _ => {}
-        }
-        self.staged = Some(index);
-    }
-
-    fn capture(&mut self, ctx: &egui::Context) {
-        let Some(shot) = &mut self.shot else {
-            return;
-        };
-        shot.frames = shot.frames.saturating_add(1);
-        if shot.done || shot.frames > 500 {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        let found = ctx.input(|i| {
-            i.events.iter().find_map(|event| {
-                if let egui::Event::Screenshot {
-                    image, user_data, ..
-                } = event
-                {
-                    let name = user_data
-                        .data
-                        .as_ref()
-                        .and_then(|data| data.downcast_ref::<String>())
-                        .cloned()?;
-                    Some((name, image.clone()))
-                } else {
-                    None
-                }
-            })
-        });
-        if let Some((name, image)) = found {
-            let dark = crate::png::mean_luma(&image);
-            let retry = (dark < 8.0 || image.size[0] < 32) && shot.retries < 8;
-            if retry {
-                shot.retries = shot.retries.saturating_add(1);
-                shot.armed = false;
-                shot.warm = 0;
-            } else {
-                let path = shot.dir.join(format!("{name}.png"));
-                if let Err(err) = crate::png::write(&path, &image) {
-                    eprintln!("shot {name} failed: {err}");
-                } else {
-                    eprintln!(
-                        "shot {name} {}x{} luma {dark:.1}",
-                        image.size[0], image.size[1]
-                    );
-                }
-                shot.index = shot.index.saturating_add(1);
-                shot.warm = 0;
-                shot.armed = false;
-                shot.retries = 0;
-                self.staged = None;
-                if shot.index >= theme::SHOTS.len() {
-                    shot.done = true;
-                }
-            }
-        }
-        let shot = self.shot.as_mut().unwrap();
-        if shot.done {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        if shot.warm < 5 {
-            shot.warm = shot.warm.saturating_add(1);
-        } else if !shot.armed {
-            let name = theme::SHOTS
-                .get(shot.index)
-                .copied()
-                .unwrap_or("lobby")
-                .to_string();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(name)));
-            shot.armed = true;
-        }
-        ctx.request_repaint();
-    }
-}
-
-fn split_party(snap: &Snapshot) -> (Option<state::Face>, Vec<state::Face>) {
-    let mut mine = None;
-    let mut others = Vec::new();
-    for face in &snap.faces {
-        if face.me && mine.is_none() {
-            mine = Some(face.clone());
+        let a = if self.reduced {
+            1.0
         } else {
-            others.push(face.clone());
-        }
-    }
-    (mine, others)
-}
-
-fn mock_call() -> Snapshot {
-    Snapshot {
-        screen: state::Screen::Live,
-        headline: "MIC OFF".into(),
-        flavor: "Silenced".into(),
-        detail: "Four at the table".into(),
-        muted: true,
-        ptt: true,
-        echo: true,
-        denoise: true,
-        agc: true,
-        elapsed: Duration::from_secs(12 * 60 + 34),
-        route: "direct".into(),
-        safety: "4821 9033 7712 0048".into(),
-        speaker: 0.72,
-        faces: vec![
-            state::Face {
-                name: "Thalia".into(),
-                subtitle: "Human Wizard 4 (Apprentice)".into(),
-                meter: 0.0,
-                me: true,
-                sigil: Class::Wizard.index() as u8,
-                ink: hero::class_ink(Class::Wizard),
-            },
-            state::Face {
-                name: "Mira".into(),
-                subtitle: "Elf Bard 5 (Troubadour)".into(),
-                meter: 0.86,
-                me: false,
-                sigil: Class::Bard.index() as u8,
-                ink: hero::class_ink(Class::Bard),
-            },
-            state::Face {
-                name: "Torin".into(),
-                subtitle: "Dwarf Fighter 3 (Recruit)".into(),
-                meter: 0.08,
-                me: false,
-                sigil: Class::Fighter.index() as u8,
-                ink: hero::class_ink(Class::Fighter),
-            },
-            state::Face {
-                name: "Vesper".into(),
-                subtitle: String::new(),
-                meter: 0.0,
-                me: false,
-                sigil: Class::Rogue.index() as u8,
-                ink: hero::class_ink(Class::Rogue),
-            },
-        ],
-        chat: vec!["Mira rolls 1d20: 14.".into()],
-        ..Default::default()
-    }
-}
-
-fn flavor_color(word: &str, pal: &Palette) -> Color32 {
-    match word {
-        "Casting" | "In the circle" | "LIVE" | "SPEAKING" => pal.ok,
-        "Silenced" | "Muffled" | "MIC OFF" | "SOUND OFF" | "SILENT" => pal.danger,
-        "Ready" | "Attuning" | "Calling" | "Reconnecting" | "READY" | "ATTUNING" | "CALLING"
-        | "RECONNECTING" => pal.gold,
-        _ => pal.text,
-    }
-}
-
-fn toggle_line(ui: &mut egui::Ui, pal: &Palette, value: &mut bool, label: &str) -> egui::Response {
-    let resp = ui.checkbox(value, label);
-    if *value {
-        ui.painter().circle_filled(
-            resp.rect.left_center() + Vec2::new(8.0, 0.0),
-            0.0,
-            pal.ember,
+            theme::ease_out((age / 0.2).min(1.0))
+                * (1.0 - ((age - (life - 0.4)) / 0.4).clamp(0.0, 1.0))
+        };
+        let mut painter = ui.painter().clone().with_layer_id(egui::LayerId::new(
+            egui::Order::Foreground,
+            Id::new("toast"),
+        ));
+        painter.set_opacity(a);
+        let font = theme::strong(15.0);
+        let max_w = (rect.width() - 120.0).min(640.0);
+        let galley = painter.layout(toast.text.clone(), font, pal.text, max_w - 64.0);
+        let size = Vec2::new(galley.size().x + 64.0, galley.size().y + 24.0);
+        let lift = if snap.screen == Screen::Live {
+            132.0
+        } else {
+            34.0
+        };
+        let center = Pos2::new(
+            rect.center().x,
+            rect.bottom() - lift - size.y * 0.5 + (1.0 - a) * 8.0,
+        );
+        let card = Rect::from_center_size(center, size);
+        look::surface(&painter, card, pal, size.y.min(26.0), 0.6);
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(card.left() + 24.0, card.center().y),
+            Vec2::splat(18.0),
+        );
+        let (icon, color) = if toast.warn {
+            (Icon::Shield, pal.danger)
+        } else {
+            (Icon::Check, pal.gold)
+        };
+        look::paint_icon(&painter, icon_rect, icon, color);
+        painter.galley(
+            Pos2::new(card.left() + 42.0, card.top() + 12.0),
+            galley,
+            pal.text,
         );
     }
-    resp
 }
 
-fn device_menu(
+/// Section label used across pages.
+fn kicker(painter: &egui::Painter, pos: Pos2, text: &str, pal: &Palette) -> Rect {
+    painter.text(pos, Align2::LEFT_TOP, text, theme::strong(13.0), pal.gold)
+}
+
+/// A friend's mark when all we have is their name.
+fn friend_look(name: &str) -> (u8, [u8; 3]) {
+    let sigil = hero::mark_for(name);
+    let class = Class::ALL[sigil as usize % Class::ALL.len()];
+    (sigil, hero::class_ink(class))
+}
+
+/// Text field with the window's padding and font.
+fn field(
     ui: &mut egui::Ui,
-    label: &str,
-    current: &Option<String>,
-    choices: &[String],
-) -> Option<Option<String>> {
-    let shown = current.as_deref().unwrap_or("System default");
-    let mut picked = None;
-    ui.menu_button(format!("{label}: {shown}"), |ui| {
-        if ui.button("System default").clicked() {
-            picked = Some(None);
-            ui.close();
-        }
-        for name in choices {
-            if ui.button(name).clicked() {
-                picked = Some(Some(name.clone()));
-                ui.close();
-            }
-        }
-        if choices.is_empty() {
-            ui.label("No devices yet");
-        }
-    });
-    picked
-}
-
-fn copy_text(ui: &mut egui::Ui, text: &str) {
-    let text = text.to_string();
-    ui.ctx()
-        .output_mut(|o| o.commands.push(egui::OutputCommand::CopyText(text)));
+    rect: Rect,
+    text: &mut String,
+    hint: &str,
+    size: f32,
+) -> egui::Response {
+    ui.put(
+        rect,
+        egui::TextEdit::singleline(text)
+            .hint_text(hint)
+            .font(theme::strong(size))
+            .margin(egui::Margin::symmetric(
+                14,
+                ((rect.height() - size * 1.3) * 0.5).max(4.0) as i8,
+            ))
+            .desired_width(rect.width()),
+    )
 }
