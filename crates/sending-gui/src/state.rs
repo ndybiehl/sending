@@ -347,6 +347,8 @@ pub struct GuiSettings {
     /// Friends you have shared a table with, newest first, with the Unix
     /// time you last saw them.
     pub recent: Vec<(String, u64)>,
+    /// The gear last carried into a quest, by key.
+    pub quest_gear: Option<String>,
 }
 
 /// How many friends the home page remembers.
@@ -369,6 +371,7 @@ impl Default for GuiSettings {
             save_dir: None,
             calm: false,
             recent: Vec::new(),
+            quest_gear: None,
         }
     }
 }
@@ -441,6 +444,11 @@ impl GuiSettings {
                 }
                 "save_dir" => s.save_dir = nonempty(v),
                 "calm" => s.calm = flag(v, s.calm),
+                "quest_gear" => {
+                    s.quest_gear = nonempty(v).filter(|k| {
+                        k.len() <= 32 && k.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+                    })
+                }
                 "recent" => {
                     if let Some((name, when)) = v.rsplit_once(' ') {
                         if let Ok(when) = when.parse::<u64>() {
@@ -484,6 +492,9 @@ impl GuiSettings {
             out.push_str(&format!("save_dir={dir}\n"));
         }
         out.push_str(&format!("calm={}\n", bit(self.calm)));
+        if let Some(key) = &self.quest_gear {
+            out.push_str(&format!("quest_gear={key}\n"));
+        }
         for (name, when) in &self.recent {
             out.push_str(&format!("recent={name} {when}\n"));
         }
@@ -770,6 +781,7 @@ mod tests {
                 ("Mira".into(), 1_700_000_500),
                 ("Torin".into(), 1_700_000_000),
             ],
+            quest_gear: Some("oak-staff".into()),
         };
         let back = GuiSettings::parse(&s.to_file());
         assert_eq!(back, s);
@@ -793,6 +805,12 @@ mod tests {
         assert_eq!(loose.global_key, "alt");
         assert!(!loose.calm);
         assert!(loose.recent.is_empty());
+        assert_eq!(loose.quest_gear, None);
+        assert_eq!(GuiSettings::parse("quest_gear=Bad Key!\n").quest_gear, None);
+        assert_eq!(
+            GuiSettings::parse("quest_gear=thieves-tools\n").quest_gear.as_deref(),
+            Some("thieves-tools")
+        );
     }
 
     #[test]
