@@ -363,6 +363,13 @@ pub fn measure(painter: &Painter, s: &str, font: FontId) -> Vec2 {
         .size()
 }
 
+/// The size of `s` wrapped at `width`.
+pub fn measure_wrapped(painter: &Painter, s: &str, font: FontId, width: f32) -> Vec2 {
+    painter
+        .layout(s.to_string(), font, Color32::WHITE, width.max(10.0))
+        .size()
+}
+
 /// The largest size (down to `min`) at which `s` fits in `width` on one line.
 pub fn fit(
     painter: &Painter,
@@ -1148,6 +1155,7 @@ fn arc(painter: &Painter, center: Pos2, r: f32, a0: f32, a1: f32, stroke: Stroke
 
 // ---------------------------------------------------------------- dice
 
+#[allow(clippy::too_many_arguments)]
 pub fn dice_overlay(
     painter: &Painter,
     rect: Rect,
@@ -1156,6 +1164,7 @@ pub fn dice_overlay(
     face: u32,
     age: f32,
     reduced: bool,
+    who: Option<&str>,
 ) {
     let settle = theme::die_settle(age, reduced);
     let fade_out = if reduced {
@@ -1240,7 +1249,10 @@ pub fn dice_overlay(
         painter.text(
             Pos2::new(center.x, center.y + r + 34.0),
             Align2::CENTER_CENTER,
-            format!("Rolled a d{sides}"),
+            match who {
+                Some(name) => format!("{name} rolled a d{sides}"),
+                None => format!("Rolled a d{sides}"),
+            },
             theme::strong(18.0),
             alpha(pal.muted),
         );

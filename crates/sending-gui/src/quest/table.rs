@@ -155,6 +155,17 @@ impl Table {
         }
     }
 
+    /// A table already in play, for the screenshots.
+    pub fn stage(me: u32, run: Run, role: Role, lines: Vec<Line>) -> Table {
+        let mut table = Table::new(me);
+        table.game = run.game;
+        table.role = role;
+        table.journal = lines.into();
+        table.run = Some(run);
+        table
+    }
+
+    #[cfg(test)]
     pub fn me(&self) -> u32 {
         self.me
     }
@@ -183,6 +194,7 @@ impl Table {
         self.waiting.is_some()
     }
 
+    #[cfg(test)]
     pub fn lost(&self) -> bool {
         self.lost
     }
@@ -197,6 +209,7 @@ impl Table {
     }
 
     /// Is an action of mine on its way to the host?
+    #[cfg(test)]
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }
@@ -375,9 +388,9 @@ impl Table {
             return None;
         }
         let run = self.run.as_ref()?;
-        let seat = run.seat_of(self.me).or_else(|| {
-            run.seats.iter().position(|s| s.id == self.me)
-        })?;
+        let seat = run
+            .seat_of(self.me)
+            .or_else(|| run.seats.iter().position(|s| s.id == self.me))?;
         Some(run.reward(seat))
     }
 
@@ -427,12 +440,7 @@ impl Table {
                     self.drop_id(lib, now, id);
                 }
             }
-            Msg::No {
-                game,
-                id,
-                seq,
-                why,
-            } => {
+            Msg::No { game, id, seq, why } => {
                 if self.role == Role::Guest && game == self.game && id == self.me {
                     if self.pending.as_ref().is_some_and(|p| p.seq == seq) {
                         self.pending = None;
@@ -451,7 +459,16 @@ impl Table {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn on_snap(&mut self, lib: &Library, now: f64, game: u32, rev: u32, i: u8, n: u8, text: String) {
+    fn on_snap(
+        &mut self,
+        lib: &Library,
+        now: f64,
+        game: u32,
+        rev: u32,
+        i: u8,
+        n: u8,
+        text: String,
+    ) {
         if self.role == Role::Host {
             return;
         }
@@ -476,7 +493,10 @@ impl Table {
             return;
         }
         self.last_host = now;
-        let fresh = self.run.as_ref().is_none_or(|old| run.rev.wrapping_sub(old.rev) < u32::MAX / 2 && run.rev != old.rev);
+        let fresh = self
+            .run
+            .as_ref()
+            .is_none_or(|old| run.rev.wrapping_sub(old.rev) < u32::MAX / 2 && run.rev != old.rev);
         if !fresh {
             return;
         }
@@ -510,7 +530,9 @@ impl Table {
             self.invites.retain(|i| i.game != run.game);
             return;
         }
-        let Some(q) = lib.quest(&run.quest) else { return };
+        let Some(q) = lib.quest(&run.quest) else {
+            return;
+        };
         let invite = Invite {
             game: run.game,
             quest: q.id.clone(),
@@ -614,7 +636,10 @@ impl Table {
             self.foe = Some(f.monster.clone());
         }
         self.was_fighting = matches!(run.phase, Phase::Fight(_));
-        let fresh = run.beats.saturating_sub(self.seen_beats).min(run.recent.len() as u32) as usize;
+        let fresh = run
+            .beats
+            .saturating_sub(self.seen_beats)
+            .min(run.recent.len() as u32) as usize;
         self.seen_beats = run.beats;
         let from = run.recent.len() - fresh;
         for beat in &run.recent[from..] {
@@ -681,7 +706,9 @@ impl Table {
                     self.drop_id(lib, now, id);
                 }
             }
-            if now - self.last_change > IDLE_HURRY && self.run.as_ref().is_some_and(|r| r.phase != Phase::Gather) {
+            if now - self.last_change > IDLE_HURRY
+                && self.run.as_ref().is_some_and(|r| r.phase != Phase::Gather)
+            {
                 if let Some(run) = self.run.as_mut() {
                     run.hurry(lib);
                 }

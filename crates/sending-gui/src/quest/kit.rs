@@ -499,7 +499,6 @@ impl Passive {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GearFx {
     Skills(&'static [Skill], i32),
-    AllChecks(i32),
     Attack(i32),
     Damage(i32),
     /// Every hit that lands on you does this much less (never below 1).
@@ -556,12 +555,7 @@ const G_BARBARIAN: [Gear; 3] = [
         "+1 damage.",
         GearFx::Damage(1)
     ),
-    gear!(
-        "bone-charm",
-        "Bone Charm",
-        "+4 hit points.",
-        GearFx::Hp(4)
-    ),
+    gear!("bone-charm", "Bone Charm", "+4 hit points.", GearFx::Hp(4)),
     gear!(
         "hide-armor",
         "Hide Armor",
@@ -576,7 +570,12 @@ const G_BARD: [Gear; 3] = [
         "+2 Persuasion and Insight.",
         GearFx::Skills(&[Skill::Persuasion, Skill::Insight], 2)
     ),
-    gear!("rapier", "Fine Rapier", "+1 to attack rolls.", GearFx::Attack(1)),
+    gear!(
+        "rapier",
+        "Fine Rapier",
+        "+1 to attack rolls.",
+        GearFx::Attack(1)
+    ),
     gear!(
         "feathered-cap",
         "Feathered Cap",
@@ -591,7 +590,12 @@ const G_CLERIC: [Gear; 3] = [
         "+2 to all healing.",
         GearFx::Healing(2)
     ),
-    gear!("mace", "Blessed Mace", "+1 to attack rolls.", GearFx::Attack(1)),
+    gear!(
+        "mace",
+        "Blessed Mace",
+        "+1 to attack rolls.",
+        GearFx::Attack(1)
+    ),
     gear!(
         "tower-shield",
         "Sunlit Shield",
@@ -632,7 +636,12 @@ const G_FIGHTER: [Gear; 3] = [
         "+1 to attack rolls.",
         GearFx::Attack(1)
     ),
-    gear!("banded-mail", "Banded Mail", "+4 hit points.", GearFx::Hp(4)),
+    gear!(
+        "banded-mail",
+        "Banded Mail",
+        "+4 hit points.",
+        GearFx::Hp(4)
+    ),
 ];
 const G_MONK: [Gear; 3] = [
     gear!(
@@ -819,12 +828,7 @@ pub struct Profile {
 }
 
 impl Profile {
-    pub fn new(
-        name: &str,
-        class: Option<Class>,
-        race: Option<Ancestry>,
-        level: u32,
-    ) -> Profile {
+    pub fn new(name: &str, class: Option<Class>, race: Option<Ancestry>, level: u32) -> Profile {
         Profile {
             name: tidy_name(name),
             class: class.map_or(NO_CHOICE, |c| c.index() as u8),
@@ -840,12 +844,16 @@ impl Profile {
 
     /// Re-check a profile that came off the wire.
     pub fn sanitized(&self) -> Profile {
-        let class = (usize::from(self.class) < Class::ALL.len())
-            .then_some(self.class)
-            .unwrap_or(NO_CHOICE);
-        let race = (usize::from(self.race) < Ancestry::ALL.len())
-            .then_some(self.race)
-            .unwrap_or(NO_CHOICE);
+        let class = if usize::from(self.class) < Class::ALL.len() {
+            self.class
+        } else {
+            NO_CHOICE
+        };
+        let race = if usize::from(self.race) < Ancestry::ALL.len() {
+            self.race
+        } else {
+            NO_CHOICE
+        };
         let mut name = tidy_name(&self.name);
         if name.is_empty() {
             name = "Wanderer".into();
@@ -854,9 +862,7 @@ impl Profile {
             name,
             class,
             race,
-            level: self
-                .level
-                .clamp(1, sending::hero::MAX_LEVEL as u8),
+            level: self.level.clamp(1, sending::hero::MAX_LEVEL as u8),
         }
     }
 
@@ -904,26 +910,20 @@ impl Sheet {
         let gear = list[usize::from(gear).min(list.len() - 1)];
         let level = profile.level();
         let passive = Passive::of(profile.race());
-        let die = profile
-            .class()
-            .map_or(8, |c| c.hit_die() as i32);
+        let die = profile.class().map_or(8, |c| c.hit_die() as i32);
         let mut max_hp = 8 + die + (die / 2 + 1) * (level - 1);
         if passive == Passive::Stout {
             max_hp += 4;
         }
-        let (mut attack, mut damage, mut heal, mut guard) = (
-            2 + (level - 1) / 4 + kit.attack,
-            2 + level / 2,
-            0,
-            0,
-        );
+        let (mut attack, mut damage, mut heal, mut guard) =
+            (2 + (level - 1) / 4 + kit.attack, 2 + level / 2, 0, 0);
         match gear.fx {
             GearFx::Hp(n) => max_hp += n,
             GearFx::Attack(n) => attack += n,
             GearFx::Damage(n) => damage += n,
             GearFx::Healing(n) => heal += n,
             GearFx::Guard(n) => guard += n,
-            GearFx::Skills(..) | GearFx::AllChecks(_) | GearFx::Reroll => {}
+            GearFx::Skills(..) | GearFx::Reroll => {}
         }
         Sheet {
             kit,
@@ -953,7 +953,6 @@ impl Sheet {
         };
         let gear = match self.gear.fx {
             GearFx::Skills(list, n) if list.contains(&skill) => n,
-            GearFx::AllChecks(n) => n,
             _ => 0,
         };
         prof + gear + self.passive.skill_bonus(skill)
@@ -1048,10 +1047,7 @@ mod tests {
         let rogue = kit(Some(Class::Rogue));
         assert!(rogue.skills.contains(&Skill::Stealth));
         assert!(rogue.skills.contains(&Skill::Lockpicking));
-        assert!(matches!(
-            rogue.ability.fx,
-            Fx::Strike { sure: true, .. }
-        ));
+        assert!(matches!(rogue.ability.fx, Fx::Strike { sure: true, .. }));
         assert!(kit(Some(Class::Wizard)).skills.contains(&Skill::Arcana));
         assert!(kit(Some(Class::Fighter)).skills.contains(&Skill::Athletics));
         assert!(matches!(kit(Some(Class::Cleric)).ability.fx, Fx::Stun(_)));
@@ -1068,8 +1064,7 @@ mod tests {
         assert!(nine.skill_mod(Skill::Arcana) > one.skill_mod(Skill::Arcana));
         assert!(nine.attack > one.attack);
         assert!(nine.damage > one.damage);
-        let (Fx::Strike { bonus: b1, .. }, Fx::Strike { bonus: b9, .. }) =
-            (nine.fx(), one.fx())
+        let (Fx::Strike { bonus: b1, .. }, Fx::Strike { bonus: b9, .. }) = (nine.fx(), one.fx())
         else {
             panic!("fighter ability is a strike");
         };

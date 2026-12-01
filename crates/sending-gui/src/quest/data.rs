@@ -567,11 +567,12 @@ mod tests {
 
     #[test]
     fn validation_catches_each_kind_of_mistake() {
-        let bad = |extra: &str| {
-            Library::parse(BEASTS, &[&mini(extra)]).expect_err("should be rejected")
-        };
-        assert!(bad(r#"{"label":"two","pass":{"text":"no","goto":"nowhere"}}"#)
-            .contains("does not exist"));
+        let bad =
+            |extra: &str| Library::parse(BEASTS, &[&mini(extra)]).expect_err("should be rejected");
+        assert!(
+            bad(r#"{"label":"two","pass":{"text":"no","goto":"nowhere"}}"#)
+                .contains("does not exist")
+        );
         assert!(bad(r#"{"label":"two","pass":{"text":"no"}}"#).contains("exactly one"));
         assert!(
             bad(r#"{"label":"two","check":{"skill":"stealth","dc":10},"pass":{"text":"no","end":"lose"}}"#)
@@ -581,15 +582,21 @@ mod tests {
             r#"{"label":"two","check":{"skill":"juggling","dc":10},"pass":{"text":"a","end":"win"},"fail":{"text":"b","end":"lose"}}"#
         )
         .contains("unknown skill"));
-        assert!(bad(r#"{"label":"two","gate":["jester"],"pass":{"text":"a","end":"lose"}}"#)
-            .contains("unknown class"));
-        assert!(bad(r#"{"label":"two","pass":{"text":"{wat}","end":"lose"}}"#)
-            .contains("unknown token"));
+        assert!(
+            bad(r#"{"label":"two","gate":["jester"],"pass":{"text":"a","end":"lose"}}"#)
+                .contains("unknown class")
+        );
+        assert!(
+            bad(r#"{"label":"two","pass":{"text":"{wat}","end":"lose"}}"#)
+                .contains("unknown token")
+        );
         assert!(
             bad(r#"{"label":"two","pass":{"text":"a","end":"lose","fight":{"monster":"dragonzilla","defeat":"d"}}}"#)
                 .contains("unknown monster")
         );
-        assert!(bad(r#"{"label":"two","pass":{"text":"a","end":"win"}}"#).contains("no way to lose"));
+        assert!(
+            bad(r#"{"label":"two","pass":{"text":"a","end":"win"}}"#).contains("no way to lose")
+        );
         let only_one = mini("").replace(",\n              \n", "\n");
         assert!(Library::parse(BEASTS, &[&only_one]).is_err());
     }

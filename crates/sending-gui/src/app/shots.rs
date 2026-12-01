@@ -1,8 +1,13 @@
 //! `--shots DIR`: draw every major screen from made-up data and save each
 //! as a PNG. Touches no identity, network, or audio.
 
+use super::quest::{GearFor, Role, Stage};
 use super::{App, DiceShow, MeView, TrayTab};
 use crate::flow::{Friend, Go, Page, Prompt};
+use crate::quest::data::Library;
+use crate::quest::engine::{scale, Act, FightState, Move, Phase, Run, Seat};
+use crate::quest::kit::{Profile, NO_CHOICE};
+use crate::quest::table::{Line, Table, Tone};
 use crate::session::{Snapshot, Transfer};
 use crate::state::{self, Screen};
 use crate::theme;
@@ -23,6 +28,8 @@ fn demo_hero() -> MeView {
         sigil: Class::Wizard.index() as u8,
         ink: hero::class_ink(Class::Wizard),
         made: true,
+        class: Some(Class::Wizard),
+        race: Some(hero::Ancestry::Elf),
     }
 }
 
@@ -131,7 +138,149 @@ pub(super) fn seed(app: &mut App) {
     app.save_folder.clear();
 }
 
+/// The quest panel is tall, so its shots get a taller window.
+fn shot_size(name: &str) -> [f32; 2] {
+    if name.ends_with("900x600") {
+        theme::WINDOW_MIN
+    } else if name.starts_with("quest-") {
+        [theme::WINDOW[0], 1000.0]
+    } else {
+        theme::WINDOW
+    }
+}
+
+fn line(text: &str, tone: Tone) -> Line {
+    Line {
+        text: text.into(),
+        tone,
+    }
+}
+
+/// Four friends at the cave mouth.
+fn quest_run(lib: &Library, id: &str) -> Option<Run> {
+    let quest = lib.quest(id)?;
+    let class = |name: &str| Class::ALL.into_iter().find(|c| c.name() == name);
+    let race = |name: &str| Ancestry::ALL.into_iter().find(|a| a.name() == name);
+    let seat = |id: u32, name: &str, c: &str, r: &str, level: u32, gear: u8| {
+        Seat::new(id, Profile::new(name, class(c), race(r), level), gear)
+    };
+    let mut run = Run::new(
+        0x51CA_DE01,
+        quest,
+        0x600D_5EED,
+        seat(1, "Thalia", "Wizard", "Elf", 4, 1),
+    );
+    for s in [
+        seat(2, "Torin", "Fighter", "Dwarf", 5, 0),
+        seat(3, "Mira", "Rogue", "Halfling", 3, 2),
+        seat(4, "Vesper", "Druid", "Human", 4, 0),
+    ] {
+        run.join(s).ok()?;
+    }
+    Some(run)
+}
+
 impl App {
+    fn stage_quest(&mut self, name: &str) {
+        self.quest.ui.stage = Stage::Menu;
+        self.quest.ui.gear = 1;
+        self.quest.ui.paid = None;
+        self.quest.table = Table::new(1);
+        let start = "goblin_cave";
+        match name {
+            "quest-menu" => return,
+            "quest-gear" => {
+                self.quest.ui.stage = Stage::Gear(GearFor::Start(start.into()));
+                return;
+            }
+            _ => {}
+        }
+        let Some(mut run) = quest_run(&self.quest.lib, start) else {
+            return;
+        };
+        let lines = match name {
+            "quest-scene" => {
+                run.phase = Phase::Scene {
+                    scene: 1,
+                    votes: vec![NO_CHOICE, 0, 0, 1],
+                };
+                run.steps = 1;
+                vec![
+                    line(
+                        "Torin tries stealth: d20 14 +3 = 17 against 12. Success.",
+                        Tone::Roll,
+                    ),
+                    line(
+                        "You slip past the sentry, and the smell of cheese hits like a wall.",
+                        Tone::Story,
+                    ),
+                ]
+            }
+            "quest-check" => {
+                run.phase = Phase::Check {
+                    scene: 1,
+                    choice: 1,
+                    roller: 0,
+                };
+                run.steps = 1;
+                vec![line(
+                    "The party chooses: Challenge the throne to a riddle contest.",
+                    Tone::Plain,
+                )]
+            }
+            "quest-fight" => {
+                let monster = self.quest.lib.monster("goblin_boss");
+                let hp = monster.map_or(30, |m| scale(m, 4, 4).hp * 6 / 10);
+                run.seats[2].hp = 5;
+                run.seats[1].hp -= 6;
+                run.phase = Phase::Fight(Box::new(FightState {
+                    monster: "goblin_boss".into(),
+                    level: 4,
+                    party: 4,
+                    hp,
+                    round: 2,
+                    intent: 1,
+                    target: 2,
+                    ward: 0,
+                    braced: false,
+                    stunned: false,
+                    acts: vec![
+                        Act(0, 0),
+                        Act::new(Move::Attack, 0),
+                        Act(0, 0),
+                        Act::new(Move::Defend, 0),
+                    ],
+                    from: (0, 3, true),
+                }));
+                run.steps = 2;
+                vec![
+                    line(
+                        "Torin lands a CRITICAL hit with their warhammer (d20: 20) for 19!",
+                        Tone::Good,
+                    ),
+                    line(
+                        "Mira dodges, but the Goblin Boss clips her for 7.",
+                        Tone::Bad,
+                    ),
+                ]
+            }
+            _ => {
+                run.phase = Phase::Epilogue {
+                    e: 0,
+                    s: 3,
+                    c: 1,
+                    p: true,
+                    d: false,
+                };
+                run.steps = 4;
+                run.passed = 4;
+                run.seats[0].n20 = 1;
+                Vec::new()
+            }
+        };
+        self.quest.table = Table::stage(1, run, Role::Host, lines);
+    }
+
     fn shot_name(&self) -> Option<&'static str> {
         let shot = self.shot.as_ref()?;
         theme::SHOTS.get(shot.index).copied()
@@ -158,11 +307,7 @@ impl App {
         if let Some(shot) = self.shot.as_mut() {
             shot.since = now;
         }
-        let (w, h) = if name.ends_with("900x600") {
-            (theme::WINDOW_MIN[0], theme::WINDOW_MIN[1])
-        } else {
-            (theme::WINDOW[0], theme::WINDOW[1])
-        };
+        let [w, h] = shot_size(name);
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
 
         self.force = None;
@@ -226,7 +371,15 @@ impl App {
                     sides: 20,
                     face: 17,
                     started: now + SETTLE - 1.35,
+                    who: None,
                 });
+            }
+            name if name.starts_with("quest-") => {
+                self.flow.went_live = true;
+                self.force = Some(mock_call());
+                self.tray_open = true;
+                self.tray_tab = TrayTab::Quest;
+                self.stage_quest(name);
             }
             "ended" => {
                 self.flow.went_live = true;
@@ -314,10 +467,9 @@ impl App {
             Some(s) => s,
             None => return,
         };
-        let want = match theme::SHOTS.get(shot.index) {
-            Some(n) if n.ends_with("900x600") => theme::WINDOW_MIN,
-            _ => theme::WINDOW,
-        };
+        let want = theme::SHOTS
+            .get(shot.index)
+            .map_or(theme::WINDOW, |n| shot_size(n));
         let size = ctx.content_rect().size();
         let sized = (size.x - want[0]).abs() < 1.5 && (size.y - want[1]).abs() < 1.5;
         if !sized {

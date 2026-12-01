@@ -7,7 +7,11 @@ fn lib() -> Library {
 }
 
 fn hero(id: u32, name: &str, class: Option<Class>, level: u32) -> Seat {
-    Seat::new(id, Profile::new(name, class, Some(Ancestry::Human), level), 0)
+    Seat::new(
+        id,
+        Profile::new(name, class, Some(Ancestry::Human), level),
+        0,
+    )
 }
 
 fn run_with(lib: &Library, quest: &str, seed: u64, heroes: Vec<Seat>) -> Run {
@@ -71,16 +75,24 @@ fn step(run: &mut Run, lib: &Library, rng: &mut Rng) -> bool {
                 let pick = rng.below(10);
                 let s = &run.seats[seat];
                 let hurt: Vec<u8> = (0..run.seats.len())
-                    .filter(|i| run.seats[*i].hp < run.seats[*i].sheet().max_hp && !run.seats[*i].gone())
+                    .filter(|i| {
+                        run.seats[*i].hp < run.seats[*i].sheet().max_hp && !run.seats[*i].gone()
+                    })
                     .map(|i| i as u8)
                     .collect();
                 let heals = matches!(s.sheet().kit.ability.fx, Fx::HealOne(_));
                 let a = match pick {
-                    0 if s.potions > 0 && !hurt.is_empty() => Action::Do(Move::Potion.code(), hurt[0]),
+                    0 if s.potions > 0 && !hurt.is_empty() => {
+                        Action::Do(Move::Potion.code(), hurt[0])
+                    }
                     1 if !hurt.is_empty() => Action::Do(Move::Tend.code(), hurt[0]),
                     2 => Action::Do(Move::Defend.code(), 0),
                     3 | 4 if !s.ability_used() => {
-                        let t = if heals && !hurt.is_empty() { hurt[0] } else { seat as u8 };
+                        let t = if heals && !hurt.is_empty() {
+                            hurt[0]
+                        } else {
+                            seat as u8
+                        };
                         Action::Do(Move::Ability.code(), t)
                     }
                     _ => Action::Do(Move::Attack.code(), 0),
@@ -125,7 +137,11 @@ fn every_shipped_quest_ends_for_every_party_size_and_seed() {
             }
         }
         assert!(ends[0] > 0, "{} can never be won: {ends:?}", q.id);
-        assert!(ends[1] + ends[2] > 0, "{} can never be lost: {ends:?}", q.id);
+        assert!(
+            ends[1] + ends[2] > 0,
+            "{} can never be lost: {ends:?}",
+            q.id
+        );
     }
 }
 
@@ -227,7 +243,11 @@ fn a_gated_choice_opens_only_for_the_right_class_and_that_hero_rolls() {
         ],
     );
     assert!(with.gate_open(choice));
-    assert_eq!(with.pick_roller(choice), 2, "the better skilled qualifier rolls");
+    assert_eq!(
+        with.pick_roller(choice),
+        2,
+        "the better skilled qualifier rolls"
+    );
     with.apply(&lib, 0, Action::Begin).unwrap();
     assert_eq!(with.apply(&lib, 0, Action::Vote(2)), Ok(()));
     let mut no = run_with(&lib, "goblin_cave", 1, party(2, 1));
@@ -247,7 +267,10 @@ fn the_leader_alone_starts_the_story_and_votes_wait_for_everyone() {
     assert_eq!(run.join(hero(9, "Late", None, 1)), Err(Reject::Phase));
     run.apply(&lib, 0, Action::Vote(3)).unwrap();
     run.apply(&lib, 1, Action::Vote(1)).unwrap();
-    assert!(matches!(run.phase, Phase::Scene { .. }), "still waiting for seat 2");
+    assert!(
+        matches!(run.phase, Phase::Scene { .. }),
+        "still waiting for seat 2"
+    );
     assert_eq!(run.apply(&lib, 1, Action::Lock), Err(Reject::NotLeader));
     run.apply(&lib, 2, Action::Vote(3)).unwrap();
     assert!(
@@ -300,8 +323,12 @@ fn a_check_resolves_with_a_roll_a_modifier_and_a_consequence() {
         let Phase::Check { roller, .. } = run.phase else {
             panic!("a skill choice must ask for a roll")
         };
-        assert_eq!(run.apply(&lib, usize::from((roller + 1) % 2), Action::Roll(false)), Err(Reject::Invalid));
-        run.apply(&lib, usize::from(roller), Action::Roll(false)).unwrap();
+        assert_eq!(
+            run.apply(&lib, usize::from((roller + 1) % 2), Action::Roll(false)),
+            Err(Reject::Invalid)
+        );
+        run.apply(&lib, usize::from(roller), Action::Roll(false))
+            .unwrap();
         let check = run
             .recent
             .iter()
@@ -327,7 +354,10 @@ fn a_hero_who_calls_on_an_ability_gets_help_once() {
             &lib,
             "goblin_cave",
             seed,
-            vec![hero(1, "Fern", Some(Class::Druid), 1), hero(2, "Ox", Some(Class::Fighter), 1)],
+            vec![
+                hero(1, "Fern", Some(Class::Druid), 1),
+                hero(2, "Ox", Some(Class::Fighter), 1),
+            ],
         );
         run.apply(&lib, 0, Action::Begin).unwrap();
         run.apply(&lib, 0, Action::Vote(2)).unwrap();
@@ -338,9 +368,15 @@ fn a_hero_who_calls_on_an_ability_gets_help_once() {
         assert_eq!(roller, 0);
         run.apply(&lib, 0, Action::Roll(true)).unwrap();
         assert!(run.seats[0].ability_used());
-        seen_advantage |= run.recent.iter().any(|b| matches!(b, Beat::Check { f, .. } if f & B_ADVANTAGE != 0));
+        seen_advantage |= run
+            .recent
+            .iter()
+            .any(|b| matches!(b, Beat::Check { f, .. } if f & B_ADVANTAGE != 0));
     }
-    assert!(seen_advantage, "Wild Shape gives advantage on Animal Handling");
+    assert!(
+        seen_advantage,
+        "Wild Shape gives advantage on Animal Handling"
+    );
 }
 
 fn fight(run: &mut Run, lib: &Library, monster: &str) {
@@ -389,7 +425,9 @@ fn fights_are_winnable_but_not_a_walkover() {
         }
         let rate = f64::from(wins) / f64::from(trials);
         let avg_foe_beats = rounds as f64 / f64::from(trials);
-        eprintln!("{monster:>16} x{n} L{level}: win {rate:.2}, foe beats in window {avg_foe_beats:.1}");
+        eprintln!(
+            "{monster:>16} x{n} L{level}: win {rate:.2}, foe beats in window {avg_foe_beats:.1}"
+        );
         if rate < 0.3 {
             bad.push(format!("{monster} x{n} L{level}: win rate {rate}"));
         }
@@ -405,7 +443,11 @@ fn a_fight_is_a_handful_of_rounds_long() {
     let lib = lib();
     let mut total = 0u32;
     let mut count = 0u32;
-    for (monster, n, level) in [("goblin_boss", 3usize, 1u32), ("ogre", 3, 3), ("owlbear", 4, 5)] {
+    for (monster, n, level) in [
+        ("goblin_boss", 3usize, 1u32),
+        ("ogre", 3, 3),
+        ("owlbear", 4, 5),
+    ] {
         for seed in 0..100u64 {
             let mut run = run_with(&lib, "goblin_cave", seed, party(n, level));
             fight(&mut run, &lib, monster);
@@ -431,18 +473,26 @@ fn the_monster_telegraphs_its_next_move_and_then_does_it() {
     let lib = lib();
     let mut run = run_with(&lib, "goblin_cave", 12, party(2, 1));
     fight(&mut run, &lib, "bugbear");
-    let Phase::Fight(f) = run.phase.clone() else { panic!() };
+    let Phase::Fight(f) = run.phase.clone() else {
+        panic!()
+    };
     let m = lib.monster("bugbear").unwrap();
     assert!(usize::from(f.intent) < m.moves.len());
     assert!(run.seats[usize::from(f.target)].standing());
     let before = f.intent;
-    run.apply(&lib, 0, Action::Do(Move::Defend.code(), 0)).unwrap();
-    run.apply(&lib, 1, Action::Do(Move::Defend.code(), 0)).unwrap();
+    run.apply(&lib, 0, Action::Do(Move::Defend.code(), 0))
+        .unwrap();
+    run.apply(&lib, 1, Action::Do(Move::Defend.code(), 0))
+        .unwrap();
     assert!(
-        run.recent.iter().any(|b| matches!(b, Beat::Foe { k, .. } if *k == before)),
+        run.recent
+            .iter()
+            .any(|b| matches!(b, Beat::Foe { k, .. } if *k == before)),
         "it used the move it announced"
     );
-    let Phase::Fight(f2) = &run.phase else { panic!("still fighting") };
+    let Phase::Fight(f2) = &run.phase else {
+        panic!("still fighting")
+    };
     assert_eq!(f2.round, 2);
 }
 
@@ -453,13 +503,24 @@ fn fight_actions_are_checked() {
     fight(&mut run, &lib, "bugbear");
     assert_eq!(run.apply(&lib, 0, Action::Do(0, 0)), Err(Reject::Invalid));
     assert_eq!(run.apply(&lib, 0, Action::Do(9, 0)), Err(Reject::Invalid));
-    assert_eq!(run.apply(&lib, 0, Action::Do(Move::Tend.code(), 7)), Err(Reject::Invalid));
+    assert_eq!(
+        run.apply(&lib, 0, Action::Do(Move::Tend.code(), 7)),
+        Err(Reject::Invalid)
+    );
     run.seats[0].potions = 0;
-    assert_eq!(run.apply(&lib, 0, Action::Do(Move::Potion.code(), 0)), Err(Reject::Invalid));
-    run.apply(&lib, 0, Action::Do(Move::Ability.code(), 1)).unwrap();
-    run.apply(&lib, 1, Action::Do(Move::Defend.code(), 0)).unwrap();
+    assert_eq!(
+        run.apply(&lib, 0, Action::Do(Move::Potion.code(), 0)),
+        Err(Reject::Invalid)
+    );
+    run.apply(&lib, 0, Action::Do(Move::Ability.code(), 1))
+        .unwrap();
+    run.apply(&lib, 1, Action::Do(Move::Defend.code(), 0))
+        .unwrap();
     assert!(run.seats[0].ability_used());
-    assert_eq!(run.apply(&lib, 0, Action::Do(Move::Ability.code(), 1)), Err(Reject::Invalid));
+    assert_eq!(
+        run.apply(&lib, 0, Action::Do(Move::Ability.code(), 1)),
+        Err(Reject::Invalid)
+    );
     assert_eq!(run.apply(&lib, 0, Action::Vote(0)), Err(Reject::Phase));
 }
 
@@ -470,10 +531,14 @@ fn healing_help_and_potions_work_on_allies_even_fallen_ones() {
     fight(&mut run, &lib, "goblin_boss");
     run.seats[1].hp = 0;
     let max = run.seats[1].sheet().max_hp;
-    run.apply(&lib, 0, Action::Do(Move::Potion.code(), 1)).unwrap();
+    run.apply(&lib, 0, Action::Do(Move::Potion.code(), 1))
+        .unwrap();
     assert!(run.seats[1].hp > 0 || !run.seats[1].standing() || run.seats[1].hp <= max);
     assert_eq!(run.seats[0].potions, 0);
-    assert!(run.recent.iter().any(|b| matches!(b, Beat::Hero { k, .. } if *k == Move::Potion.code())));
+    assert!(run
+        .recent
+        .iter()
+        .any(|b| matches!(b, Beat::Hero { k, .. } if *k == Move::Potion.code())));
     let mut heal_run = run_with(&lib, "goblin_cave", 12, party(2, 1));
     fight(&mut heal_run, &lib, "goblin_boss");
     heal_run.seats[0].hp = 3;
@@ -509,7 +574,8 @@ fn the_party_falling_in_a_fight_ends_the_quest() {
         }
         for seat in 0..2 {
             if run.seats[seat].standing() && matches!(run.phase, Phase::Fight(_)) {
-                run.apply(&lib, seat, Action::Do(Move::Defend.code(), 0)).unwrap();
+                run.apply(&lib, seat, Action::Do(Move::Defend.code(), 0))
+                    .unwrap();
             }
         }
         let _ = rng.next_u64();
@@ -529,7 +595,9 @@ fn winning_a_fight_follows_the_outcome_that_started_it() {
     for s in 0..4 {
         run.apply(&lib, s, Action::Vote(3)).unwrap();
     }
-    let Phase::Fight(f) = run.phase.clone() else { panic!("expected a fight") };
+    let Phase::Fight(f) = run.phase.clone() else {
+        panic!("expected a fight")
+    };
     assert_eq!(f.from, (0, 3, true));
     run.seats[0].potions = 0;
     if let Phase::Fight(f) = &mut run.phase {
@@ -537,7 +605,8 @@ fn winning_a_fight_follows_the_outcome_that_started_it() {
     }
     for s in 0..4 {
         if matches!(run.phase, Phase::Fight(_)) {
-            run.apply(&lib, s, Action::Do(Move::Attack.code(), 0)).unwrap();
+            run.apply(&lib, s, Action::Do(Move::Attack.code(), 0))
+                .unwrap();
         }
     }
     // Extremely unlikely to miss four times; if it happens the fight goes on.
@@ -556,7 +625,10 @@ fn a_dropped_hero_is_not_waited_for() {
     run.apply(&lib, 1, Action::Vote(3)).unwrap();
     assert!(matches!(run.phase, Phase::Scene { scene: 0, .. }));
     run.drop_seat(&lib, 2);
-    assert!(!matches!(run.phase, Phase::Scene { scene: 0, .. }), "decided without them");
+    assert!(
+        !matches!(run.phase, Phase::Scene { scene: 0, .. }),
+        "decided without them"
+    );
     assert!(run.seats[2].gone());
     assert_eq!(run.present(), 2);
     assert_eq!(run.apply(&lib, 2, Action::Vote(0)), Err(Reject::Seat));
@@ -573,9 +645,13 @@ fn a_dropped_roller_hands_the_dice_to_someone_else() {
     for s in 0..3 {
         run.apply(&lib, s, Action::Vote(1)).unwrap();
     }
-    let Phase::Check { roller, .. } = run.phase else { panic!("a check") };
+    let Phase::Check { roller, .. } = run.phase else {
+        panic!("a check")
+    };
     run.drop_seat(&lib, usize::from(roller));
-    let Phase::Check { roller: next, .. } = run.phase else { panic!("still a check") };
+    let Phase::Check { roller: next, .. } = run.phase else {
+        panic!("still a check")
+    };
     assert_ne!(next, roller);
     assert!(!run.seats[usize::from(next)].gone());
 }
@@ -585,11 +661,16 @@ fn a_fight_goes_on_without_a_hero_who_left() {
     let lib = lib();
     let mut run = run_with(&lib, "goblin_cave", 8, party(3, 1));
     fight(&mut run, &lib, "bugbear");
-    run.apply(&lib, 0, Action::Do(Move::Defend.code(), 0)).unwrap();
-    run.apply(&lib, 1, Action::Do(Move::Defend.code(), 0)).unwrap();
+    run.apply(&lib, 0, Action::Do(Move::Defend.code(), 0))
+        .unwrap();
+    run.apply(&lib, 1, Action::Do(Move::Defend.code(), 0))
+        .unwrap();
     assert!(matches!(run.phase, Phase::Fight(ref f) if f.round == 1));
     run.drop_seat(&lib, 2);
-    assert!(matches!(run.phase, Phase::Fight(ref f) if f.round == 2), "the round resolved");
+    assert!(
+        matches!(run.phase, Phase::Fight(ref f) if f.round == 2),
+        "the round resolved"
+    );
 }
 
 #[test]
@@ -621,7 +702,13 @@ fn retreating_ends_the_quest_with_a_small_reward() {
 fn xp_pays_more_for_winning_checks_and_natural_twenties() {
     let lib = lib();
     let mut run = run_with(&lib, "goblin_cave", 3, party(2, 4));
-    run.phase = Phase::Epilogue { e: 0, s: 3, c: 0, p: true, d: false };
+    run.phase = Phase::Epilogue {
+        e: 0,
+        s: 3,
+        c: 0,
+        p: true,
+        d: false,
+    };
     run.passed = 3;
     run.seats[1].n20 = 2;
     run.seats[1].hp = 0;
@@ -634,9 +721,21 @@ fn xp_pays_more_for_winning_checks_and_natural_twenties() {
     assert_eq!(b.nat20s, 60);
     assert_eq!(b.survived, 0);
     assert_eq!(b.xp, 100 + 24 + 60);
-    run.phase = Phase::Epilogue { e: 1, s: 3, c: 0, p: true, d: false };
+    run.phase = Phase::Epilogue {
+        e: 1,
+        s: 3,
+        c: 0,
+        p: true,
+        d: false,
+    };
     let partial = run.reward(0);
-    run.phase = Phase::Epilogue { e: 2, s: 3, c: 0, p: false, d: false };
+    run.phase = Phase::Epilogue {
+        e: 2,
+        s: 3,
+        c: 0,
+        p: false,
+        d: false,
+    };
     let lost = run.reward(0);
     assert!(a.xp > partial.xp && partial.xp > lost.xp);
     assert!(lost.xp > 0, "even a bad day earns something");
@@ -646,7 +745,11 @@ fn xp_pays_more_for_winning_checks_and_natural_twenties() {
 #[test]
 fn races_do_their_one_small_thing_in_play() {
     let lib = lib();
-    let mut orc = Seat::new(1, Profile::new("Grok", Some(Class::Fighter), Some(Ancestry::HalfOrc), 1), 0);
+    let mut orc = Seat::new(
+        1,
+        Profile::new("Grok", Some(Class::Fighter), Some(Ancestry::HalfOrc), 1),
+        0,
+    );
     orc.hp = 1;
     let mut run = run_with(&lib, "goblin_cave", 3, vec![orc, hero(2, "Ally", None, 1)]);
     fight(&mut run, &lib, "ogre");
@@ -657,7 +760,8 @@ fn races_do_their_one_small_thing_in_play() {
         }
         for s in 0..2 {
             if run.seats[s].standing() && matches!(run.phase, Phase::Fight(_)) {
-                run.apply(&lib, s, Action::Do(Move::Defend.code(), 0)).unwrap();
+                run.apply(&lib, s, Action::Do(Move::Defend.code(), 0))
+                    .unwrap();
             }
         }
         saved |= run.seats[0].relentless_used();
@@ -666,7 +770,10 @@ fn races_do_their_one_small_thing_in_play() {
         }
     }
     assert!(saved, "the half-orc stood back up once");
-    assert!(run.recent.iter().any(|b| matches!(b, Beat::Rise { w: 0 })) || run.seats[0].relentless_used());
+    assert!(
+        run.recent.iter().any(|b| matches!(b, Beat::Rise { w: 0 }))
+            || run.seats[0].relentless_used()
+    );
 }
 
 #[test]
@@ -681,7 +788,10 @@ fn bodies_are_picked_up_between_scenes() {
     run.seats[1].hp = 0;
     run.seats[2].hp = 0;
     run.enter_scene(2, true);
-    assert!(run.seats.iter().all(|s| s.hp == 0), "nobody to carry anyone");
+    assert!(
+        run.seats.iter().all(|s| s.hp == 0),
+        "nobody to carry anyone"
+    );
 }
 
 #[test]
@@ -697,7 +807,7 @@ fn flavour_comes_from_the_seed_so_every_window_agrees() {
 fn gear_with_a_reroll_is_spent_once() {
     let lib = lib();
     let bard = Seat::new(1, Profile::new("Lute", Some(Class::Bard), None, 1), 2);
-    assert!(gear_rerolls(&bard));
+    assert!(bard.sheet().has_reroll());
     let mut used = false;
     for seed in 0..60u64 {
         let mut run = run_with(&lib, "goblin_cave", seed, vec![bard.clone()]);
@@ -706,5 +816,8 @@ fn gear_with_a_reroll_is_spent_once() {
         run.apply(&lib, 0, Action::Roll(false)).unwrap();
         used |= run.seats[0].reroll_used();
     }
-    assert!(used, "a failed persuasion check should have used the reroll");
+    assert!(
+        used,
+        "a failed persuasion check should have used the reroll"
+    );
 }

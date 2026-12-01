@@ -86,24 +86,22 @@ impl Msg {
             ),
             Msg::Beat { game, id, rev } => format!("{PREFIX}H {game} {id} {rev}"),
             Msg::Bye { game, id } => format!("{PREFIX}X {game} {id}"),
-            Msg::No {
-                game,
-                id,
-                seq,
-                why,
-            } => format!("{PREFIX}R {game} {id} {seq} {why}"),
+            Msg::No { game, id, seq, why } => format!("{PREFIX}R {game} {id} {seq} {why}"),
         }
     }
 
     pub fn parse(text: &str) -> Option<Msg> {
         let body = text.strip_prefix(PREFIX)?;
         let (kind, rest) = body.split_once(' ')?;
-        let mut parts = rest.splitn(match kind {
-            "S" => 4,
-            "J" => 3,
-            "A" => 4,
-            _ => 4,
-        }, ' ');
+        let mut parts = rest.splitn(
+            match kind {
+                "S" => 4,
+                "J" => 3,
+                "A" => 4,
+                _ => 4,
+            },
+            ' ',
+        );
         let mut num = || -> Option<u64> { parts.next()?.parse().ok() };
         match kind {
             "S" => {
@@ -165,12 +163,7 @@ impl Msg {
                 let id = u32::try_from(num()?).ok()?;
                 let seq = u16::try_from(num()?).ok()?;
                 let why = u8::try_from(num()?).ok()?;
-                Some(Msg::No {
-                    game,
-                    id,
-                    seq,
-                    why,
-                })
+                Some(Msg::No { game, id, seq, why })
             }
             _ => None,
         }
@@ -367,7 +360,14 @@ mod tests {
         let mut asm = Assembly::default();
         let mut whole = None;
         for m in msgs {
-            if let Msg::Snap { game, rev, i, n, text } = m {
+            if let Msg::Snap {
+                game,
+                rev,
+                i,
+                n,
+                text,
+            } = m
+            {
                 assert!(text.len() <= CHUNK);
                 whole = asm.add(game, rev, i, n, text).or(whole);
             }
@@ -384,7 +384,14 @@ mod tests {
             if k == 1 {
                 continue;
             }
-            if let Msg::Snap { game, rev, i, n, text } = m.clone() {
+            if let Msg::Snap {
+                game,
+                rev,
+                i,
+                n,
+                text,
+            } = m.clone()
+            {
                 assert_eq!(asm.add(game, rev, i, n, text), None);
             }
         }
@@ -392,7 +399,14 @@ mod tests {
         newer.rev += 1;
         let mut done = None;
         for m in chunks(&newer).unwrap() {
-            if let Msg::Snap { game, rev, i, n, text } = m {
+            if let Msg::Snap {
+                game,
+                rev,
+                i,
+                n,
+                text,
+            } = m
+            {
                 done = asm.add(game, rev, i, n, text).or(done);
             }
         }

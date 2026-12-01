@@ -808,7 +808,9 @@ mod tests {
         assert_eq!(loose.quest_gear, None);
         assert_eq!(GuiSettings::parse("quest_gear=Bad Key!\n").quest_gear, None);
         assert_eq!(
-            GuiSettings::parse("quest_gear=thieves-tools\n").quest_gear.as_deref(),
+            GuiSettings::parse("quest_gear=thieves-tools\n")
+                .quest_gear
+                .as_deref(),
             Some("thieves-tools")
         );
     }

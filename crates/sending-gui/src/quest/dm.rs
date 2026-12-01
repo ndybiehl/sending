@@ -96,7 +96,7 @@ fn skill_name(k: u8) -> &'static str {
     Skill::ALL.get(usize::from(k)).map_or("luck", |s| s.name())
 }
 
-fn move_of<'a>(m: Option<&'a Monster>, k: u8) -> Option<&'a super::data::MoveDef> {
+fn move_of(m: Option<&Monster>, k: u8) -> Option<&super::data::MoveDef> {
     m?.moves.get(usize::from(k))
 }
 
@@ -180,7 +180,11 @@ impl Dm for ScriptedDm {
                 let hit = f & B_HIT != 0;
                 let crit = f & B_CRIT != 0;
                 let fumble = f & B_FUMBLE != 0;
-                let roll = if *d > 0 { format!(" (d20: {d})") } else { String::new() };
+                let roll = if *d > 0 {
+                    format!(" (d20: {d})")
+                } else {
+                    String::new()
+                };
                 match Move::from_code(*k) {
                     Some(Move::Attack) | Some(Move::Ability)
                         if sheet.as_ref().is_some_and(|s| {
@@ -331,10 +335,18 @@ mod tests {
             1,
             q,
             seed,
-            Seat::new(1, Profile::new("Thalia", Some(Class::Druid), Some(Ancestry::Elf), 3), 0),
+            Seat::new(
+                1,
+                Profile::new("Thalia", Some(Class::Druid), Some(Ancestry::Elf), 3),
+                0,
+            ),
         );
-        run.join(Seat::new(2, Profile::new("Brom", Some(Class::Fighter), None, 2), 0))
-            .unwrap();
+        run.join(Seat::new(
+            2,
+            Profile::new("Brom", Some(Class::Fighter), None, 2),
+            0,
+        ))
+        .unwrap();
         run
     }
 
@@ -349,7 +361,11 @@ mod tests {
                 for (si, sc) in q.scenes.iter().enumerate() {
                     let (title, text) = dm.scene(&v, si);
                     assert!(!title.is_empty() && !text.is_empty());
-                    assert!(!text.contains('{') && !text.contains('}'), "{}: {text}", q.id);
+                    assert!(
+                        !text.contains('{') && !text.contains('}'),
+                        "{}: {text}",
+                        q.id
+                    );
                     for ci in 0..sc.choices.len() {
                         let label = dm.choice(&v, si, ci);
                         assert!(!label.is_empty() && !label.contains('{'), "{label}");
@@ -376,7 +392,10 @@ mod tests {
         let v = View::new(&lib, &run);
         let q = lib.quest("goblin_cave").unwrap();
         let f = run.flavor(q);
-        let s = fill("{npc} meets {npc2} with {loot}, {gold} gold, led by {leader}.", &v);
+        let s = fill(
+            "{npc} meets {npc2} with {loot}, {gold} gold, led by {leader}.",
+            &v,
+        );
         assert!(s.contains(&f.npc) && s.contains(&f.npc2) && s.contains(&f.loot));
         assert!(s.contains("Thalia"));
         assert_eq!(fill("no tokens here", &v), "no tokens here");
@@ -393,24 +412,124 @@ mod tests {
         let v = View::new(&lib, &r);
         let beats = [
             Beat::Pick { s: 0, c: 1 },
-            Beat::Check { w: 0, k: 1, d: 17, m: 3, dc: 12, ok: true, f: 0 },
-            Beat::Check { w: 0, k: 1, d: 1, m: 3, dc: 12, ok: false, f: B_ABILITY | B_REROLL | B_LUCKY | B_ADVANTAGE },
-            Beat::Out { s: 0, c: 1, ok: true },
+            Beat::Check {
+                w: 0,
+                k: 1,
+                d: 17,
+                m: 3,
+                dc: 12,
+                ok: true,
+                f: 0,
+            },
+            Beat::Check {
+                w: 0,
+                k: 1,
+                d: 1,
+                m: 3,
+                dc: 12,
+                ok: false,
+                f: B_ABILITY | B_REROLL | B_LUCKY | B_ADVANTAGE,
+            },
+            Beat::Out {
+                s: 0,
+                c: 1,
+                ok: true,
+            },
             Beat::Hurt { w: 1, n: 3 },
             Beat::Hurt { w: NO_CHOICE, n: 3 },
             Beat::Rest { n: 25 },
-            Beat::Hero { w: 1, k: Move::Attack.code(), t: 255, d: 12, f: B_HIT, n: 7 },
-            Beat::Hero { w: 1, k: Move::Attack.code(), t: 255, d: 20, f: B_HIT | B_CRIT, n: 12 },
-            Beat::Hero { w: 1, k: Move::Attack.code(), t: 255, d: 1, f: B_FUMBLE, n: 0 },
-            Beat::Hero { w: 1, k: Move::Attack.code(), t: 255, d: 3, f: 0, n: 0 },
-            Beat::Hero { w: 0, k: Move::Ability.code(), t: 255, d: 9, f: B_HIT, n: 9 },
-            Beat::Hero { w: 1, k: Move::Defend.code(), t: 1, d: 0, f: 0, n: 0 },
-            Beat::Hero { w: 0, k: Move::Tend.code(), t: 1, d: 11, f: B_HIT, n: 5 },
-            Beat::Hero { w: 0, k: Move::Potion.code(), t: 1, d: 0, f: 0, n: 10 },
-            Beat::Foe { k: 0, t: 1, d: 14, f: B_HIT, n: 5 },
-            Beat::Foe { k: 0, t: 1, d: 4, f: 0, n: 0 },
-            Beat::Foe { k: 1, t: 0, d: 20, f: B_HIT | B_CRIT, n: 11 },
-            Beat::Foe { k: 2, t: NO_CHOICE, d: 0, f: 0, n: 0 },
+            Beat::Hero {
+                w: 1,
+                k: Move::Attack.code(),
+                t: 255,
+                d: 12,
+                f: B_HIT,
+                n: 7,
+            },
+            Beat::Hero {
+                w: 1,
+                k: Move::Attack.code(),
+                t: 255,
+                d: 20,
+                f: B_HIT | B_CRIT,
+                n: 12,
+            },
+            Beat::Hero {
+                w: 1,
+                k: Move::Attack.code(),
+                t: 255,
+                d: 1,
+                f: B_FUMBLE,
+                n: 0,
+            },
+            Beat::Hero {
+                w: 1,
+                k: Move::Attack.code(),
+                t: 255,
+                d: 3,
+                f: 0,
+                n: 0,
+            },
+            Beat::Hero {
+                w: 0,
+                k: Move::Ability.code(),
+                t: 255,
+                d: 9,
+                f: B_HIT,
+                n: 9,
+            },
+            Beat::Hero {
+                w: 1,
+                k: Move::Defend.code(),
+                t: 1,
+                d: 0,
+                f: 0,
+                n: 0,
+            },
+            Beat::Hero {
+                w: 0,
+                k: Move::Tend.code(),
+                t: 1,
+                d: 11,
+                f: B_HIT,
+                n: 5,
+            },
+            Beat::Hero {
+                w: 0,
+                k: Move::Potion.code(),
+                t: 1,
+                d: 0,
+                f: 0,
+                n: 10,
+            },
+            Beat::Foe {
+                k: 0,
+                t: 1,
+                d: 14,
+                f: B_HIT,
+                n: 5,
+            },
+            Beat::Foe {
+                k: 0,
+                t: 1,
+                d: 4,
+                f: 0,
+                n: 0,
+            },
+            Beat::Foe {
+                k: 1,
+                t: 0,
+                d: 20,
+                f: B_HIT | B_CRIT,
+                n: 11,
+            },
+            Beat::Foe {
+                k: 2,
+                t: NO_CHOICE,
+                d: 0,
+                f: 0,
+                n: 0,
+            },
             Beat::Down { w: 1 },
             Beat::Rise { w: 1 },
             Beat::Won,
@@ -449,7 +568,10 @@ mod tests {
                 from: (0, 0, true),
             };
             let said = dm.intent(&v, &fs);
-            assert!(said.contains("Brom") || !mv.tell.contains("{target}"), "{said}");
+            assert!(
+                said.contains("Brom") || !mv.tell.contains("{target}"),
+                "{said}"
+            );
             assert!(!said.contains('{'));
         }
         assert!(dm.fight_intro(&v, "bugbear").contains("Bugbear"));
@@ -460,15 +582,33 @@ mod tests {
         let lib = Library::builtin();
         let dm = ScriptedDm;
         let mut r = run(&lib, "goblin_cave", 9);
-        r.phase = Phase::Epilogue { e: 0, s: 3, c: 1, p: true, d: false };
+        r.phase = Phase::Epilogue {
+            e: 0,
+            s: 3,
+            c: 1,
+            p: true,
+            d: false,
+        };
         let v = View::new(&lib, &r);
         assert!(!dm.epilogue(&v).is_empty());
         assert!(dm.spoils(&v).starts_with("Spoils:"));
-        r.phase = Phase::Epilogue { e: 2, s: 0, c: 3, p: true, d: true };
+        r.phase = Phase::Epilogue {
+            e: 2,
+            s: 0,
+            c: 3,
+            p: true,
+            d: true,
+        };
         let v = View::new(&lib, &r);
         assert!(!dm.epilogue(&v).is_empty());
         assert_eq!(dm.spoils(&v), "");
-        r.phase = Phase::Epilogue { e: 2, s: NO_CHOICE, c: NO_CHOICE, p: false, d: false };
+        r.phase = Phase::Epilogue {
+            e: 2,
+            s: NO_CHOICE,
+            c: NO_CHOICE,
+            p: false,
+            d: false,
+        };
         let v = View::new(&lib, &r);
         assert!(dm.epilogue(&v).contains("calls it off"));
     }

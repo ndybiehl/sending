@@ -6,7 +6,7 @@
 
 use super::data::{Choice, End, Fight, Library, Monster, MoveKind, Outcome, Quest};
 use super::flavor::Flavor;
-use super::kit::{Fx, GearFx, Passive, Profile, Sheet, Skill, NO_CHOICE};
+use super::kit::{Fx, Passive, Profile, Sheet, Skill, NO_CHOICE};
 use super::rng::Rng;
 use serde::{Deserialize, Serialize};
 
@@ -212,10 +212,7 @@ impl Seat {
 pub enum Beat {
     /// The party settled on a choice.
     #[serde(rename = "p")]
-    Pick {
-        s: u8,
-        c: u8,
-    },
+    Pick { s: u8, c: u8 },
     /// A skill check. `d` is the d20 face that counted.
     #[serde(rename = "r")]
     Check {
@@ -229,22 +226,13 @@ pub enum Beat {
     },
     /// What happened because of a choice.
     #[serde(rename = "o")]
-    Out {
-        s: u8,
-        c: u8,
-        ok: bool,
-    },
+    Out { s: u8, c: u8, ok: bool },
     /// Hit points lost outside a fight. `w` 255 is everyone.
     #[serde(rename = "u")]
-    Hurt {
-        w: u8,
-        n: u8,
-    },
+    Hurt { w: u8, n: u8 },
     /// The party rested and got back this many percent.
     #[serde(rename = "e")]
-    Rest {
-        n: u8,
-    },
+    Rest { n: u8 },
     /// A hero's move in a fight. `k` is the move code.
     #[serde(rename = "a")]
     Hero {
@@ -257,27 +245,15 @@ pub enum Beat {
     },
     /// The monster's move. `t` 255 means everyone.
     #[serde(rename = "m")]
-    Foe {
-        k: u8,
-        t: u8,
-        d: u8,
-        f: u8,
-        n: i16,
-    },
+    Foe { k: u8, t: u8, d: u8, f: u8, n: i16 },
     #[serde(rename = "w")]
-    Down {
-        w: u8,
-    },
+    Down { w: u8 },
     #[serde(rename = "g")]
-    Rise {
-        w: u8,
-    },
+    Rise { w: u8 },
     #[serde(rename = "v")]
     Won,
     #[serde(rename = "l")]
-    Left {
-        w: u8,
-    },
+    Left { w: u8 },
 }
 
 impl Beat {
@@ -626,7 +602,14 @@ impl Run {
                 self.hurry_inner(lib, quest);
                 Ok(())
             }
-            (Action::Roll(ability), Phase::Check { scene, choice, roller }) => {
+            (
+                Action::Roll(ability),
+                Phase::Check {
+                    scene,
+                    choice,
+                    roller,
+                },
+            ) => {
                 if usize::from(roller) != seat {
                     return Err(Reject::Invalid);
                 }
@@ -677,7 +660,12 @@ impl Run {
         self.seats[seat].set(F_GONE, true);
         self.beat(Beat::Left { w: seat as u8 });
         if let Some(quest) = lib.quest(&self.quest) {
-            if let Phase::Check { scene, choice, roller } = self.phase.clone() {
+            if let Phase::Check {
+                scene,
+                choice,
+                roller,
+            } = self.phase.clone()
+            {
                 if usize::from(roller) == seat {
                     let ch = &quest.scenes[usize::from(scene)].choices[usize::from(choice)];
                     let next = self.pick_roller(ch);
@@ -706,8 +694,7 @@ impl Run {
         }
         let t = usize::from(target);
         let needs_target = matches!(kind, Move::Tend | Move::Potion)
-            || (kind == Move::Ability
-                && matches!(s.sheet().kit.ability.fx, Fx::HealOne(_)));
+            || (kind == Move::Ability && matches!(s.sheet().kit.ability.fx, Fx::HealOne(_)));
         if needs_target && (t >= self.seats.len() || self.seats[t].gone()) {
             return Err(Reject::Invalid);
         }
@@ -1402,13 +1389,11 @@ impl Run {
             };
         };
         let (base, survived) = match self.phase {
-            Phase::Epilogue { e, s: scene, .. } if scene != NONE => {
-                match End::from_code(e) {
-                    Some(End::Win) => (100, if s.hp > 0 { 15 } else { 0 }),
-                    Some(End::Partial) => (60, if s.hp > 0 { 15 } else { 0 }),
-                    _ => (30, 0),
-                }
-            }
+            Phase::Epilogue { e, s: scene, .. } if scene != NONE => match End::from_code(e) {
+                Some(End::Win) => (100, if s.hp > 0 { 15 } else { 0 }),
+                Some(End::Partial) => (60, if s.hp > 0 { 15 } else { 0 }),
+                _ => (30, 0),
+            },
             _ => (15 + 5 * u32::from(self.steps), 0),
         };
         let checks = 8 * u32::from(self.passed);
@@ -1438,11 +1423,6 @@ fn outcome_of(quest: &Quest, scene: u8, choice: u8, pass: bool) -> Option<&Outco
 
 pub fn outcome(quest: &Quest, scene: u8, choice: u8, pass: bool) -> Option<&Outcome> {
     outcome_of(quest, scene, choice, pass)
-}
-
-/// Does a seat's gear give it a once-per-quest reroll?
-pub fn gear_rerolls(seat: &Seat) -> bool {
-    seat.sheet().gear.fx == GearFx::Reroll
 }
 
 #[cfg(test)]

@@ -133,8 +133,14 @@ enum Cmd {
     Say(String),
     /// A quest message: sent like chat, but never shown as chat.
     Game(String),
-    Accept { leg: u8, id: u32 },
-    Decline { leg: u8, id: u32 },
+    Accept {
+        leg: u8,
+        id: u32,
+    },
+    Decline {
+        leg: u8,
+        id: u32,
+    },
     SaveTo(PathBuf),
     SendFile(PathBuf),
     Cancel,

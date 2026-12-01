@@ -74,7 +74,9 @@ impl Net {
             let Some(run) = self.t[i].run().cloned() else {
                 continue;
             };
-            let Some(me) = self.t[i].my_seat() else { continue };
+            let Some(me) = self.t[i].my_seat() else {
+                continue;
+            };
             if self.rng.below(100) > 40 {
                 continue;
             }
@@ -92,7 +94,9 @@ impl Net {
                         None
                     }
                 }
-                Phase::Check { roller, .. } => (usize::from(*roller) == me).then_some(Action::Roll(false)),
+                Phase::Check { roller, .. } => {
+                    (usize::from(*roller) == me).then_some(Action::Roll(false))
+                }
                 Phase::Fight(f) => {
                     let idle = f.acts.get(me).is_none_or(|a| a.0 == 0);
                     (idle && run.seats[me].standing()).then_some(Action::Do(1, 0))
@@ -126,7 +130,10 @@ impl Net {
         self.run_for(1.0);
         for i in 1..self.t.len() {
             let game = self.t[i].invites().first().expect("an invite arrives").game;
-            let who = hello(&format!("Guest{i}"), [Some(Class::Druid), Some(Class::Rogue), None][i % 3]);
+            let who = hello(
+                &format!("Guest{i}"),
+                [Some(Class::Druid), Some(Class::Rogue), None][i % 3],
+            );
             assert!(self.t[i].accept(self.now, game, who));
         }
         self.run_for(6.0);
@@ -153,9 +160,7 @@ fn three_windows_play_a_quest_and_end_in_the_same_place() {
         assert!(net.t[i].journal().count() > 3);
     }
     assert!(
-        net.t[2]
-            .journal()
-            .any(|l| l.text.contains("d20")),
+        net.t[2].journal().any(|l| l.text.contains("d20")),
         "rolls are narrated everywhere"
     );
 }
@@ -205,7 +210,11 @@ fn the_same_action_arriving_twice_counts_once() {
     }
     .encode();
     net.t[0].receive(&net.lib, net.now, &late);
-    assert_eq!(net.t[0].run().unwrap().rev, rev, "an older action is ignored");
+    assert_eq!(
+        net.t[0].run().unwrap().rev,
+        rev,
+        "an older action is ignored"
+    );
 }
 
 #[test]
@@ -224,7 +233,9 @@ fn strangers_and_bad_actions_are_turned_away_politely() {
     .encode();
     net.t[0].receive(&net.lib, net.now, &stranger);
     let out = net.t[0].take_outbox();
-    assert!(out.iter().any(|m| matches!(Msg::parse(m), Some(Msg::No { id: 424242, .. }))));
+    assert!(out
+        .iter()
+        .any(|m| matches!(Msg::parse(m), Some(Msg::No { id: 424242, .. }))));
     let rev = net.t[0].run().unwrap().rev;
     let cheat = Msg::Act {
         game,
@@ -247,7 +258,11 @@ fn strangers_and_bad_actions_are_turned_away_politely() {
     net.t[0].take_outbox();
     net.t[0].receive(&net.lib, net.now, &wrong_game);
     assert!(net.t[0].take_outbox().is_empty());
-    for junk in ["~Q1 S 1 2 0 1 {\"not\": \"a run\"}", "~Q1 S 9 9 0 1 ", "plain chat"] {
+    for junk in [
+        "~Q1 S 1 2 0 1 {\"not\": \"a run\"}",
+        "~Q1 S 9 9 0 1 ",
+        "plain chat",
+    ] {
         net.t[1].receive(&net.lib, net.now, junk);
         net.t[0].receive(&net.lib, net.now, junk);
     }
@@ -399,7 +414,9 @@ fn rolls_for_the_dice_overlay_come_with_the_seat_that_threw_them() {
     net.play(900.0);
     let rolls = net.t[1].take_rolls();
     assert!(!rolls.is_empty());
-    assert!(rolls.iter().all(|r| (1..=20).contains(&r.die) && r.seat < 2));
+    assert!(rolls
+        .iter()
+        .all(|r| (1..=20).contains(&r.die) && r.seat < 2));
     assert!(rolls.iter().any(|r| r.check));
     assert!(net.t[1].take_rolls().is_empty());
 }
@@ -407,7 +424,13 @@ fn rolls_for_the_dice_overlay_come_with_the_seat_that_threw_them() {
 #[test]
 fn a_solo_hero_plays_without_anyone_else() {
     let mut net = Net::new(1, 0);
-    net.t[0].start(&net.lib, "dragon_egg", hello("Solo", Some(Class::Rogue)), 31337, net.now);
+    net.t[0].start(
+        &net.lib,
+        "dragon_egg",
+        hello("Solo", Some(Class::Rogue)),
+        31337,
+        net.now,
+    );
     net.run_for(0.5);
     net.t[0].act(&net.lib, net.now, Action::Begin).unwrap();
     net.play(900.0);
@@ -423,5 +446,8 @@ fn a_quest_nobody_touches_decides_for_itself_in_the_end() {
     net.t[0].act(&net.lib, net.now, Action::Begin).unwrap();
     let before = net.t[0].run().unwrap().rev;
     net.run_for(IDLE_HURRY + 5.0);
-    assert!(net.t[0].run().unwrap().rev > before, "the DM moved things along");
+    assert!(
+        net.t[0].run().unwrap().rev > before,
+        "the DM moved things along"
+    );
 }
