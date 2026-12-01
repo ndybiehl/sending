@@ -342,7 +342,15 @@ pub struct GuiSettings {
     pub global_key: String,
     /// Folder for accepted files. Empty uses Downloads.
     pub save_dir: Option<String>,
+    /// Still the window even when the system allows motion.
+    pub calm: bool,
+    /// Friends you have shared a table with, newest first, with the Unix
+    /// time you last saw them.
+    pub recent: Vec<(String, u64)>,
 }
+
+/// How many friends the home page remembers.
+pub const RECENT_MAX: usize = 12;
 
 impl Default for GuiSettings {
     fn default() -> Self {
@@ -350,7 +358,8 @@ impl Default for GuiSettings {
             theme: None,
             input: None,
             output: None,
-            ptt: true,
+            // Open mic by default: nothing to learn before the first word.
+            ptt: false,
             denoise: true,
             echo_cancel: true,
             agc: true,
@@ -358,7 +367,48 @@ impl Default for GuiSettings {
             global_ptt: false,
             global_key: "alt".into(),
             save_dir: None,
+            calm: false,
+            recent: Vec::new(),
         }
+    }
+}
+
+/// Move `name` to the front of the recent list, stamped `now`.
+pub fn touch_recent(list: &mut Vec<(String, u64)>, name: &str, now: u64) -> bool {
+    let name = name.trim();
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return false;
+    }
+    if list
+        .first()
+        .is_some_and(|(n, t)| n == name && now.saturating_sub(*t) < 60)
+    {
+        return false;
+    }
+    list.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+    list.insert(0, (name.to_string(), now));
+    list.truncate(RECENT_MAX);
+    true
+}
+
+/// "just now", "5 minutes ago", "yesterday", "3 days ago", "2 weeks ago".
+pub fn ago(then: u64, now: u64) -> String {
+    let s = now.saturating_sub(then);
+    let plural = |n: u64, one: &str| {
+        if n == 1 {
+            format!("1 {one} ago")
+        } else {
+            format!("{n} {one}s ago")
+        }
+    };
+    match s {
+        0..=89 => "just now".into(),
+        90..=3_599 => plural(s / 60, "minute"),
+        3_600..=86_399 => plural(s / 3_600, "hour"),
+        86_400..=172_799 => "yesterday".into(),
+        172_800..=1_209_599 => plural(s / 86_400, "day"),
+        1_209_600..=5_183_999 => plural(s / 604_800, "week"),
+        _ => "a while ago".into(),
     }
 }
 
@@ -390,9 +440,25 @@ impl GuiSettings {
                     }
                 }
                 "save_dir" => s.save_dir = nonempty(v),
+                "calm" => s.calm = flag(v, s.calm),
+                "recent" => {
+                    if let Some((name, when)) = v.rsplit_once(' ') {
+                        if let Ok(when) = when.parse::<u64>() {
+                            let name = name.trim();
+                            if !name.is_empty()
+                                && !name.contains(char::is_whitespace)
+                                && s.recent.len() < RECENT_MAX
+                                && !s.recent.iter().any(|(n, _)| n == name)
+                            {
+                                s.recent.push((name.to_string(), when));
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
+        s.recent.sort_by(|a, b| b.1.cmp(&a.1));
         s
     }
 
@@ -416,6 +482,10 @@ impl GuiSettings {
         out.push_str(&format!("global_key={}\n", self.global_key));
         if let Some(dir) = &self.save_dir {
             out.push_str(&format!("save_dir={dir}\n"));
+        }
+        out.push_str(&format!("calm={}\n", bit(self.calm)));
+        for (name, when) in &self.recent {
+            out.push_str(&format!("recent={name} {when}\n"));
         }
         out
     }
@@ -695,6 +765,11 @@ mod tests {
             global_ptt: true,
             global_key: "f13".into(),
             save_dir: Some("/tmp/sending".into()),
+            calm: true,
+            recent: vec![
+                ("Mira".into(), 1_700_000_500),
+                ("Torin".into(), 1_700_000_000),
+            ],
         };
         let back = GuiSettings::parse(&s.to_file());
         assert_eq!(back, s);
@@ -716,6 +791,57 @@ mod tests {
         assert!(!loose.cues);
         assert!(!loose.global_ptt);
         assert_eq!(loose.global_key, "alt");
+        assert!(!loose.calm);
+        assert!(loose.recent.is_empty());
+    }
+
+    #[test]
+    fn a_fresh_install_talks_with_an_open_mic_but_old_files_keep_their_choice() {
+        assert!(!GuiSettings::default().ptt);
+        assert!(!GuiSettings::parse("").ptt);
+        assert!(GuiSettings::parse("ptt=1\n").ptt);
+    }
+
+    #[test]
+    fn recent_friends_are_newest_first_and_capped() {
+        let parsed = GuiSettings::parse(
+            "recent=Torin 100\nrecent=Mira 300\nrecent=bad name 200\nrecent=Mira 50\nrecent=Orrin x\n",
+        );
+        assert_eq!(
+            parsed.recent,
+            vec![("Mira".to_string(), 300), ("Torin".to_string(), 100)]
+        );
+
+        let mut list = Vec::new();
+        assert!(touch_recent(&mut list, "Mira", 1_000));
+        assert!(touch_recent(&mut list, "Torin", 1_100));
+        assert!(touch_recent(&mut list, "mira", 1_200));
+        assert_eq!(list[0], ("mira".to_string(), 1_200));
+        assert_eq!(list.len(), 2);
+        // Seen again within a minute: nothing to save.
+        assert!(!touch_recent(&mut list, "mira", 1_230));
+        assert!(!touch_recent(&mut list, "two words", 1_300));
+        assert!(!touch_recent(&mut list, "", 1_300));
+        for i in 0..20 {
+            touch_recent(&mut list, &format!("f{i}"), 2_000 + i);
+        }
+        assert_eq!(list.len(), RECENT_MAX);
+        assert_eq!(list[0].0, "f19");
+    }
+
+    #[test]
+    fn ago_reads_like_a_person() {
+        let now = 10_000_000;
+        assert_eq!(ago(now, now), "just now");
+        assert_eq!(ago(now - 60, now), "just now");
+        assert_eq!(ago(now - 120, now), "2 minutes ago");
+        assert_eq!(ago(now - 3_600, now), "1 hour ago");
+        assert_eq!(ago(now - 90_000, now), "yesterday");
+        assert_eq!(ago(now - 3 * 86_400, now), "3 days ago");
+        assert_eq!(ago(now - 15 * 86_400, now), "2 weeks ago");
+        assert_eq!(ago(now - 90 * 86_400, now), "a while ago");
+        // A clock that went backwards is still "just now".
+        assert_eq!(ago(now + 50, now), "just now");
     }
 
     #[test]
