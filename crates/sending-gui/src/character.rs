@@ -125,6 +125,28 @@ pub fn save(home: &Home, draft: &Draft) -> Result<Hero, String> {
     Ok(hero)
 }
 
+/// What a finished quest paid out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Paid {
+    pub xp: u32,
+    pub old_level: u32,
+    pub new_level: u32,
+}
+
+/// Add quest XP to the sheet on disk. `None` without a finished hero.
+pub fn award_xp(home: &Home, xp: u32) -> Option<Paid> {
+    let path = home.sheet_path();
+    let mut hero = Hero::load(&path).ok().flatten().filter(Hero::is_complete)?;
+    let old_level = hero.level();
+    hero.xp = hero.xp.saturating_add(xp);
+    write_private(&path, &hero.to_file_string()).ok()?;
+    Some(Paid {
+        xp,
+        old_level,
+        new_level: hero.level(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +196,23 @@ mod tests {
         let replaced = save(&home, &draft).unwrap();
         assert_eq!(replaced.name, "Reed");
         assert!(replaced.is_complete());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn quest_xp_lands_on_the_sheet_and_can_level_a_hero() {
+        let (home, dir) = home();
+        assert_eq!(award_xp(&home, 50), None, "no sheet, no award");
+        let mut draft = Draft::fresh();
+        draft.name = "Thalia".into();
+        let made = save(&home, &draft).unwrap();
+        let paid = award_xp(&home, 400).unwrap();
+        assert_eq!(paid.xp, 400);
+        assert_eq!(paid.old_level, made.level());
+        assert!(paid.new_level > paid.old_level);
+        let after = Hero::load(&home.sheet_path()).unwrap().unwrap();
+        assert_eq!(after.xp, made.xp + 400);
+        assert_eq!(after.rolls, made.rolls);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

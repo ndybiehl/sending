@@ -12,6 +12,7 @@ mod flow;
 mod hotkey;
 mod look;
 mod png;
+mod quest;
 mod session;
 mod sigil;
 pub mod state;

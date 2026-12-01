@@ -1,0 +1,318 @@
+{
+  "id": "missing_caravan",
+  "title": "The Missing Caravan",
+  "blurb": "{npc}'s wagon train never reached Stonebridge. Follow the road, find the wagons, and find out why.",
+  "rev": 1,
+  "start": "road",
+  "monsters": [
+    "wolf_alpha",
+    "owlbear",
+    "ogre"
+  ],
+  "npcs": [
+    "Merchant Corwin Ashgrove",
+    "Drover Mabyn Stonebridge",
+    "Factor Dunstan Larkspur"
+  ],
+  "twists": [
+    {
+      "text": "Fresh snow hides tracks, but not the wheel ruts.",
+      "dc": 1
+    },
+    {
+      "text": "A steady drizzle has washed the road half away."
+    },
+    {
+      "text": "The sun is bright and the trail is easy.",
+      "dc": -1
+    }
+  ],
+  "scenes": [
+    {
+      "id": "road",
+      "title": "The Empty Road",
+      "text": "Three wagons sit where the trail forks, and not a single driver. Crates are smashed, horses are gone, and there are tracks leading in two directions. {twist}",
+      "choices": [
+        {
+          "label": "Read the tracks",
+          "check": {
+            "skill": "nature",
+            "dc": 11
+          },
+          "pass": {
+            "text": "Boots, big boots, and drag marks leading to a ravine. You have your direction.",
+            "goto": "ravine"
+          },
+          "fail": {
+            "text": "You follow the tracks in a circle. At least you find something: a dropped note.",
+            "hurt": 2,
+            "goto": "camp"
+          }
+        },
+        {
+          "label": "Search the wagons for clues",
+          "check": {
+            "skill": "perception",
+            "dc": 11
+          },
+          "pass": {
+            "text": "Under a false floor: a hidden ledger and the name {npc2}. It points to the old quarry camp.",
+            "goto": "camp"
+          },
+          "fail": {
+            "text": "A trap in the crate! You are stung, but find a note anyway.",
+            "hurt": 3,
+            "goto": "camp"
+          }
+        },
+        {
+          "label": "Ask the horse who did it",
+          "gate": [
+            "druid",
+            "ranger"
+          ],
+          "check": {
+            "skill": "animals",
+            "dc": 10
+          },
+          "pass": {
+            "text": "The abandoned horse snorts and leads you down the ravine path. Horses know.",
+            "goto": "ravine"
+          },
+          "fail": {
+            "text": "The horse bolts, dragging you a few steps before letting go.",
+            "hurt": 2,
+            "goto": "camp"
+          }
+        },
+        {
+          "label": "Follow the smoke on the horizon",
+          "pass": {
+            "text": "A cook-fire. People. You make good time.",
+            "goto": "camp"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ravine",
+      "title": "The Ravine",
+      "text": "The trail drops into a narrow ravine. The air smells of campfire and wet fur. Something large shifts in the shadows, and the sound of chains rattles from a cave above.",
+      "choices": [
+        {
+          "label": "Climb the cliff and look down on the cave",
+          "check": {
+            "skill": "athletics",
+            "dc": 12
+          },
+          "pass": {
+            "text": "From above you can see the whole camp. And the prisoners.",
+            "goto": "camp"
+          },
+          "fail": {
+            "text": "A foothold gives way. You land hard, in view.",
+            "hurt": 4,
+            "goto": "camp"
+          }
+        },
+        {
+          "label": "Move through the shadows",
+          "check": {
+            "skill": "stealth",
+            "dc": 12
+          },
+          "pass": {
+            "text": "You pass the sleeping beast without a sound.",
+            "goto": "camp"
+          },
+          "fail": {
+            "text": "A twig snaps. The beast wakes and does not like you.",
+            "hurt": 3,
+            "fight": {
+              "monster": "$monster",
+              "defeat": "The beast pins the party in the ravine."
+            },
+            "goto": "camp"
+          }
+        },
+        {
+          "label": "Charm the beast with a lullaby",
+          "gate": [
+            "bard",
+            "druid"
+          ],
+          "check": {
+            "skill": "animals",
+            "dc": 11
+          },
+          "pass": {
+            "text": "The beast yawns, circles three times, and falls asleep.",
+            "goto": "camp"
+          },
+          "fail": {
+            "text": "It is not a lullaby it likes. It lunges.",
+            "hurt": 4,
+            "goto": "camp"
+          }
+        },
+        {
+          "label": "Fight it head-on",
+          "pass": {
+            "text": "A heavy fight in a narrow place. When it ends, you are standing.",
+            "fight": {
+              "monster": "$monster",
+              "defeat": "The ravine claims the party."
+            },
+            "goto": "camp"
+          }
+        }
+      ]
+    },
+    {
+      "id": "camp",
+      "title": "The Raiders' Camp",
+      "text": "In a quarry cut, a bandit captain holds the caravan folk in a ring of rope. A fire burns, and a ledger lies open. Only a few raiders are about; the rest are out. {npc2}, the caravan's cook, mouths the word HELP.",
+      "choices": [
+        {
+          "label": "Pose as a toll inspector",
+          "check": {
+            "skill": "persuasion",
+            "dc": 12
+          },
+          "pass": {
+            "text": "You flash a sealed paper, bluster about taxes, and the raiders hurry to give you the room.",
+            "goto": "showdown"
+          },
+          "fail": {
+            "text": "Someone reads the paper and sees it is a grocery list. Weapons come out.",
+            "hurt": 3,
+            "goto": "showdown"
+          }
+        },
+        {
+          "label": "Pick the locks on the prisoners' chains",
+          "gate": [
+            "rogue",
+            "bard",
+            "monk"
+          ],
+          "check": {
+            "skill": "lockpicking",
+            "dc": 11
+          },
+          "pass": {
+            "text": "Click, click, click. The prisoners are quiet and free.",
+            "goto": "showdown"
+          },
+          "fail": {
+            "text": "A chain clinks. All eyes turn. The prisoners are free, but not quiet.",
+            "hurt": 3,
+            "goto": "showdown"
+          }
+        },
+        {
+          "label": "Strike the fire to make a smoke screen",
+          "gate": [
+            "wizard",
+            "sorcerer",
+            "warlock",
+            "druid"
+          ],
+          "check": {
+            "skill": "arcana",
+            "dc": 11
+          },
+          "pass": {
+            "text": "Smoke fills the quarry, and the raiders cough and flounder.",
+            "goto": "showdown"
+          },
+          "fail": {
+            "text": "The spell fizzles into a loud bang. The raiders know where you are.",
+            "hurt": 3,
+            "goto": "showdown"
+          }
+        },
+        {
+          "label": "Rush the captain and fight",
+          "pass": {
+            "text": "The camp rings with steel. The captain laughs, and then does not.",
+            "fight": {
+              "monster": "bandit_captain",
+              "defeat": "The raiders overwhelm the party and add them to the caravan's prisoners."
+            },
+            "goto": "showdown"
+          }
+        }
+      ]
+    },
+    {
+      "id": "showdown",
+      "title": "The Last Wagon",
+      "text": "Freed or not, the caravan folk look to you. The last wagon holds the real treasure, {loot}, and a heavy chest of {gold} gold. The captain is still shouting orders somewhere, and the road home is steep.",
+      "choices": [
+        {
+          "label": "Lead everyone out the quarry stair",
+          "check": {
+            "skill": "athletics",
+            "dc": 11
+          },
+          "pass": {
+            "text": "Quick and quiet, you get the whole caravan up the stair. {npc} weeps and embraces everyone, and the chest comes along. {loot} is yours by right.",
+            "end": "win"
+          },
+          "fail": {
+            "text": "The stair is steep, and a wagon rolls loose. You save the people but lose the chest.",
+            "hurt": 3,
+            "end": "partial"
+          }
+        },
+        {
+          "label": "Lock the raiders in with their own rope",
+          "check": {
+            "skill": "insight",
+            "dc": 12
+          },
+          "pass": {
+            "text": "A few clever knots and the raiders are tangled up for the sheriff. {npc} cheers, and the chest is returned.",
+            "end": "win"
+          },
+          "fail": {
+            "text": "The knots slip. The raiders break free and the party barely gets the caravan out.",
+            "hurt": 3,
+            "end": "partial"
+          }
+        },
+        {
+          "label": "Heal the hurt and march out together",
+          "gate": [
+            "cleric",
+            "druid",
+            "paladin",
+            "bard"
+          ],
+          "check": {
+            "skill": "medicine",
+            "dc": 11
+          },
+          "pass": {
+            "text": "A word, a poultice, and a steady voice. The whole caravan limps to safety, and everyone is alive.",
+            "heal": 30,
+            "end": "win"
+          },
+          "fail": {
+            "text": "The hurt cling to the wagons and the raiders return. It is a hard retreat.",
+            "hurt": 4,
+            "end": "lose"
+          }
+        },
+        {
+          "label": "Take the chest and run",
+          "pass": {
+            "text": "You grab the chest and flee. The caravan folk are left to their luck, and you hear about it for a long time.",
+            "end": "lose"
+          }
+        }
+      ]
+    }
+  ]
+}

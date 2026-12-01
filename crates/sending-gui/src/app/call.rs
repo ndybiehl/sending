@@ -356,7 +356,8 @@ impl App {
         let area = ui.max_rect();
         let pad = theme::scale(area.width(), 24.0, 48.0);
         let dock = Rect::from_min_max(Pos2::new(area.left(), area.bottom() - DOCK_H), area.max);
-        let tray_w = 360.0_f32.min(area.width() - 2.0 * pad);
+        let quest = self.tray_tab == TrayTab::Quest;
+        let tray_w = (if quest { 430.0_f32 } else { 360.0 }).min(area.width() - 2.0 * pad);
         let side = self.tray_open && area.width() >= 1100.0;
         let stage_right = if side {
             area.right() - pad - tray_w - 20.0
@@ -370,7 +371,7 @@ impl App {
         self.stage(ui, stage, snap, pal);
         self.dock(ui, dock, snap, pal);
         if self.tray_open {
-            let h = (area.height() - DOCK_H - 28.0).min(470.0);
+            let h = (area.height() - DOCK_H - 28.0).min(if quest { 860.0 } else { 470.0 });
             let tray = Rect::from_min_size(
                 Pos2::new(area.right() - pad - tray_w, dock.top() - 8.0 - h),
                 Vec2::new(tray_w, h),
@@ -626,17 +627,23 @@ impl App {
         let current = match self.tray_tab {
             TrayTab::Dice => 0,
             TrayTab::Files => 1,
-            TrayTab::Journey => 2,
+            TrayTab::Quest => 2,
+            TrayTab::Journey => 3,
         };
         if let Some(i) = look::segmented(
             ui,
             pal,
             tabs,
             Id::new("tray-tabs"),
-            &["Dice", "Files", "Journey"],
+            &["Dice", "Files", "Quest", "Journey"],
             current,
         ) {
-            self.tray_tab = [TrayTab::Dice, TrayTab::Files, TrayTab::Journey][i];
+            self.tray_tab = [
+                TrayTab::Dice,
+                TrayTab::Files,
+                TrayTab::Quest,
+                TrayTab::Journey,
+            ][i];
         }
         let close = Rect::from_min_size(
             Pos2::new(inner.right() - 38.0, inner.top() + 1.0),
@@ -654,7 +661,11 @@ impl App {
         {
             self.tray_open = false;
         }
-        let footer_h = if snap.hosting { 56.0 } else { 0.0 };
+        let footer_h = if snap.hosting && self.tray_tab != TrayTab::Quest {
+            56.0
+        } else {
+            0.0
+        };
         let body = Rect::from_min_max(
             Pos2::new(inner.left(), tabs.bottom() + 18.0),
             Pos2::new(inner.right(), inner.bottom() - footer_h),
@@ -662,9 +673,10 @@ impl App {
         match self.tray_tab {
             TrayTab::Dice => self.dice_tab(ui, body, snap, pal),
             TrayTab::Files => self.files_tab(ui, body, snap, pal),
+            TrayTab::Quest => self.quest_tab(ui, body, pal),
             TrayTab::Journey => self.journey_tab(&painter, body, pal),
         }
-        if snap.hosting {
+        if footer_h > 0.0 {
             let b = Rect::from_min_max(Pos2::new(inner.left(), inner.bottom() - 44.0), inner.max);
             if look::button_at(
                 ui,
@@ -934,6 +946,7 @@ impl App {
             sides,
             face,
             started: self.now,
+            who: None,
         });
     }
 

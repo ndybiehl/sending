@@ -4,6 +4,9 @@
 
 mod call;
 mod home;
+mod quest;
+mod quest_play;
+mod quest_ui;
 mod settings;
 mod sheet;
 mod shots;
@@ -101,6 +104,8 @@ struct MeView {
     ink: [u8; 3],
     /// A finished sheet. Without one the home page offers to make it.
     made: bool,
+    class: Option<Class>,
+    race: Option<hero::Ancestry>,
 }
 
 impl MeView {
@@ -114,6 +119,8 @@ impl MeView {
             sigil: Class::Bard.index() as u8,
             ink: hero::class_ink(Class::Bard),
             made: false,
+            class: None,
+            race: None,
         }
     }
 
@@ -136,6 +143,8 @@ impl MeView {
             sigil: hero.sigil,
             ink: hero.ink,
             made: hero.is_complete(),
+            class: hero.is_complete().then_some(hero.class),
+            race: hero.is_complete().then_some(hero.ancestry),
         }
     }
 }
@@ -162,17 +171,20 @@ struct Toast {
     at: f64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct DiceShow {
     sides: u32,
     face: u32,
     started: f64,
+    /// Whose roll it is, when it is not your own.
+    who: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TrayTab {
     Dice,
     Files,
+    Quest,
     Journey,
 }
 
@@ -233,6 +245,7 @@ struct App {
     paste_asked: bool,
     files_hovering: bool,
     dice: Option<DiceShow>,
+    quest: quest::QuestState,
     arm_repaint: bool,
     demo: bool,
     force: Option<Snapshot>,
@@ -291,6 +304,7 @@ impl App {
             paste_asked: false,
             files_hovering: false,
             dice: None,
+            quest: quest::QuestState::new(quest::Library::builtin()),
             arm_repaint: false,
             demo,
             force: None,
@@ -377,6 +391,9 @@ impl App {
         }
         if let Some(dir) = &self.settings.save_dir {
             self.save_folder.clone_from(dir);
+        }
+        if self.quest.table.role() == quest::Role::Idle {
+            self.quest.lib = self.quest_library();
         }
     }
 
@@ -832,9 +849,10 @@ impl eframe::App for App {
         }
         self.poll_invite(ctx);
         self.track(&snap);
+        self.quest_pump(&snap);
         self.take_input(ctx, &snap);
         if !self.demo {
-            if let Some(roll) = self.dice {
+            if let Some(roll) = &self.dice {
                 if self.now - roll.started > 2.8 {
                     self.dice = None;
                 }
@@ -881,7 +899,7 @@ impl eframe::App for App {
                     },
                 );
                 self.top_bar(ui, bar, &snap, &pal);
-                if let Some(roll) = self.dice {
+                if let Some(roll) = &self.dice {
                     look::dice_overlay(
                         ui.painter(),
                         rect,
@@ -890,6 +908,7 @@ impl eframe::App for App {
                         roll.face,
                         (self.now - roll.started) as f32,
                         self.reduced,
+                        roll.who.as_deref(),
                     );
                 }
                 if self.files_hovering && snap.screen == Screen::Live {

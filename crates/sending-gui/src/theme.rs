@@ -9,7 +9,7 @@ use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
 use egui::{Color32, CornerRadius, FontData, FontFamily, FontId, FontTweak, Shadow, Stroke};
 
 /// Every screen `--shots` writes, in order.
-pub const SHOTS: [&str; 14] = [
+pub const SHOTS: [&str; 20] = [
     "home-empty",
     "home",
     "invite",
@@ -19,6 +19,12 @@ pub const SHOTS: [&str; 14] = [
     "call",
     "call-tray",
     "dice",
+    "quest-menu",
+    "quest-gear",
+    "quest-scene",
+    "quest-check",
+    "quest-fight",
+    "quest-epilogue",
     "ended",
     "settings",
     "settings-advanced",

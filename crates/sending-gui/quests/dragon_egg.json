@@ -1,0 +1,314 @@
+{
+  "id": "dragon_egg",
+  "title": "The Dragon-Egg Heist",
+  "blurb": "{npc} wants a dragon's egg swiped from the lair on Cinder Peak. It is a terrible idea, which is why it pays so well.",
+  "rev": 1,
+  "start": "foot",
+  "monsters": [
+    "drake_guardian",
+    "ogre",
+    "owlbear"
+  ],
+  "npcs": [
+    "Lady Ysolde Marrowbone",
+    "Count Alaric Gallowglass",
+    "Madam Sable Rookwood"
+  ],
+  "twists": [
+    {
+      "text": "The mountain is restless, and the ground trembles now and then.",
+      "dc": 2
+    },
+    {
+      "text": "The dragon is out hunting; her mate is not."
+    },
+    {
+      "text": "A snowstorm covers every sound, and every clue.",
+      "dc": 1
+    }
+  ],
+  "scenes": [
+    {
+      "id": "foot",
+      "title": "The Foot of Cinder Peak",
+      "text": "A thin path winds up through black rock. {npc} gave you a map, a rope, and {gold} gold up front. \"Be quick, be quiet,\" said {npc}, \"and do not, whatever you do, wake the mother.\" {twist}",
+      "choices": [
+        {
+          "label": "Climb the sheer face",
+          "check": {
+            "skill": "athletics",
+            "dc": 12
+          },
+          "pass": {
+            "text": "Rope and rock. A hard day's climb, and an easy descent for the mother's eyes. You reach the ledge unseen.",
+            "goto": "ledge"
+          },
+          "fail": {
+            "text": "A handhold crumbles. You fall a long way and scramble back up bruised.",
+            "hurt": 4,
+            "goto": "ledge"
+          }
+        },
+        {
+          "label": "Take the goat path",
+          "check": {
+            "skill": "nature",
+            "dc": 11
+          },
+          "pass": {
+            "text": "A winding trail with a great view. Nothing goes wrong, which is suspicious.",
+            "goto": "ledge"
+          },
+          "fail": {
+            "text": "The goat path is a goat's path, not yours. You arrive tired and scratched.",
+            "hurt": 2,
+            "goto": "ledge"
+          }
+        },
+        {
+          "label": "Fly the path as an eagle",
+          "gate": [
+            "druid"
+          ],
+          "check": {
+            "skill": "nature",
+            "dc": 10
+          },
+          "pass": {
+            "text": "Feathers, wind, and a good look at the lair below. You land softly on the ledge.",
+            "goto": "lair"
+          },
+          "fail": {
+            "text": "The wind is stronger than you thought. You land in a bush.",
+            "hurt": 2,
+            "goto": "ledge"
+          }
+        },
+        {
+          "label": "Pay a goatherd to show the way",
+          "pass": {
+            "text": "The goatherd takes {gold} gold and shows you a secret path.",
+            "goto": "lair"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ledge",
+      "title": "The Guard Ledge",
+      "text": "A wide ledge before the lair, strewn with bones, with a great shape lying across the path: {monster}, the dragon's pet, and it is awake and unamused.",
+      "choices": [
+        {
+          "label": "Creep along the cliff edge",
+          "check": {
+            "skill": "stealth",
+            "dc": 12
+          },
+          "pass": {
+            "text": "One careful foot at a time, and past.",
+            "goto": "lair"
+          },
+          "fail": {
+            "text": "A shifting pebble rolls off and the guardian turns its head.",
+            "hurt": 3,
+            "fight": {
+              "monster": "$monster",
+              "defeat": "The guardian drives the party off the mountain."
+            },
+            "goto": "lair"
+          }
+        },
+        {
+          "label": "Feed it a roast chicken",
+          "gate": [
+            "druid",
+            "ranger",
+            "barbarian"
+          ],
+          "check": {
+            "skill": "animals",
+            "dc": 11
+          },
+          "pass": {
+            "text": "It sniffs, blinks, then gently eats. You pass.",
+            "goto": "lair"
+          },
+          "fail": {
+            "text": "It eats the chicken and your lunch. Then it eyes you.",
+            "hurt": 3,
+            "goto": "lair"
+          }
+        },
+        {
+          "label": "Give it a bluff of rank",
+          "check": {
+            "skill": "persuasion",
+            "dc": 13
+          },
+          "pass": {
+            "text": "\"We are expected,\" you say, with great confidence. The guardian steps aside, puzzled.",
+            "goto": "lair"
+          },
+          "fail": {
+            "text": "The guardian does not believe a word of it.",
+            "hurt": 3,
+            "fight": {
+              "monster": "$monster",
+              "defeat": "The guardian throws the party off the ledge."
+            },
+            "goto": "lair"
+          }
+        },
+        {
+          "label": "Fight for the pass",
+          "pass": {
+            "text": "A hard-fought battle on a narrow ledge. You are standing.",
+            "fight": {
+              "monster": "$monster",
+              "defeat": "The guardian wins, and the party tumbles down the mountain."
+            },
+            "goto": "lair"
+          }
+        }
+      ]
+    },
+    {
+      "id": "lair",
+      "title": "The Lair",
+      "text": "A cavern of gold coins and cold ash. In a nest of scorched rock rests a single egg, as big as a barrel and warm to the touch. Somewhere deeper in the mountain, something very large is breathing slowly.",
+      "choices": [
+        {
+          "label": "Lift the egg slowly",
+          "check": {
+            "skill": "athletics",
+            "dc": 12
+          },
+          "pass": {
+            "text": "It is heavy and warm and it hums a little. You wrap it in a cloak and creep back.",
+            "goto": "flight"
+          },
+          "fail": {
+            "text": "It slips and cracks, just a little. The breathing stops.",
+            "hurt": 3,
+            "goto": "flight"
+          }
+        },
+        {
+          "label": "Swap in a decoy egg",
+          "gate": [
+            "rogue",
+            "bard",
+            "wizard"
+          ],
+          "check": {
+            "skill": "lockpicking",
+            "dc": 11
+          },
+          "pass": {
+            "text": "A well-painted rock, a perfect swap. The mother will never know. For a while.",
+            "goto": "flight"
+          },
+          "fail": {
+            "text": "The decoy rolls loudly down the cave. The breathing changes.",
+            "hurt": 3,
+            "goto": "flight"
+          }
+        },
+        {
+          "label": "Soothe the egg with a lullaby",
+          "gate": [
+            "bard",
+            "druid",
+            "cleric"
+          ],
+          "check": {
+            "skill": "animals",
+            "dc": 11
+          },
+          "pass": {
+            "text": "A soft tune, a warm hand. The egg stops humming and sleeps.",
+            "goto": "flight"
+          },
+          "fail": {
+            "text": "The egg wakes and screeches. The breathing deepens.",
+            "hurt": 3,
+            "goto": "flight"
+          }
+        },
+        {
+          "label": "Grab the gold instead and run",
+          "pass": {
+            "text": "You fill your pockets and run. The egg stays. You get {gold} gold, no thanks, and a sore neck.",
+            "end": "partial"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flight",
+      "title": "The Flight Down",
+      "text": "The mountain wakes behind you. A roar, a gust of heat, and the sky goes dark. {monster2} looms at the cave mouth, and the mother is coming. You have the egg. What do you do?",
+      "choices": [
+        {
+          "label": "Slide down the scree with the egg",
+          "check": {
+            "skill": "athletics",
+            "dc": 12
+          },
+          "pass": {
+            "text": "Rocks, dust, and a long slide. You land at {npc}'s door, with the egg and {loot} you found in the nest. {npc} weeps and pays you in full.",
+            "end": "win"
+          },
+          "fail": {
+            "text": "The slide goes wrong. You keep the egg but lose the gold and a boot.",
+            "hurt": 4,
+            "end": "partial"
+          }
+        },
+        {
+          "label": "Leave a trail of false tracks",
+          "check": {
+            "skill": "stealth",
+            "dc": 13
+          },
+          "pass": {
+            "text": "You lead the mother on a merry chase, then double back. She never finds you.",
+            "end": "win"
+          },
+          "fail": {
+            "text": "The tracks lead right to you. The mother finds you, takes her egg, and lets you go as a mercy.",
+            "hurt": 3,
+            "end": "lose"
+          }
+        },
+        {
+          "label": "Return the egg and beg forgiveness",
+          "check": {
+            "skill": "persuasion",
+            "dc": 12
+          },
+          "pass": {
+            "text": "The mother listens, sniffs the egg, and lets you leave with {loot} as an apology. A strange and quiet ending.",
+            "end": "partial"
+          },
+          "fail": {
+            "text": "The mother is not in a forgiving mood. She chases you down the mountain.",
+            "hurt": 5,
+            "end": "lose"
+          }
+        },
+        {
+          "label": "Fight the guardian and run for it",
+          "pass": {
+            "text": "A running fight, and you win it. The egg is safe, and the mountain is behind you. {npc} pays what was promised and more.",
+            "fight": {
+              "monster": "$monster2",
+              "defeat": "The mountain wins this one, and the egg goes back to its mother."
+            },
+            "end": "win"
+          }
+        }
+      ]
+    }
+  ]
+}

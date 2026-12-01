@@ -131,8 +131,16 @@ enum Cmd {
     Deafen(bool),
     Talk(bool),
     Say(String),
-    Accept { leg: u8, id: u32 },
-    Decline { leg: u8, id: u32 },
+    /// A quest message: sent like chat, but never shown as chat.
+    Game(String),
+    Accept {
+        leg: u8,
+        id: u32,
+    },
+    Decline {
+        leg: u8,
+        id: u32,
+    },
     SaveTo(PathBuf),
     SendFile(PathBuf),
     Cancel,
@@ -148,6 +156,7 @@ struct Shared {
     /// Set when a new join code was written while the door is open, so the
     /// listener reloads the codes it accepts.
     fresh: Arc<AtomicBool>,
+    game_in: Arc<Mutex<VecDeque<String>>>,
     cmds: Receiver<Cmd>,
 }
 
@@ -157,6 +166,7 @@ pub struct Session {
     leave: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     fresh: Arc<AtomicBool>,
+    game_in: Arc<Mutex<VecDeque<String>>>,
     snap: Arc<Mutex<Snapshot>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -168,6 +178,7 @@ impl Session {
         let leave = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let fresh = Arc::new(AtomicBool::new(false));
+        let game_in = Arc::new(Mutex::new(VecDeque::new()));
         let snap = Arc::new(Mutex::new(Snapshot::default()));
         let shared = Shared {
             snap: snap.clone(),
@@ -175,6 +186,7 @@ impl Session {
             leave: leave.clone(),
             shutdown: shutdown.clone(),
             fresh: fresh.clone(),
+            game_in: game_in.clone(),
             cmds: rx,
         };
         let thread = thread::Builder::new()
@@ -187,6 +199,7 @@ impl Session {
             leave,
             shutdown,
             fresh,
+            game_in,
             snap,
             thread: Some(thread),
         }
@@ -200,6 +213,10 @@ impl Session {
         self.cancel.store(false, Ordering::Relaxed);
         self.leave.store(false, Ordering::Relaxed);
         self.fresh.store(false, Ordering::Relaxed);
+        self.game_in
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let _ = self.tx.send(Cmd::Start(Box::new(job)));
     }
 
@@ -227,6 +244,17 @@ impl Session {
 
     pub fn say(&self, text: String) {
         let _ = self.tx.send(Cmd::Say(text));
+    }
+
+    /// Say something to the table's quest. It is not shown as chat.
+    pub fn send_game(&self, text: String) {
+        let _ = self.tx.send(Cmd::Game(text));
+    }
+
+    /// Quest messages that arrived since the last call, oldest first.
+    pub fn take_game(&self) -> Vec<String> {
+        let mut inbox = self.game_in.lock().unwrap_or_else(|e| e.into_inner());
+        inbox.drain(..).collect()
     }
 
     pub fn accept_offer(&self, leg: u8, id: u32) {
@@ -1193,6 +1221,7 @@ fn run_live(mut inn: LiveIn<'_>, conn: Connection) -> LiveOut {
             inn.job,
             &mut inn.name,
             &mut hud,
+            &inn.shared.game_in,
         ) {
             break end;
         }
@@ -1451,6 +1480,9 @@ fn apply_cmds(
                     hud.push(text);
                 }
             }
+            Cmd::Game(text) => {
+                let _ = call.send_text(&text);
+            }
             Cmd::SaveTo(dir) => call.set_save_dir(dir),
             Cmd::SendFile(path) => {
                 let name = path
@@ -1493,10 +1525,19 @@ fn take_events(
     job: &Job,
     name: &mut String,
     hud: &mut Hud,
+    game_in: &Mutex<VecDeque<String>>,
 ) -> Option<End> {
     let home = home_at(&job.home_dir);
     while let Ok(ev) = call.events.try_recv() {
         match ev {
+            CallEvent::Text(text) | CallEvent::GroupText { text, .. }
+                if crate::quest::wire::is_quest_text(&text) =>
+            {
+                let mut inbox = game_in.lock().unwrap_or_else(|e| e.into_inner());
+                if inbox.len() < 256 {
+                    inbox.push_back(text);
+                }
+            }
             CallEvent::Text(text) => hud.push(text),
             CallEvent::GroupText { from, text } => {
                 hud.push(format!("{}: {}", clean(&from), clean(&text)));
