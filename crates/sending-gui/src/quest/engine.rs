@@ -428,15 +428,15 @@ pub struct Scaled {
 /// A monster grows with the party's average level and with how many
 /// heroes stand against it.
 pub fn scale(m: &Monster, level: i32, party: usize) -> Scaled {
-    const PARTY_PCT: [i32; MAX_SEATS] = [100, 180, 260, 330, 390, 440];
+    const PARTY_PCT: [i32; MAX_SEATS] = [100, 170, 240, 300, 350, 400];
     let l = level.max(1) - 1;
     let n = party.clamp(1, MAX_SEATS);
-    let hp = m.hp * (100 + 25 * l) / 100 * PARTY_PCT[n - 1] / 100;
+    let hp = m.hp * (100 + 20 * l) / 100 * PARTY_PCT[n - 1] / 100;
     Scaled {
         hp: hp.max(1),
         ac: m.ac + l / 3,
         to_hit: m.to_hit + l / 2,
-        damage: ((m.damage + l * 3 / 4) * (100 + 12 * (n as i32 - 1)) / 100).max(1),
+        damage: ((m.damage + l) * (100 + 30 * (n as i32 - 1)) / 100).max(1),
     }
 }
 
@@ -1434,3 +1434,6 @@ pub fn outcome(quest: &Quest, scene: u8, choice: u8, pass: bool) -> Option<&Outc
 pub fn gear_rerolls(seat: &Seat) -> bool {
     seat.sheet().gear.fx == GearFx::Reroll
 }
+
+#[cfg(test)]
+mod tests;
