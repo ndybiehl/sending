@@ -1012,14 +1012,57 @@ Hold to talk. The satchel button opens a small tray:
   Progress shows here. An incoming file shows its name and size with Take
   and No thanks. It is saved to the folder from Settings, which must
   already exist. Blank uses Downloads.
+- **Quest**: a short adventure run by a computer Dungeon Master, for
+  everyone on the call. See [Quest](#quest) below.
 - **Journey**: your level and XP. Every call earns XP, more the longer you
-  stay.
+  stay, and quests earn more.
 
 If you hold the door, the tray also has **Invite another friend**.
 
 The lock at the top right means the call is sealed end to end. Click it for
 the route (direct or through your relay), the safety number to read aloud
 together, and your ID.
+
+### Quest
+
+The Quest tab runs a 10 to 20 minute game of D&D for the people on the call.
+The Dungeon Master is part of the app: it works offline and uses no AI
+service or account.
+
+1. Pick one of the six quests (or **Surprise me**), then pick one piece of
+   gear for your class. Your last pick is remembered.
+2. Whoever started is the leader and presses **Begin the quest**. Friends on
+   the call see an invite in their Quest tab and click **Join**. Playing alone
+   works too.
+3. Each scene offers a few choices. Everyone taps to vote and sees who picked
+   what; the most votes wins, or the leader can **Decide now**. Some choices
+   open only for certain classes.
+4. A **skill check** is a d20 plus your modifier against a difficulty. The
+   best-suited hero rolls, on screen for everyone. A natural 20 always passes
+   and a natural 1 always fails. Once per quest you can call on your class
+   talent.
+5. In a **fight**, the monster shows its next move. Each round every hero
+   picks Attack, Talent, Defend, Tend wounds, or Potion (for a friend); then
+   the dice fall together.
+6. The epilogue tells how it ended and pays XP into your Journey: more for a
+   success, plus extra for each skill check passed and each natural 20.
+   Leaving early pays a little.
+
+Your class gives skills, a combat kit, a talent and gated choices; your
+race gives one small passive; your level raises hit points and modifiers; your
+gear adds one more effect. Without a character you play a plain adventurer.
+
+The leader's computer decides every roll and sends the result to everyone, so
+all windows show the same story. If a friend drops off, the quest goes on; if
+the leader drops, the quest ends for the rest. Quest messages ride the call's
+encrypted text line (starting with `~Q1 `) and are hidden from the chat; update
+everyone before playing, because older builds would show them as odd text.
+
+**Your own quests.** A quest is a JSON file; see the six in
+`crates/sending-gui/quests/`. Put new `.json` files in a `quests` folder next
+to your `identity.key`. Files that fail the checks (broken links, unreachable
+scenes, missing endings) are skipped. Everyone at the table needs the same
+file at the same revision to play it.
 
 ### Settings
 
